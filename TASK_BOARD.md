@@ -2,6 +2,10 @@
 
 ## NOW（2026-12-11）：两套云端应用统计布局集中发布
 
+已完成：PR #324合并为`f113611ffa44cfda0eb0d21f4dd664086fc738db`；主线App Runtime run48638146175及Main Console Entry run48638146145均成功。生产run48638350866仅发布两套Pages，两个部署、两个smoke、manifest均成功，evidenceErrors为空。主站deployment `486fb2d5-6274-4158-b23c-dd1fd3e7ef0f`，Runtime deployment `d0626857-79ca-4675-a351-3c58b3919052`，来源均f113611；Worker、迁移和共享准备步骤跳过。
+
+线上核对：主站computer-usage-view.js、Runtime的computer-usage-view.js/app-runtime.js/index.html与合并Git blob逐字节一致。初次使用Windows工作树文件比对有换行差异，改用Git blob后四项均一致。Runtime既有JS缓存300秒，首次普通刷新仍显示旧布局；仅对验收标签强制刷新后恢复新版，未重复部署。复用已有Chrome登录和正常Runtime跳转，无需用户登录。两端同孩子同日同截止总量、四桶、特殊应用和对象明细一致；周视图7日分布与总量一致，未来日期标注尚未到来。搜索、选择、清除选择、日周切换、恢复日视图及真实页面目视通过；页面错误日志无本次错误。线上核对为`PASS_WITH_MANUAL_EVIDENCE`，窄屏及失败/异步场景复用上述隔离证据。审计Matched，无新增Deviated/Missing/Extra；每小时仍仅有总量，未新增分桶推算。真实数据截图只留聊天，不提交仓库。
+
 PO已确认第一稿并批准集中提交、推送、合并及发布主控制台和独立Runtime两套Pages。复用下述本地验证，发布前执行精确SHA的既有CI门禁，发布后核对资源版本与页面；不发布Worker、不安装Native、不修改原账、配置、统计配额口径或共享开关。下方“不提交部署”为第一稿阶段的历史边界，本次批准仅覆盖本条布局文件及其测试、文档，其他草稿排除。
 
 发布CI首次定位旧组件挂载夹具未提供createApplicationPresentation；已仅补齐该模拟接口并增加宿主绑定断言，原组件隔离/登记/保存断言保留。`node app-runtime-management/console/app-runtime-component.test.cjs`及差异检查通过；不改产品代码或降低门禁，待新SHA的CI通过后再发布。
