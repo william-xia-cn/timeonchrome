@@ -87,6 +87,30 @@ function usageStyle(){
   .computer-view .usage-secondary-details{border-top:1px solid var(--border,#dce7e3);margin-top:16px}
   @media(max-width:600px){.computer-view section.usage-analysis-card{padding:14px}.computer-view .usage-card-head{display:grid;gap:14px}.computer-view .usage-date-nav{justify-content:flex-start}.computer-view .usage-date-nav>span{width:100%}.computer-view .usage-total-value{font-size:26px}}
   @media(max-width:600px){.computer-view section{padding:16px}.computer-view .computer-metrics{grid-template-columns:1fr}.computer-view .computer-metric strong{font-size:26px}.usage-four-buckets{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.usage-app-toolbar input{width:100%}.usage-app-row{grid-template-columns:minmax(0,1fr);gap:6px}}
+  .usage-application-view{font-family:inherit;font-size:14px}
+  .computer-view.usage-application-view .usage-analysis-card{padding:22px 24px;border-radius:12px}
+  .computer-view.usage-application-view .usage-total-value{font-size:32px;line-height:1.3}
+  .usage-application-view .usage-source-stamp{font-size:12px;margin:0 0 20px}
+  .usage-chart-heading{display:flex;align-items:center;justify-content:space-between;color:#697d78;font-size:13px;margin:18px 0 10px}
+  .usage-plot{display:grid;grid-template-columns:48px minmax(0,1fr);gap:8px}
+  .usage-y-axis{height:200px;display:flex;flex-direction:column;justify-content:space-between;text-align:right;font-size:11px;color:#697d78}
+  .usage-application-distribution .usage-time-bars{height:226px;padding:0;gap:6px;min-width:650px}
+  .usage-application-distribution .usage-bar-track{height:200px;background-image:linear-gradient(to top,#e9efed 1px,transparent 1px);background-size:100% 25%}
+  .usage-application-distribution .usage-bar-track.is-missing{background:repeating-linear-gradient(135deg,#f0f3f2,#f0f3f2 4px,#fff 4px,#fff 8px)}
+  .usage-application-distribution .usage-bar-track.is-future{background:#fafbfb}
+  .computer-view .usage-chart-note{font-size:12px;margin:10px 0 16px}
+  .usage-application-view .usage-bucket-summary{border-top:1px solid #e4eeea;padding-top:18px;margin-top:16px}
+  .usage-application-view .usage-bucket-summary h3{display:none}
+  .usage-application-view .usage-four-buckets p{font-size:15px}
+  .usage-application-view .usage-app-toolbar label{margin-left:auto}
+  .usage-search-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .computer-view .usage-object-button{border:0;background:transparent;text-align:left;padding:0;min-height:32px;font-weight:650;overflow-wrap:anywhere;color:inherit}
+  .usage-application-table .is-selected{background:#edf6ff;box-shadow:inset 3px 0 #1d6ff2}
+  .usage-application-table tbody tr{cursor:pointer}
+  .usage-object-detail{margin-top:14px;padding:16px;background:#f7faf9;border:1px solid #dce7e3;border-radius:10px;overflow-wrap:anywhere}
+  .usage-object-detail header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+  .usage-object-detail code{white-space:normal}
+  @media(max-width:600px){.computer-view.usage-application-view .usage-analysis-card{padding:16px}.usage-application-view .usage-app-toolbar label{margin-left:0;width:100%;order:3}.usage-application-view .usage-app-toolbar input{width:100%}.computer-view .usage-application-table th:first-child{width:44%}.computer-view .usage-application-table th,.computer-view .usage-application-table td{padding:10px 6px;font-size:12px}.computer-view .usage-application-table td:last-child{white-space:normal}.usage-plot{grid-template-columns:40px minmax(0,1fr)}.usage-application-view .usage-four-buckets p{font-size:13px}}
   </style>`;
 }
 function timeDistribution(snapshot,inline=false){
@@ -103,16 +127,44 @@ function timeDistribution(snapshot,inline=false){
     }).join('')+'</div></div>':'<p>当前范围暂无可用时间分布。</p>')+
     (rows.some(row=>!validSeconds(row.duration))?'<p>斜纹表示统计缺失，不代表零用量。</p>':'')+'</'+tag+'>';
 }
+// Position totals in their reported hour/day. Absent slots remain absent; no allocation or re-accounting.
+function applicationDistribution(snapshot,now=Date.now()){
+  const hourly=snapshot.fromDate===snapshot.toDate;
+  const start=Date.parse(snapshot.fromDate+'T00:00:00+08:00'),step=hourly?3600000:86400000;
+  const end=Date.parse(snapshot.toDate+'T00:00:00+08:00')+86400000;
+  if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)return timeDistribution(snapshot,true);
+  const count=hourly?24:Math.min(7,Math.ceil((end-start)/step));
+  const slots=Array.from({length:count},(_,index)=>{
+    const at=start+index*step;
+    const matches=(snapshot.buckets||[]).filter(row=>Number.isFinite(row.startAtMs)&&row.startAtMs>=at&&row.startAtMs<at+step);
+    const row=matches.length===1?matches[0]:null;
+    return {at,value:row?.duration,known:validSeconds(row?.duration)&&!(at>now&&row.duration===0),future:at>now,
+      label:hourly?String(index).padStart(2,'0'):new Date(at+28800000).toISOString().slice(5,10)};
+  });
+  const max=Math.max(60,...slots.filter(slot=>slot.known).map(slot=>slot.value));
+  const interval=Math.max(60,Math.ceil(max/4/60)*60),ceiling=interval*4;
+  const axis=value=>value>=3600?(value/3600).toLocaleString('zh-CN',{maximumFractionDigits:1})+'小时':value/60+'分';
+  return '<div class="usage-distribution usage-application-distribution"><div class="usage-chart-heading"><span>'+(hourly?'每小时使用':'每日使用')+'</span><span class="usage-total-legend"><i aria-hidden="true"></i>总用量</span></div><div class="usage-plot"><div class="usage-y-axis">'+[4,3,2,1,0].map(tick=>'<span>'+axis(interval*tick)+'</span>').join('')+'</div><div class="usage-chart-scroll"><div class="usage-time-bars">'+slots.map(slot=>{
+    const status=slot.known?durationSeconds(slot.value):slot.future?'尚未到来':'数据缺失';
+    const description=slot.label+(hourly?'时':'')+' · '+status;
+    return '<div class="usage-time-column" data-time-slot="'+slot.label+'" title="'+esc(description)+'" aria-label="'+esc(description)+'"><div class="usage-bar-track'+(!slot.known?(slot.future?' is-future':' is-missing'):'')+'">'+(slot.known?'<div class="usage-bar-fill" style="height:'+slot.value/ceiling*100+'%"></div>':'')+'</div><small>'+slot.label+'</small></div>';
+  }).join('')+'</div></div></div><p class="usage-chart-note">北京时间 · '+(hourly?'每柱为该小时累计用量，不表示连续起止时刻。':'每柱为该日累计用量。')+(slots.some(slot=>!slot.known&&!slot.future)?' 斜纹表示数据缺失。':'')+(slots.some(slot=>!slot.known&&slot.future)?' 未来时段尚未到来。':'')+'</p></div>';
+}
+function applicationCutoff(snapshot){
+  const days=snapshot.statistics?.settledThroughByDate||snapshot.days||[];
+  const values=days.map(day=>day.settledThroughMs).filter(Number.isSafeInteger);
+  return '<p class="usage-source-stamp">统计截止：'+esc(values.length?time(Math.max(...values)):'未提供')+(snapshot.fromDate!==snapshot.toDate&&values.length?'（各日截止见详情）':'')+'</p>';
+}
 function applicationRows(snapshot,search=''){
   return (snapshot.applications||[]).map((item,index)=>({item,index}))
     .filter(({item})=>String(item.displayName||'').toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
     .sort((a,b)=>(validSeconds(b.item.duration)?b.item.duration:-1)-(validSeconds(a.item.duration)?a.item.duration:-1)
       ||String(a.item.subjectKey||'').localeCompare(String(b.item.subjectKey||'')));
 }
-function applicationList(snapshot,search=''){
+function applicationList(snapshot,search='',selected=null){
   const rows=applicationRows(snapshot,search);
-  return rows.length?'<table class="usage-source-table usage-application-table"><thead><tr><th>管理对象</th><th>分类</th><th>当前范围用量</th></tr></thead><tbody>'+rows.map(({item})=>'<tr data-application-key="'+esc(item.subjectKey)+'"><td><strong>'+
-    esc(item.displayName||'未命名应用')+'</strong><details><summary>对象详情</summary>管理对象：<code>'+esc(item.subjectKey||'标识未提供')+'</code></details></td><td>'+esc((item.classifications||[]).map(key=>labels[key]||'分类信息缺失').join('／')||'分类信息缺失')+
+  return rows.length?'<table class="usage-source-table usage-application-table"><thead><tr><th>管理对象</th><th>分类</th><th>当前范围用量</th></tr></thead><tbody>'+rows.map(({item})=>'<tr data-application-key="'+esc(item.subjectKey)+'"'+(selected===item.subjectKey?' class="is-selected"':'')+'><td><button class="usage-object-button" data-application-select="'+esc(item.subjectKey)+'" aria-pressed="'+(selected===item.subjectKey)+'">'+
+    esc(item.displayName||'未命名应用')+'</button></td><td>'+esc((item.classifications||[]).map(key=>labels[key]||'分类信息缺失').join('／')||'分类信息缺失')+
     '</td><td>'+durationSeconds(item.duration)+'</td></tr>').join('')+'</tbody></table>':
     '<p>'+(search?'没有匹配的应用':snapshot.complete?'暂无使用记录':'尚无可用应用明细')+'</p>';
 }
@@ -122,23 +174,59 @@ function applicationSummary(snapshot){
   const hasTotal=validSeconds(total),days=snapshot.days||[];
   const noRecords=days.filter(day=>(day.reasonCodes||[]).includes('APPLICATION_V3_RECORDS_NOT_AVAILABLE')).map(day=>day.date);
   return usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">应用使用'+(partial?'已知小计':'时间')+'</div><div class="usage-total-value"><strong>'+durationSeconds(total)+'</strong></div></div><div class="usage-date-nav computer-toolbar"><span>'+esc(snapshot.fromDate)+(snapshot.fromDate===snapshot.toDate?'':' — '+esc(snapshot.toDate))+'</span></div></div>'+
-    (snapshot.readDisplay?'<p>'+esc(snapshot.readDisplay)+'</p>':'')+
-    applicationStamp(snapshot)+
+    applicationCutoff(snapshot)+
+    (snapshot.displayStatus?'<p role="status">'+esc(snapshot.displayStatus)+'</p>':'')+
     (partial?'<p>统计不完整；保留已有有效读数，缺失不代表零用量。</p>':'')+
     (snapshot.productStatus?.complete===false?'<p>应用明细尚不完整；'+(hasTotal?'基础用量仍有效。':'基础用量尚不可用。')+'</p>':'')+
     (snapshot.statistics?.stale&&hasTotal?'<p>更新中，保留已有有效读数。</p>':'')+
     (noRecords.length?'<p>无新版应用记录：'+esc(noRecords.join('、'))+'；尚无已发布记录，空白不代表零用量。</p>':partial&&hasTotal?'<p>部分统计可用。</p>':'')+
-    timeDistribution(snapshot,true)+
-    bucketSummary(applicationBuckets(snapshot),'四桶显示非特殊应用用量；不以四桶之和替代应用总量。',true)+
-    '<p>特殊应用用量：'+durationSeconds(usage?.specialTotal)+'；单独说明，不新增时间桶，不重复加入总量。</p>'+
-    '</section><section class="usage-analysis-card"><div class="usage-app-toolbar"><h3>应用明细</h3><label>搜索应用 <input type="search" data-application-search placeholder="搜索应用名称"></label><button data-independent-retry>刷新</button></div><p>按当前范围用量降序；同名的不同管理对象分别显示。</p><div class="usage-app-list" data-application-list>'+applicationList(snapshot)+'</div>'+
+    applicationDistribution(snapshot)+
+    bucketSummary(applicationBuckets(snapshot),'',true)+
+    '<p class="usage-chart-note">特殊应用：'+durationSeconds(usage?.specialTotal)+'（已含在总量中）；四桶仅含非特殊应用。</p>'+
+    '</section><section class="usage-analysis-card"><div class="usage-app-toolbar"><h3>应用明细</h3><label><span class="usage-search-label">搜索应用</span><input type="search" data-application-search placeholder="搜索应用名称" aria-label="搜索应用名称"></label><button data-independent-retry>刷新</button></div><p class="usage-chart-note">按当前范围用量降序</p><div class="usage-app-list" data-application-list>'+applicationList(snapshot)+'</div><div data-application-detail></div>'+
     '<details class="usage-secondary-details"><summary>应用分类明细（不是时间桶）</summary><p>保留原分类统计，可能重叠，不相加生成总量。</p>'+
     (snapshot.categories||[]).map(row=>'<p>'+esc(labels[row.classification]||'分类信息缺失')+' · '+durationSeconds(row.duration)+'</p>').join('')+'</details>'+
     ((snapshot.instances||[]).length?'<details><summary>基础程序实例（'+snapshot.instances.length+'）</summary>'+(snapshot.instances||[]).map(row=>'<p>'+esc(row.subjectKey)+' · '+durationSeconds(row.duration)+'</p>').join('')+'</details>':'')+
-    '<details><summary>来源状态与诊断详情</summary><p>Service 已发布整数秒统计</p>'+
+    '<details><summary>来源状态与诊断详情</summary><p>Service 已发布整数秒统计</p>'+(snapshot.readDisplay?'<p>'+esc(snapshot.readDisplay)+'</p>':'')+applicationStamp(snapshot)+
     (snapshot.statistics?.settledThroughByDate||[]).map(day=>'<p>'+esc(day.date)+' · 结算截止 '+esc(Number.isSafeInteger(day.settledThroughMs)?time(day.settledThroughMs):'未提供')+'</p>').join('')+
     days.map(day=>'<p>'+esc(day.date)+' · '+esc((day.reasonCodes||[]).join(' · '))+'</p>').join('')+
     '<p>'+esc([...(snapshot.productStatus?.reasonCodes||[]),...(usage?.reasonCodes||[])].join(' · ')||'无额外诊断')+'</p></details></section>';
+}
+function createApplicationPresentation(host,{onRange,onRefresh,onDetail,onCategory}={}){
+  let snapshot=null,scope,search='',selected=null;
+  host.classList.add('computer-view');
+  function list(){
+    const target=host.querySelector('[data-application-list]');
+    if(target)target.innerHTML=applicationList(snapshot,search,selected);
+    const detail=host.querySelector('[data-application-detail]');
+    const index=(snapshot.applications||[]).findIndex(item=>item.subjectKey===selected);
+    const item=index>=0?snapshot.applications[index]:null;
+    if(detail)detail.innerHTML=item?'<div class="usage-object-detail"><header><strong>'+esc(item.displayName||'未命名应用')+'</strong><button data-application-clear>清除选择</button></header><p>当前范围用量：'+durationSeconds(item.duration)+'</p><p>分类：'+esc((item.classifications||[]).map(key=>labels[key]||'分类信息缺失').join('／')||'分类信息缺失')+'</p><details><summary>管理对象标识</summary><code>'+esc(item.subjectKey)+'</code></details>'+(onDetail?'<button data-application-open="'+index+'">查看使用详情</button>':'')+'</div>':'';
+  }
+  function update(next,nextScope){
+    host.classList.add('usage-application-view');
+    if(scope!==nextScope){scope=nextScope;search='';selected=null;}
+    snapshot=next;
+    if(!(snapshot.applications||[]).some(item=>item.subjectKey===selected))selected=null;
+    host.innerHTML=applicationSummary(snapshot);
+    const input=host.querySelector('[data-application-search]');if(input)input.value=search;
+    if(onRange)host.querySelector('.computer-toolbar')?.insertAdjacentHTML('beforeend','<button data-application-period="previous" aria-label="上一周期">‹</button><button data-application-period="today">'+(next.fromDate===next.toDate?'今天':'本周')+'</button><button data-application-period="next" aria-label="下一周期">›</button>');
+    if(onCategory){const details=host.querySelector('.usage-secondary-details');if(details)details.innerHTML='<summary>应用分类明细（不是时间桶）</summary><p>保留原分类统计，可能重叠，不相加生成总量。</p>'+(next.categories||[]).map(row=>'<p><button data-application-category="'+esc(row.classification)+'">'+esc(labels[row.classification]||'分类信息缺失')+' · '+durationSeconds(row.duration)+'</button></p>').join('');}
+    list();
+  }
+  host.addEventListener('input',event=>{if(snapshot&&event.target.matches('[data-application-search]')){search=event.target.value;list();}});
+  host.addEventListener('click',event=>{
+    if(!snapshot)return;
+    const button=event.target.closest('button');
+    if(button?.hasAttribute('data-application-clear')){selected=null;list();return;}
+    if(button?.hasAttribute('data-application-open')){onDetail?.(Number(button.dataset.applicationOpen));return;}
+    if(button?.dataset.applicationPeriod){onRange?.(button.dataset.applicationPeriod);return;}
+    if(button?.dataset.applicationCategory){onCategory?.(button.dataset.applicationCategory);return;}
+    if(button?.hasAttribute('data-independent-retry')){onRefresh?.();return;}
+    const row=event.target.closest('[data-application-key]');
+    if(row){const key=row.dataset.applicationKey;selected=selected===key?null:key;list();}
+  });
+  return {update,clear(){snapshot=null;scope=undefined;selected=null;search='';host.classList.remove?.('usage-application-view');},getSelection:()=>selected};
 }
 function summary(snapshot){
 const seconds=snapshot.schemaVersion===2;
@@ -274,15 +362,15 @@ productNotice+instanceDetails+(bucketMarkup||'<section><h3>分类明细</h3><p>�
 function createIndependent(host,read,onRange,getScope){
 let generation=0,lastMarkup='',scope,snapshot=null;
 host.classList.add('computer-view');
+const application=createApplicationPresentation(host,{onRange});
 async function load(refresh=false){
-const currentScope=getScope?.();if(currentScope!==scope){scope=currentScope;lastMarkup='';snapshot=null;}
+const currentScope=getScope?.();if(currentScope!==scope){scope=currentScope;lastMarkup='';snapshot=null;application.clear();}
 const token=++generation;host.innerHTML='<p>正在读取独立使用统计…</p>';
-try{const result=await read({refresh});if(token===generation&&currentScope===getScope?.()){snapshot=result;host.innerHTML=independentSummary(result);if(onRange)host.querySelector('.computer-toolbar').insertAdjacentHTML('beforeend','<button data-independent-period="previous" aria-label="上一周期">‹</button><button data-independent-period="today">今天</button><button data-independent-period="next" aria-label="下一周期">›</button>');lastMarkup=result.source==='application'?host.innerHTML:'';}}
-catch(error){if(token===generation&&currentScope===getScope?.()){if(error?.status===401||error?.status===403){lastMarkup='';snapshot=null;}host.innerHTML=lastMarkup?lastMarkup+'<section><p>更新失败，以下为上次有效统计，不代表当前已同步；截止见来源信息。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>':'<section><h3>使用统计暂不可用</h3><p>其他统计和设备管理不受影响。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>';}}
+try{const result=await read({refresh});if(token===generation&&currentScope===getScope?.()){snapshot=result;if(result.source==='application'&&result.durationUnit==='seconds')application.update(result,currentScope);else{application.clear();host.innerHTML=independentSummary(result);if(onRange)host.querySelector('.computer-toolbar')?.insertAdjacentHTML('beforeend','<button data-independent-period="previous" aria-label="上一周期">‹</button><button data-independent-period="today">今天</button><button data-independent-period="next" aria-label="下一周期">›</button>');}lastMarkup=result.source==='application'?host.innerHTML:'';}}
+catch(error){if(token===generation&&currentScope===getScope?.()){if(error?.status===401||error?.status===403){lastMarkup='';snapshot=null;application.clear();}if(snapshot?.source==='application'&&snapshot.durationUnit==='seconds'){application.update({...snapshot,displayStatus:'更新失败，显示上次有效统计；请刷新重试。'+(error?.code||'SOURCE_UNAVAILABLE')},currentScope);}else host.innerHTML=lastMarkup?lastMarkup+'<section><p>更新失败，以下为上次有效统计，不代表当前已同步；截止见来源信息。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>':'<section><h3>使用统计暂不可用</h3><p>其他统计和设备管理不受影响。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>';}}
 }
 host.addEventListener('click',event=>{if(event.target.closest('[data-independent-retry]'))void load(true);const direction=event.target.closest('[data-independent-period]')?.dataset.independentPeriod;if(direction&&onRange)onRange(direction);});
-host.addEventListener('input',event=>{if(event.target.matches('[data-application-search]')&&snapshot&&scope===getScope?.())host.querySelector('[data-application-list]').innerHTML=applicationList(snapshot,event.target.value);});
-return{load,invalidate(){generation++;lastMarkup='';snapshot=null;host.innerHTML='';}};
+return{load,invalidate(){generation++;lastMarkup='';snapshot=null;application.clear();host.innerHTML='';}};
 }
-const api={create,createIndependent,createReadCache,createUsageReadSession,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
+const api={create,createIndependent,createApplicationPresentation,createReadCache,createUsageReadSession,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
 })(typeof globalThis==='object'?globalThis:this);

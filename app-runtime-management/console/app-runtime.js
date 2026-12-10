@@ -89,6 +89,12 @@
     const result=await runtime(`/v2/module/computer-usage?${params}`);
     if(selected!==state.childId)throw new Error('SELECTION_CHANGED');return result;
   });
+  const applicationPresentation=ComputerUsageView.createApplicationPresentation($('#runtime-application-overview'),{
+    onRange:async direction=>{try{state.offset=direction==='today'?0:state.offset+(direction==='previous'?-1:1);await loadUsage();renderUsage();}catch(error){showError(error);}},
+    onRefresh:()=>loadUsage({refresh:true}).catch(showError),
+    onDetail:index=>openUsageDetail('app',String(index)),
+    onCategory:category=>openUsageDetail('category',category)
+  });
   const policyLabel = (value) => ({ pending: '待下发', cached: '已缓存', applied: '当前会话已生效', failed: '失败', offline: '离线' })[value] || '待下发';
   const statusLabel = (value) => ({ online: '在线', recentlyOnline: '最近在线', offline: '离线', revoked: '已吊销' })[value] || value;
 
@@ -217,6 +223,11 @@
     $('#runtime-web-usage').hidden=!['web','media'].includes(state.usageKind);
     ['machine-filter','user-filter','platform-filter'].forEach(id=>{const control=$('#'+id);control.disabled=state.usageKind!=='application';control.hidden=computer;});
     $('#application-read-note').textContent=state.usageReadInfo?`${state.usageReadInfo.legacy?'旧版兼容统计 · ':''}${state.usageReadInfo.cached?'缓存 · ':''}读取于 ${time(state.usageReadInfo.readAtMs)}（手动刷新可重新读取）`:'';
+    const seconds=state.usageKind==='application'&&state.usage?.durationUnit==='seconds';
+    $('#runtime-application-overview').hidden=!seconds;
+    $$('[data-legacy-application]').forEach(section=>section.hidden=seconds);
+    ['previous','today','range-label'].forEach(id=>$('#'+id).hidden=seconds);
+    if(!seconds)applicationPresentation.clear();
     if(state.usageKind!=='application')return;
     if (!mock && !state.usage) {
       $('#application-bucket-summary').innerHTML='';
@@ -261,35 +272,18 @@
   }
 
   function renderSecondsUsage(usage) {
-    const fmt=AppRuntimeTime.formatSeconds,label=category=>categoryLabels[category]||(category==='historicalUnknown'?'历史分类未知':'未知分类');
-    const hasBaseUsage=[usage.totalDurationSeconds,usage.availableTotalDurationSeconds].some(value=>Number.isFinite(value)&&value>=0);
-    $('#total-time').textContent=fmt(usage.totalDurationSeconds ?? usage.availableTotalDurationSeconds);
-    $('#quota-state').textContent='独立统计，配额另行核算';
-    $('#quota-state').classList.remove('danger-text');
-    $('#policy-version').textContent='Service 权威秒统计';
-    $('#last-sync').textContent=time(usage.settledThroughMs);
-    $('#outside-window-summary').textContent=usage.noNewRecordDates?.length
-      ?`无新版应用记录：${usage.noNewRecordDates.join('、')}；旧应用账已退出，空白不代表零用量。`
-      :usage.complete?'已结算应用统计；分类明细可能重叠，不相加生成总量。'
-      :!hasBaseUsage?'当前范围尚无可用基础统计；不代表零用量。'
-      :`部分统计可用：${fmt(usage.availableTotalDurationSeconds)}；不完整日期：${usage.missingDates.join('、')}。空白不代表零用量。`;
-    $('#application-bucket-summary').innerHTML=ComputerUsageView.usageStyle()+ComputerUsageView.applicationStamp(usage)+ComputerUsageView.bucketSummary(
-      ComputerUsageView.applicationBuckets(usage),'四桶仅显示非特殊应用；特殊应用用量 '+fmt(usage.applicationUsage?.specialTotal)+'，不重复加入总量。',true);
-    $('#usage-chart').className='computer-view';
-    $('#usage-chart').innerHTML=ComputerUsageView.timeDistribution({...usage,buckets:usage.buckets.map(item=>({...item,duration:item.durationSeconds}))},true);
-    $('#category-legend').innerHTML='';
-    $('#app-ranking').className='';
-    const appRows=ComputerUsageView.applicationRows({applications:usage.applications.map(item=>({...item,duration:item.durationSeconds}))},$('#usage-app-search').value);
-    $('#app-ranking').innerHTML=appRows.length?'<table class="usage-source-table usage-application-table"><thead><tr><th>管理对象</th><th>分类</th><th>当前范围用量</th></tr></thead><tbody>'+
-      appRows.map(({item,index})=>`<tr><td><strong>${escape(item.displayName||'未知应用')}</strong><details><summary>对象详情</summary><code>${escape(item.subjectKey)}</code><p><button data-usage-app="${index}">查看使用详情</button></p></details></td><td>${escape(item.classifications.map(label).join('／'))}</td><td>${fmt(item.durationSeconds)}</td></tr>`).join('')+'</tbody></table>':($('#usage-app-search').value?'没有匹配的应用':usage.complete?'暂无使用记录':'尚无可用应用明细');
-    $('#category-ranking').className='list';
-    $('#category-ranking').innerHTML=usage.categories.map(item=>`<button class="category-row" data-usage-category="${escape(item.classification)}"><span class="app-icon">${escape(label(item.classification).slice(0,1))}</span><div><strong>${escape(label(item.classification))}</strong><small>分类明细可能重叠</small></div><strong>${fmt(item.durationSeconds)}</strong></button>`).join('')||(usage.complete?'暂无分类记录':'尚无可用分类明细');
-    if(usage.productStatus?.complete===false){
-      $('#outside-window-summary').textContent+=hasBaseUsage?' 产品／分类投影尚未完整，基础用量仍有效。':' 产品／分类投影尚未完整，基础用量尚不可用。';
-      if(!usage.applications.length)$('#app-ranking').textContent='产品明细待更新；基础实例见下方。';
-      if(!usage.categories.length)$('#category-ranking').textContent='分类明细待更新；未识别不等于未归类。';
-    }
-    if(usage.instances?.length)$('#app-ranking').innerHTML+=`<details><summary>基础程序实例（${usage.instances.length}）；明细可能重叠，不相加生成总量</summary>${usage.instances.map(item=>`<p><code>${escape(item.subjectKey)}</code> · ${fmt(item.durationSeconds)}</p>`).join('')}</details>`;
+    // Existing seconds adapter -> shared display; no recomputation or new queries.
+    const period=range();
+    const scope=[state.childId,period.from,period.to,$('#machine-filter').value,$('#user-filter').value,$('#platform-filter').value].join('|');
+    applicationPresentation.update({...usage,source:'application',
+      totalDuration:usage.totalDurationSeconds,availableTotalDuration:usage.availableTotalDurationSeconds,
+      applications:usage.applications.map(item=>({...item,duration:item.durationSeconds})),
+      categories:usage.categories.map(item=>({...item,duration:item.durationSeconds})),
+      instances:(usage.instances||[]).map(item=>({...item,duration:item.durationSeconds})),
+      buckets:usage.buckets.map(item=>({...item,duration:item.durationSeconds})),
+      readDisplay:$('#application-read-note').textContent,
+      displayStatus:state.usageError?state.usageError+'；保留上次有效统计，请刷新重试':state.usageLoading?'正在刷新，显示上次有效统计':''
+    },scope);
   }
   function observedApps() {
     const applications = new Map();
