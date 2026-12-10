@@ -1,5 +1,44 @@
 # App Runtime 技术设计
 
+## 云端共享配额读取交付核对（2026-12-11，不启用执行）
+
+本节固定本批核查边界，基于 `master@c1ec156a42c2abd217f787a2ad62d40e1e2d19c9`／契约 1.58.2；不修改下述协议、原账、配置、统计物化或扣费算法。
+
+| 入口 | 当前契约及职责 |
+|---|---|
+| Guardian 设备 `GET /device/shared-access/v2` | 由设备鉴权定位孩子，读取唯一 `profiles.config`，返回 V2 策略；调用者不能选择另一个孩子。 |
+| Runtime 机器 `GET /v2/machines/shared-access-policy?schemaVersion=2&localUserId=…&assignmentVersion=…` | 机器鉴权及当前受保护用户分配定位孩子，经 `ComputerUsageService /readSharedAccessPolicy` 读取同一 Guardian 投影；读后再次核对绑定，返回 `{policy}`。缺少／非 2 的 schemaVersion 返回 400，不隐式返回旧版。 |
+| Runtime 机器 `POST /v2/machines/source-statistics?localUserId=…&assignmentVersion=…` | 请求体使用现有 `schemaVersion:2`、source、scope、fromDate、toDate。应用读取已发布应用统计；网页读取 Guardian 既有网页统计，机器网页请求仅接受 scope=all；应用排除自身按已有认证来源规则处理，不由调用者伪造来源。 |
+| Guardian `ComputerUsageService /readSourceStatistics` | 仅通过现有内部 Service Binding，检查家庭／孩子所有权与完整响应范围，不新增公开接口。 |
+
+统一策略包含 revision／effectiveAtMs、七天 dailyMinutes／timeWindows、weeklyRestMinutes、autonomy、forcedUsePolicyV1、downtimeConfig；学习／复合／休息时段是同一份孩子配置。`SHARED_ACCESS_EXECUTION_ENABLED=false` 时即使配置意图为 shared，读出仍降为 shadow；读取成功不是执行许可。“其他”是展示桶，不扩展现有三项配额字段。
+
+只读来源结果保留原单位（整数秒）、统计截止、读取时刻、完整性和原因码；各来源独立，不能将一个来源的缺失补为零，也不能为另一来源重算用量。现有范围、身份、重复读取及输入不变测试继续复用。
+
+新增 `tests/unit/shared-access-cloud-chain.test.js` 将实际 Guardian 配置读取／投影、实际内部 Binding 与实际 Runtime 路由串联，只有数据库／机器鉴权使用合成替身；覆盖完整字段一致、执行关闭、版本刷新、旧 Mac 无 schemaVersion 请求拒绝、跨家庭／用户、改绑／撤销、非法上游及不可用响应。该用例不是生产机器鉴权或 Mac 实机验收。旧会话工作树验证时通过 `TOC_CLOUD_SOURCE_ROOT` 指向固定主线隔离副本；正常主线直接运行，不读取其他工作树草稿。
+
+已有 Mac 固定消费证据仍使用旧 `GetSharedAccessPolicyAsync` 请求／模型，须由 Native 同时适配显式 V2 请求、完整响应解析及下游消费，不能仅加查询参数，也不能由云端放宽校验替代。本批不改 Mac，不启用提醒或强制执行。
+
+生产版本、固定来源、复用 CI 与本次聚焦结果统一见根 `TASK_BOARD.md` 同日云端收口条目；不以契约包版本高于某次部署直接推导需要重新部署。
+
+### Native 禁止策略：来源、协商与映射核对
+
+本节为 2026-12-11 只读实现核对，不改变产品规则或真实配置。云端固定基线 `86b2deab1c2ccb3ed96fcd30469932f38094a3c6`；上述禁止路径的 v2Repository、productBlockPolicy、programInstances、appPolicy 及 application-classification 契约相对已部署 Runtime 来源 d3a0652 逐文件无差异。Mac 现场依据为原 Issue #12 固定报告 `a656fdb7202d82065c287bdd99a41a1521a24138`，客户端由 Native 原会话核对候选源码 `43df26c55cbb04ef04862905d163a5cf6bc38de5` 的 `agents/macos/src/TimeWhere.Daemon/MacOSMachineRuntime.cs` 和 `agents/windows/src/TimeOnChrome.AppRuntime.Infrastructure/MachineRuntimeApiClient.cs`。不将历史现场快照当作本轮生产重读。
+
+| 环节 | 现有实际路径与边界 |
+|---|---|
+| 新执行策略保存源 | `v2Routes.ts` 的 `/v2/module/program-instance-catalog` → `programInstances.ts:saveProgramInstanceCatalog`，家长鉴权、家庭／孩子归属及 If-Match 后，从 V4 `bindings[].products[].classification=blocked` 编译 `programInstanceExecutionPolicy`。目录、审计与孩子策略原子保存，并增加机器 desiredPolicyVersion。 |
+| 编译 | `productBlockPolicy.ts:buildProgramInstanceExecutionPolicy` 输出 catalogVersion 与 blockedProducts；确定归属依赖实例映射。Windows 独立强化线索仅保留已批准范围，不把 Mac 名称或未验证签名变成执行授权。 |
+| 普通应用分类 | `appPolicy.ts` 的 nativeApplications 局部保存保留原执行策略；普通保存也保留已有 programInstanceExecutionPolicy，不从单个 nativeId 的 blocked 分类编译该新字段。不能以界面“黑名单”文字证明新执行载荷已生成。 |
+| 能力协商 | `v2Repository.ts:recordMachineHeartbeat` 允许 `program-instance-execution-policy-v1`；`getMachinePolicy` 仅在机器已声明该能力时保留新策略。未声明会从接收投影删除字段，不修改保存记录；ETag 包含能力集合。Mac 0.1.64 当前 heartbeat 尚未声明它。 |
+| 旧路径 | `buildProductBlockPolicy` 的强／疑似匹配编译仅处理 Windows selectors；旧空 entries 不证明 Mac 应获得新策略。Mac 已有无新策略时的精确 runtime／强 package 分支；新策略明确 clear 时不允许退回旧禁止。 |
+| 实例映射 | `application-classification.ts` 现有 Mac 确定规则支持已验证 binaryHash，或已验证 signerKey 与 signingIdentifier 组合；Bundle ID／显示名称不能独立充当该层强规则。`listChildProgramInstances` 要求映射 catalogVersion 和 evidenceRevision 与当前值一致。 |
+| Steam 现场依据 | 固定 Mac 报告记载：新策略缺席、旧 entries 为空、精确 runtime 禁止未命中、Steam unresolved；严格签名失败但 binaryHash 可用。明确审核的精确哈希规则可使用现有映射机制，无需放宽签名校验；本轮没有创建规则或重新归类。 |
+| Santa／网站规则 | Santa 是 `native-app-control` 的另一套应用、时段和 BINARY 规则；固定回报 d342740 已证明 Highball 及两引擎走该模型，原 Steam 规则不变。它与网站黑名单均不会自动成为上述 Runtime Native 执行输入。本轮没有迁移、联动或重复派发 Santa。 |
+
+最小接续顺序：先贯通 Mac 共享 V2 的请求／完整模型／缓存／shadow 只读消费；禁止策略另行只读返回“保存源与版本 → heartbeat 能力 → 实际载荷 → 当前映射／证据修订”四项结果。只有输入、协商、映射均满足既有条件，才能讨论后续执行验收。当前未授权真实规则变更、安装部署或开启共享；云端补验不能代替 Mac 消费测试及实机验收。
+
+
 ## 2026-10-16 Windows共享实际执行接线
 
 缺源执行容错（PO已确认）：共享来源无有效结果且无同孩子同周期缓存时，统计仍标记不完整/未知，不生成假零余额。访问判定保留并优先执行已知黑名单、停用时间、对象限制及已知已达硬上限；无法证明额度耗尽的部分允许使用并提示共享用量不完整。网页与应用使用相同顺序，独立正常进入确认/已知时段等可确定规则不因此取消。恢复时只替换同来源结果，不累加缓存或另写贡献账。

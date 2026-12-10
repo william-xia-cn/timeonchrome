@@ -1,5 +1,43 @@
 # TASK_BOARD
 
+## COMPLETED（2026-12-11，云端核查与隔离验证）：共享配额能力收口（不部署、不启用）
+
+PO 已批准先完成 Guardian／Runtime 云端相关工作。按固定远端主线隔离核查，保留本工作树产品模板及其他草稿；不得以旧工作树或磁盘主仓推断生产版本。
+
+实施 checklist：①固定两个 Worker 的交付版本／来源提交与已有验证；②核对 Guardian 唯一配置来源、V2 策略投影及 Runtime 转发；③核对分来源读取的孩子／机器用户／日期／版本／截止及完整性；④仅修已证实服务端缺陷，完成受影响聚焦验证并集中记录已通过／待发布／待 Mac 消费／待实机验收。Mac 旧请求与旧响应消费仅登记交付要求，不在本批修改。
+
+变更等级：云端只读契约与交付审计，若发现缺陷仅限读取／校验最小修复。预计修改位置仅本任务板、必要的现有 DESIGN 契约说明和对应云端读取测试／实现；先核验再决定代码差异。最小验证为统一策略投影／设备及机器鉴权路由／分来源完整性与范围隔离，复用精确代码已有证据；新增或受影响用例才执行，代码变更另做对应类型检查。本轮不触发 CI／生产发布 smoke、不跑全量或 UI E2E、不安装迁移部署，不改原账、统计物化、真实配置、绑定或扣费口径，不启用共享，不混入 Mac／Santa／应用目录工作。
+
+状态：本批云端核查与隔离补验完成；未发现须修改服务端实现的缺陷，新增链式回归和现有设计／任务记录；本次集中提交既有补验成果，不部署。Mac 消费和实机验收未由此关闭。
+
+实施前核对：已 fetch 并冻结主线 `c1ec156a42c2abd217f787a2ad62d40e1e2d19c9`，契约 1.58.2。现有测试分别覆盖 Guardian 投影和 Runtime 转发，但未把实际 Guardian 配置读取／Service Binding 与实际 Runtime 路由串联验证；本批仅新增 `tests/unit/shared-access-cloud-chain.test.js`，使用合成配置和隔离鉴权／数据库，覆盖完整字段一致、旧 Mac 缺版本请求拒绝、改绑／撤销、错误契约与来源失败；不改服务端实现。复用原来源统计与类型检查证据，执行该新增链式用例及直接关联读取测试，不扩大到终端／UI。
+
+收口证据：
+- 实际只读查询 Cloudflare 部署与版本：Guardian `265d202c-e27e-4f75-8989-c90016e03fd3`、Runtime `f13ab59d-1aed-4f73-b342-5bdf009a6cc0` 均 100%；双向 ComputerUsageService／RuntimeComputerUsageService Binding 正确。Guardian 共享执行 plain-text 开关为 false，贡献开关为 true（贡献准备不等于执行启用），本批未改变任何开关。
+- Guardian 对应来源 `5e25b7c5a293f1531b8feb68c434275c31bef6c8`、生产 run `39808469033`；Runtime 对应来源 `d3a0652f993a14b8e5ec22bb67ce8ae1f80b2176`、生产 run `39499034985`。生产步骤成功已通过 GitHub 只读回读，版本关联复用主线已有 manifest 留证并与本次 Cloudflare 版本核对。此前核查引用的 run `39818438528` 只部署两套 Pages，不能替代 Worker 证据。
+- 与上述各自部署 SHA 对比，本批涉及的 Guardian profiles/device/computerUsage/sourceStatistics、Runtime v2Routes/sourceStatistics/computerUsageService、shared-access/source-statistics 契约无差异（git diff --exit-code 为 0）。Runtime 部署后契约 1.58.2 增量是 Native 应用只读非特殊摘要及展示映射，不改变本次共享策略／配额来源协议；不据此要求重复部署。本结论仅限核查过的路径，不宣称整个主线与生产逐字节一致。
+- 复用精确 SHA 通过证据：Runtime CI `39498831860`（d3a0652，含 backend 测试／typecheck）、Guardian CI `39808312316`（5e25b7c）。本次源树隔离于 `.tmp/cloud-closeout-20261211/source`，不是当前旧工作树产品代码。
+- 新增链式测试 PASS；直接关联 `device-shared-access-policy.test.js`、`shared-access-route.test.js`、`source-statistics-cloud.test.js` 全 PASS；固定契约 tsc 构建 PASS。覆盖 V2 策略字段、关闭执行、认证／归属／改绑、缺失版本400、来源失败/部分数据、零与缺失、日周截止、重复读取及输入不变。未重跑全量、Native、UI、安装或生产故障注入。
+- 本次 GitHub manifest 下载401、日志读取403，未重复授权；改用 Cloudflare 只读部署／版本查询与原精确 SHA 发布记录交叉核对。历史 artifact 本次未重新下载，不伪称新字节验真。
+
+交付状态：云端统一配置投影／V2转发／分来源读取＝已通过；相关现网资源与既有交付版本＝已核对；本批新生产修复／待部署接口＝无；Mac 旧消费参数与模型适配＝待 Native；同范围实际 Mac＋控件消费／截止核对及启用前执行验收＝未完成。无需用户本轮登录、重载或安装。
+
+逐项审计：Matched＝固定主线与生产版本、唯一配置／严格V2、分来源只读范围、最小验证、交付状态分离；Deviated／Extra＝无。Mac 消费及真实运行证据保留 Missing 边界，不标整条共享功能已完成。变更仅任务板、本模块现有 DESIGN 和新增测试；所有原草稿保留，原账／配置／绑定／统计／配额无写入，未启用共享。
+
+### 2026-12-11 集中提交与 Mac 接续
+
+用户批准只提交本批补验并沿原 Native Issue #12 协调 V2 消费；禁止策略仅核查来源、能力与映射。本轮无产品实现变更，不重复测试、不安装部署、不写真实配置或原账、不启用共享。
+
+- 交付仅本条任务记录、现有 Runtime DESIGN 和 `tests/unit/shared-access-cloud-chain.test.js`；从原工作树逐段提取，产品模板、布局及其他草稿不带入。提交基线 `86b2deab1c2ccb3ed96fcd30469932f38094a3c6`，已确认本测试所依赖实现相对补验基线 c1ec156a 无差异，复用上列通过证据，不以文档提交使证据失效。
+- Native 固定契约仍为 1.58.2，来源 `4c16227fc34df2997ce9a84f71504e6399ecd1f4`，已有包 SHA-256 `37fa05f05b8fb4a3efdf17bfd0c612412d1fcec1c239f9f76c43bcb149b57935`；已读固定 Mac 锁文件且与本机包哈希一致，不重打包或升级契约。
+- Mac 最新统计验收采用 Issue #12 评论 7599006825／固定 `a656fdb7202d82065c287bdd99a41a1521a24138`：当前单台 0.1.64 的识别、原账、读取、自然发布、家长端同截止对账已收口，历史 12/10 冲突按用户决定保留不完整。不得重开或将其等同配额执行验收。
+- Native 原会话只读核对 0.1.64 候选源码 `43df26c55cbb04ef04862905d163a5cf6bc38de5`：Mac 仍使用 SharedAccessPolicyCache／GetSharedAccessPolicyAsync，URL 无 schemaVersion=2、响应为旧 MachineSharedAccessPolicyResponse；heartbeat 只按旧 receiver 能力发送 product-block-v1。V2 请求、响应模型、缓存／下游消费尚未完整接线；Windows 已有 V2 客户端与缓存可作代码参考，不能整仓移植或启用执行。
+- Native 禁止策略：云端保存与投影路径已查实，具体见 DESIGN 同节。已有 Santa 禁止配置不产生 Runtime 执行授权；既有 Mac 生产取证为新策略缺席、旧条目为空、Steam 映射 unresolved，不能将该历史快照冒充本轮生产重读。当前没有新的完整生产配置快照，因此“具体某条当前设置的 Runtime 保存结果”仍待同范围只读回执；不以文案或名称推断策略已存在。
+- 最小 Mac 接续：固定现有 1.58.2，贯通 V2 参数、严格模型、缓存隔离、shadow 下游只读消费及相应能力声明；复用既有通过证据，只补受影响的消费案例。禁止策略先返回独立诊断，不自动增删分类／规则、不伪造签名或映射、不主动启动／结束游戏。Issue #12 发送与接收状态以实际评论为准，不把交接送达标成 Mac 已实施。
+
+审计：Matched＝三文件精确范围、证据复用、已验统计与待接线／待实机分离；Deviated／Extra＝无；Missing＝Mac V2 完成回执、同范围生产禁止输入的新快照及未来单独批准的执行验收。提交只承载云端补验及这次核查结果，不宣称整条共享／禁止链路完成。
+
+
 ## NOW（2026-12-11）：两套云端应用统计布局集中发布
 
 已完成：PR #324合并为`f113611ffa44cfda0eb0d21f4dd664086fc738db`；主线App Runtime run48638146175及Main Console Entry run48638146145均成功。生产run48638350866仅发布两套Pages，两个部署、两个smoke、manifest均成功，evidenceErrors为空。主站deployment `486fb2d5-6274-4158-b23c-dd1fd3e7ef0f`，Runtime deployment `d0626857-79ca-4675-a351-3c58b3919052`，来源均f113611；Worker、迁移和共享准备步骤跳过。
