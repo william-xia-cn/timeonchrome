@@ -1,5 +1,10 @@
 # TASK_BOARD
 
+## 2026-12-11：Native App Control 应用列表 D1 过载
+
+- 生产日志确认 `D1 DB is overloaded` 导致控制台间歇显示 `internal_error`。T.xia 应用关联查询一次读取约 667 万行、耗时约 1.7 秒；同一孩子的观测先物化再关联的只读对照为约 1.96 万行、20 毫秒，匹配结果数相同。
+- 本轮 `santa-specialist` 只优化 Native Worker 应用列表查询并做针对性回归；不改 Santa 规则、D1 schema、Chrome 控件或其他工作线。发布后仍需在真实控制台及 Worker 日志验证过载是否消失。
+
 ## 2026-10-01：孩子用量云端发布（PO批准提交与部署）
 
 - 已上线：契约 PR #146、云端 PR #147 合并；生产基线 `76727e09fb53d8db2fd0d7de2a9f7e37d9572c0a`、Contracts `1.19.0`。受保护发布运行 [36768727441](https://github.com/william-xia-cn/timeonchrome/actions/runs/36768727441) 成功。Runtime Worker `7819e2bc-84e5-4e1b-9723-cc41991f1ebf`、Guardian `25ad9994-2cf8-46fb-abe2-961a1c09d078`、Runtime Pages `93a8485d-1976-4b5e-b7f6-b2e131986b49`、主 Pages `272c887e-4092-497d-a83f-2b5bec823b0d`，两页面 source 均为 `76727e0`。发布 manifest 已由该运行保存为 artifact；本段纯文档不重复部署。

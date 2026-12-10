@@ -484,6 +484,9 @@ export async function observeSantaEvents(
 export async function listApplications(env: Env, auth: NativeAuth, state?: string) {
   const stateFilter = state && ['REVIEW', 'IGNORE', 'BLOCK'].includes(state) ? state : null;
   const result = await env.DB.prepare(`
+    WITH child_observations AS MATERIALIZED (
+      SELECT * FROM application_observations_v1 WHERE child_id = ?
+    )
     SELECT a.id, a.display_name, a.publisher, a.team_id, a.top_level_bundle_id,
            s.state, s.block_origin, s.updated_at,
            CASE WHEN COUNT(o.id) > 0 THEN 1 ELSE 0 END AS observed,
@@ -502,14 +505,14 @@ export async function listApplications(env: Env, auth: NativeAuth, state?: strin
       JOIN account_applications_v1 a ON a.id = s.application_id
       JOIN application_memberships_v1 am ON am.application_id = a.id
       JOIN application_identities_v1 ai ON ai.id = am.identity_id
-      LEFT JOIN application_observations_v1 o
+      LEFT JOIN child_observations o
         ON o.identity_id = am.identity_id AND o.child_id = s.child_id
      WHERE s.child_id = ? AND a.account_id = ? AND a.merged_into_application_id IS NULL
      GROUP BY a.id, a.display_name, a.publisher, a.team_id, a.top_level_bundle_id,
               s.state, s.block_origin, s.updated_at
      ORDER BY CASE s.state WHEN 'REVIEW' THEN 0 WHEN 'BLOCK' THEN 1 ELSE 2 END,
               observed DESC, last_observed_at DESC, s.updated_at DESC
-  `).bind(auth.child_id, auth.account_id).all<ApplicationPresentationRow>();
+  `).bind(auth.child_id, auth.child_id, auth.account_id).all<ApplicationPresentationRow>();
   const preconfigured = await env.DB.prepare(`
     SELECT DISTINCT am.application_id
       FROM native_app_predefined_items_v1 p
