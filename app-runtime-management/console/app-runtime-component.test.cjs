@@ -18,7 +18,7 @@ function fixture(){
     AppRuntimeSession:{createRecovery(){throw Error('Embedded code must not create a second session');}},
     AppRuntimePolicy:Policy,AppRuntimeDevices:Devices,AppRuntimeTime:{beijingRange:()=>({from:0,to:86400000,label:'fixture'})},
     AppRuntimeNetwork:{friendlyError:error=>error,catalogClassificationRecords:async()=>({pending:[],processed:[],technical:[]})},
-    ComputerUsageView:{createReadCache:()=>({clear(){}}),createUsageReadSession:()=>({clear(){}}),create:()=>({invalidate(){}}),createIndependent:()=>({invalidate(){}})},
+    ComputerUsageView:{createReadCache:()=>({clear(){}}),createUsageReadSession:()=>({clear(){}}),create:()=>({invalidate(){}}),createIndependent:()=>({invalidate(){}}),createApplicationPresentation:host=>{assert.equal(host,element('#runtime-application-overview'));return{update(){},clear(){}};}},
     AppRuntimeKnowledge:{nativeApplicationsHTML:require('./app-runtime-knowledge').nativeApplicationsHTML,mount(options){assert.equal(options.root,root);knowledgeOptions=options;return{dispose(){knowledgeDisposed++;}};}}};
   vm.runInNewContext(source,context,{filename:'app-runtime.js'});
   return{mount:context.AppRuntimeManagement.mount,root,element,elements,listeners,queries,get knowledgeDisposed(){return knowledgeDisposed;},get knowledgeOptions(){return knowledgeOptions;}};
