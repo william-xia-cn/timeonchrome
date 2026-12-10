@@ -48,14 +48,15 @@
         <div id="runtime-computer-usage" hidden></div>
         <div id="runtime-web-usage" hidden></div>
         <div data-independent-app-usage class="computer-view" hidden>
-        <section class="usage-analysis-card">
+        <div id="runtime-application-overview" hidden></div>
+        <section class="usage-analysis-card" data-legacy-application>
           <div class="usage-card-head"><div><div class="usage-total-label">应用使用时间</div><strong id="total-time" class="usage-total-value">0 分钟</strong></div></div>
           <p id="application-read-note"></p><p id="outside-window-summary"></p>
           <div class="section-title"><p id="chart-caption">北京时间，按小时</p><label class="switch-label"><input id="media-toggle" type="checkbox"> 显示辅助媒体</label></div>
           <div id="usage-chart"></div><div id="category-legend" class="legend"></div>
           <div id="application-bucket-summary"></div>
         </section>
-        <section class="usage-analysis-card">
+        <section class="usage-analysis-card" data-legacy-application>
           <div class="usage-app-toolbar"><h3>应用明细</h3><label>搜索应用<input id="usage-app-search" type="search" placeholder="搜索应用名称"></label><button id="refresh-application">刷新应用</button></div>
           <p>按当前范围用量降序；同名不同对象分别显示。</p><div id="app-ranking">暂无使用记录</div>
           <details class="usage-secondary-details"><summary>应用分类明细（不是时间桶）</summary><p>分类时长不可直接相加为设备总时长</p><div id="category-ranking" class="list empty">暂无分类记录</div></details>

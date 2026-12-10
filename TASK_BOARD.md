@@ -1,5 +1,25 @@
 # TASK_BOARD
 
+## NOW（2026-12-11）：两套云端应用统计布局集中发布
+
+PO已确认第一稿并批准集中提交、推送、合并及发布主控制台和独立Runtime两套Pages。复用下述本地验证，发布前执行精确SHA的既有CI门禁，发布后核对资源版本与页面；不发布Worker、不安装Native、不修改原账、配置、统计配额口径或共享开关。下方“不提交部署”为第一稿阶段的历史边界，本次批准仅覆盖本条布局文件及其测试、文档，其他草稿排除。
+
+发布CI首次定位旧组件挂载夹具未提供createApplicationPresentation；已仅补齐该模拟接口并增加宿主绑定断言，原组件隔离/登记/保存断言保留。`node app-runtime-management/console/app-runtime-component.test.cjs`及差异检查通过；不改产品代码或降低门禁，待新SHA的CI通过后再发布。
+
+PO已批准。基线master c1ec156，独立codex/cloud-usage-layout-20261211工作树；保留原工作树草稿。仅云端前端与隔离测试，不改控件、Native、原账、配置、统计物化、配额或查询接口，不安装、不提交部署。
+
+实施checklist：①先更新本条及UI_STYLE_MAP；②两端复用应用卡片、小时/逐日总量图与明细交互，保留有效筛选及详情入口；③日24列/周7列、动态刻度、缺失/零/未来区分，四桶及特殊应用保持原值；④搜索/稳定身份排序/选择取消/范围切换及异步隔离；⑤直接相关展示与控制器测试；⑥1440×1000与390×844网页基准/主站应用/独立Runtime截图对照及Matched/Deviated/Missing/Extra审计。
+
+等级：只读UI与交互，中等。测试限computer-usage-view、Runtime应用秒统计/筛选/详情控制器和隔离浏览器；不跑后端/Native/全量回归，不触发CI或生产smoke。图只画现有小时/逐日总量，不猜分钟起止或分桶，不新增今日/本周虚构列与对象时段联动。
+
+本地实现完成，待PO查看第一稿：主站及Runtime秒统计共用createApplicationPresentation；固定24小时/7日位置、动态用量轴、零/缺失/未来状态；搜索、稳定身份排序、选择/再次取消/清除、范围切换清选择；保留Runtime筛选及原应用/分类详情入口，旧版有效展示路径不变。错误与上次读数在总量附近显示，完整诊断折叠。未修改任何读取地址、原账、配置或核算。
+
+验证证据：`node app-runtime-management/console/computer-usage-view.test.cjs`通过（含新增位置、超过60分钟、未来、排序和输入不变性）；`node app-runtime-management/console/app-runtime-time.test.js`11/11；`node --test tests/unit/usage-view-layout.test.js`12/12；`node --test tests/unit/usage-read-controllers.test.js`3/3；最终错误提示调整仅补同范围保留/异步隔离2项及对应浏览器场景，均通过。`node --check app-runtime-management/console/app-runtime.js`与`git diff --check`通过。最初时间适配测试命令误用了不存在的.cjs后缀，随后改用实际.js入口；原测试对旧DOM实现的断言已改为核对共享组件交付值，未降低零/缺失验证。
+
+实际两套页面由`application-layout.fixture.cjs`隔离响应，外部请求阻断；Runtime交互脚本13项通过。主站搜索/同名/选择取消/不发新请求/日周/前日已通过，脚本在日期和刷新等待阶段曾因加载态被误判而中断；修正等待为24列实际渲染完成后，仅补刷新失败/恢复与选中保留场景，已通过，不将前两次脚本运行记成全绿。读取范围/异步旧响应使用上述实际控制器测试证据。未连接真实家庭。
+
+目视核对：1440×1000与390×844；`web-reference-desktop.png`、`application-main-desktop.png`、`application-runtime-desktop.png`及对应`*-narrow.png`；另有两端`*-table-narrow.png`与`application-read-failure.png`。截图位于本次聊天本地visualizations目录，不含真实账号。两端文档宽度均为390，小时图内部横向滚动，长名称换行；原网页作为未修改的基准。审计①—⑥均Matched，Deviated/Missing/Extra为0；当前不支持每小时四桶/分钟起止仍按已批准范围保留，不以总量推算。未提交、推送、安装或部署。
+
 ## 2026-12-11：Native App Control 应用列表 D1 过载
 
 - 生产日志确认 `D1 DB is overloaded` 导致控制台间歇显示 `internal_error`。T.xia 应用关联查询一次读取约 667 万行、耗时约 1.7 秒；同一孩子的观测先物化再关联的只读对照为约 1.96 万行、20 毫秒，匹配结果数相同。

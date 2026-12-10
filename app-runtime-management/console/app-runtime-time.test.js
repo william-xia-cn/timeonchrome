@@ -27,7 +27,8 @@ test('application statistics notice has a real DOM target before requesting usag
   assert.match(html,/<p id="outside-window-summary"><\/p>/);
   const script=require('node:fs').readFileSync(require('node:path').join(__dirname,'app-runtime.js'),'utf8');
   const secondsRenderer=script.slice(script.indexOf('function renderSecondsUsage'),script.indexOf('function observedApps'));
-  assert.match(secondsRenderer,/ComputerUsageView\.timeDistribution/);
+  assert.match(secondsRenderer,/applicationPresentation\.update/);
+  assert.match(html,/id="runtime-application-overview"/);
 });
 
 test('实际应用渲染区分缺失基础读数与有效零秒',()=>{
@@ -35,14 +36,16 @@ test('实际应用渲染区分缺失基础读数与有效零秒',()=>{
   const renderer=script.slice(script.indexOf('function renderSecondsUsage'),script.indexOf('function observedApps'));
   const nodes=new Map();
   const $=key=>{if(!nodes.has(key))nodes.set(key,{textContent:'',innerHTML:'',classList:{remove(){}}});return nodes.get(key);};
-  const render=new Function('$','AppRuntimeTime','categoryLabels','categoryColors','state','escape','time','ComputerUsageView',renderer+';return renderSecondsUsage;')($,require('./app-runtime-time.js'),{},{},{period:'day'},String,String,require('./computer-usage-view.js'));
+  let delivered;
+  const render=new Function('$','state','range','applicationPresentation',renderer+';return renderSecondsUsage;')($,{childId:'fixture'},()=>({from:1,to:2}),{update(value){delivered=value;}});
   for(const available of [null,0,12]){
     render({totalDurationSeconds:null,availableTotalDurationSeconds:available,complete:false,missingDates:['2026-10-10'],
       buckets:[],categories:[],applications:[],instances:[],productStatus:{complete:false}});
-    const notice=$('#outside-window-summary').textContent;
+    assert.equal(delivered.totalDuration,null);assert.equal(delivered.availableTotalDuration,available);
+    const notice=require('./computer-usage-view.js').independentSummary({...delivered,durationUnit:'seconds'});
     assert.equal(notice.includes('基础用量仍有效'),available!==null);
     assert.equal(notice.includes('部分统计可用'),available!==null);
-    assert.equal(notice.includes('尚无可用基础统计'),available===null);
+    assert.equal(notice.includes('基础用量尚不可用'),available===null);
   }
 });
 

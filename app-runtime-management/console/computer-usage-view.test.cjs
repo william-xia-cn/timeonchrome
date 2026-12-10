@@ -82,6 +82,23 @@ const noNew=view.independentSummary({...appSnapshot,durationUnit:'seconds',compl
 assert.ok(noNew.includes('无新版应用记录：2026-10-01'));assert.ok(noNew.includes('空白不代表零用量'));
 assert.ok(noNew.includes('尚无已发布记录'));assert.ok(!noNew.includes('部分统计可用'));
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
+// Cloud layout: use the reported slot only; never fabricate minute positions or bucket parts.
+const slotStart=Date.parse('2026-12-10T00:00:00+08:00');
+const slotData={source:'application',durationUnit:'seconds',fromDate:'2026-12-10',toDate:'2026-12-10',
+  totalDuration:7260,complete:true,buckets:[{startAtMs:slotStart,duration:0},{startAtMs:slotStart+3600000,duration:7200},{startAtMs:slotStart+7200000,duration:60}],
+  applications:[{subjectKey:'b',displayName:'同名',duration:60,classifications:['unclassified']},{subjectKey:'a',displayName:'同名',duration:60,classifications:['other']}],categories:[],instances:[]};
+const slotBefore=JSON.stringify(slotData),slotHtml=view.applicationDistribution(slotData,slotStart+4*3600000);
+assert.equal((slotHtml.match(/data-time-slot=/g)||[]).length,24);
+assert.ok(slotHtml.includes('2小时'));assert.ok(slotHtml.includes('01时 · 2小时 0分 0秒'));
+assert.ok(slotHtml.includes('00时 · 0分 0秒'));assert.ok(slotHtml.includes('03时 · 数据缺失'));
+assert.ok(slotHtml.includes('05时 · 尚未到来'));assert.ok(!slotHtml.includes('bar-part'));
+assert.ok(view.applicationDistribution({...slotData,buckets:[{startAtMs:slotStart+5*3600000,duration:0}]},slotStart).includes('05时 · 尚未到来'),'future zero placeholder is not elapsed zero usage');
+assert.equal((view.applicationDistribution({...slotData,toDate:'2026-12-16'},slotStart).match(/data-time-slot=/g)||[]).length,7);
+assert.deepEqual(view.applicationRows(slotData).map(row=>row.item.subjectKey),['a','b']);
+assert.equal(view.applicationRows(slotData,'不匹配').length,0);
+view.independentSummary(slotData);assert.equal(JSON.stringify(slotData),slotBefore,'presentation must not mutate statistics input');
+assert.ok(controller.includes('ComputerUsageView.createApplicationPresentation'));
+assert.ok(!controller.slice(controller.indexOf('function renderSecondsUsage'),controller.indexOf('function observedApps')).includes('usage-chart'));
 const pending=deferred(),events={},host={innerHTML:'',classList:{add(){}},addEventListener(name,fn){events[name]=fn;},querySelector(){return null;}};
 const reader=view.create(host,()=>pending.promise);const work=reader.load();reader.invalidate();pending.resolve(snapshot);
 work.then(async()=>{

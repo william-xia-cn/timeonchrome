@@ -33,10 +33,10 @@ test('computer display combines explicit web buckets and non-special application
   assert.equal(buckets.rowsResult([{quotaBucket:'unknown',duration:9}]).values,null);
 });
 function host(){
-  const events={},list={innerHTML:''};
+  const events={},list={innerHTML:''},nodes=new Map([['[data-application-list]',list]]);
   return {innerHTML:'',classList:{add(){}},events,list,
     addEventListener(name,handler){events[name]=handler;},
-    querySelector(){return list;}};
+    querySelector(selector){if(!nodes.has(selector))nodes.set(selector,{innerHTML:'',value:'',insertAdjacentHTML(){}});return nodes.get(selector);}};
 }
 test('four buckets use non-special input only; other retained, unclassified not a fifth bucket',()=>{
   const sample=clone(samples.application),before=JSON.stringify(sample);
@@ -44,7 +44,7 @@ test('four buckets use non-special input only; other retained, unclassified not 
   const html=view.independentSummary(sample);
   assert.equal((html.match(/data-display-bucket=/g)||[]).length,4);
   assert.match(html,/应用使用时间/);assert.match(html,/1小时 30分 0秒/);
-  assert.match(html,/特殊应用用量：30分 0秒/);
+  assert.match(html,/特殊应用：30分 0秒/);
   assert.equal(JSON.stringify(sample),before,'no source mutation, total or quota recomputation');
   sample.applicationUsage.nonSpecialCategories.unknown=55;
   assert.equal(view.applicationBuckets(sample).complete,false);
@@ -106,10 +106,11 @@ test('application uses web overview and table hierarchy while preserving identit
   const html=view.independentSummary(sample);
   assert.equal((html.match(/<section class="usage-analysis-card">/g)||[]).length,2);
   assert.match(html,/<div class="usage-date-nav computer-toolbar">/);
-  assert.ok(html.indexOf('class="usage-distribution"')<html.indexOf('<div class="usage-bucket-summary">'));
+  assert.ok(html.indexOf('class="usage-distribution usage-application-distribution"')<html.indexOf('<div class="usage-bucket-summary">'));
   assert.match(html,/\.computer-view \.usage-distribution\{min-width:0\}/);
   assert.match(html,/<th>管理对象<\/th><th>分类<\/th><th>当前范围用量<\/th>/);
-  assert.match(html,/<details><summary>对象详情<\/summary>管理对象：<code>/);
+  assert.match(html,/data-application-detail/);
+  assert.match(html,/data-application-select="fixture:machine-a:editor"/);
   assert.match(html,/fixture:machine-a:editor/);
   assert.match(html,/fixture:machine-b:editor/);
   assert.match(html,/data-application-search/);
@@ -147,8 +148,8 @@ test('page refresh preserves the active reader, while inactive readers are inval
   assert.match(main,/if\(!application\)cloudApplicationReader\.invalidate\(\)/);
   const runtime=fs.readFileSync('app-runtime-management/console/app-runtime.js','utf8');
   assert.match(runtime,/if\(state\.usageKind!=='computer'\)computerReader\.invalidate\(\)/);
-  assert.match(runtime,/data-usage-app="\$\{index\}">查看使用详情/);
-  assert.match(runtime,/appRows\.map\(\(\{item,index\}\)/);
+  assert.match(runtime,/onDetail:index=>openUsageDetail\('app',String\(index\)\)/);
+  assert.match(runtime,/ComputerUsageView\.createApplicationPresentation/);
   const html=fs.readFileSync('app-runtime-management/console/index.html','utf8');
   assert.match(html,/data-independent-app-usage class="computer-view"/);
   assert.match(html,/id="app-ranking"/);

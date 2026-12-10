@@ -1,0 +1,38 @@
+// Run only against application-layout.fixture.cjs. No production URLs or credentials.
+globalThis.checkApplicationLayout=async function(){
+  if(location.hostname!=='127.0.0.1'||location.port!=='47639')throw Error('ISOLATED_FIXTURE_ONLY');
+  const runtime=location.pathname.includes('/console/');
+  const root=document.querySelector(runtime?'#runtime-application-overview':'#cloud-application-usage');
+  const results=[];
+  const check=(name,value)=>{if(!value)throw Error(name);results.push(name);};
+  const wait=async predicate=>{for(let i=0;i<100;i++){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,30));}throw Error('UI did not settle');};
+  const click=selector=>{const node=root.querySelector(selector);if(!node)throw Error('missing '+selector);node.click();};
+  const search=value=>{const input=root.querySelector('[data-application-search]');input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));};
+  await wait(()=>root.querySelectorAll('[data-time-slot]').length===24);
+  const total=root.querySelector('.usage-total-value').textContent,buckets=[...root.querySelectorAll('[data-display-bucket]')].map(node=>node.textContent);
+  const queries=fixtureRequests.length;
+  check('one chart / four buckets',root.querySelectorAll('.usage-plot').length===1&&buckets.length===4);
+  search('浏览器');check('same-name identities stay separate',root.querySelectorAll('[data-application-key]').length===2);
+  click('[data-application-key="fixture:c"]');check('select shows object identity',root.querySelector('[data-application-detail]').textContent.includes('fixture:c'));
+  click('[data-application-key="fixture:c"]');check('same object toggles off',!root.querySelector('.is-selected'));
+  click('[data-application-key="fixture:d"]');click('[data-application-clear]');check('clear selection restores list',!root.querySelector('.is-selected'));
+  search('不存在');check('empty search',root.querySelector('[data-application-list]').textContent.includes('没有匹配'));
+  search('');click('[data-application-key="fixture:a"]');
+  check('selection leaves chart / totals intact',root.querySelector('.usage-total-value').textContent===total&&JSON.stringify([...root.querySelectorAll('[data-display-bucket]')].map(node=>node.textContent))===JSON.stringify(buckets));
+  check('selection and search do not query',fixtureRequests.length===queries);
+  if(runtime)check('existing object detail action retained',!!root.querySelector('[data-application-open="0"]'));
+  const week=document.querySelector(runtime?'[data-period="week"]':'[data-cloud-usage-period="week"]')||[...document.querySelectorAll('button')].find(node=>node.textContent==='周');
+  week.click();await wait(()=>root.querySelectorAll('[data-time-slot]').length===7);
+  check('week chart and cleared selection',!root.querySelector('.is-selected'));
+  const day=document.querySelector(runtime?'[data-period="day"]':'[data-cloud-usage-period="day"]')||[...document.querySelectorAll('button')].find(node=>node.textContent==='日');
+  day.click();await wait(()=>root.querySelectorAll('[data-time-slot]').length===24);
+  const dayLabel=root.querySelector('.usage-date-nav span').textContent;
+  click('[data-application-period="previous"]');await wait(()=>root.querySelectorAll('[data-time-slot]').length===24&&root.querySelector('.usage-date-nav span')?.textContent!==dayLabel);
+  check('previous date renders existing hourly data',root.querySelectorAll('[data-time-slot]').length===24);
+  click('[data-application-period="today"]');await wait(()=>root.querySelector('.usage-date-nav span')?.textContent===dayLabel);
+  fixtureFail=true;click('[data-independent-retry]');await wait(()=>root.textContent.includes('上次有效统计'));
+  check('same-scope failure retains total',root.querySelector('.usage-total-value').textContent===total);
+  fixtureFail=false;click('[data-independent-retry]');await wait(()=>root.querySelectorAll('[data-time-slot]').length===24&&!root.textContent.includes('上次有效统计'));
+  check('refresh recovers',root.querySelectorAll('[data-time-slot]').length===24);
+  return {surface:runtime?'Runtime':'主控制台',passed:results};
+};
