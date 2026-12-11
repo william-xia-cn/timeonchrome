@@ -16,6 +16,9 @@
 - **Steam 策略来源及能力**：Runtime 从家庭 V4 产品目录的孩子 `blocked` 绑定编译 `programInstanceExecutionPolicy`。普通应用分类、Santa 和网页黑名单各有各的来源。机器未上报 `program-instance-execution-policy-v1` 时下发投影移除此字段。`b2f2db2` 心跳仅按条件上报 `product-block-v1`。既有生产只读证据对应 0.1.64，能力数组为空，孩子策略版本 328 无新策略字段，旧禁止条目为空。该证据不作为 0.1.74 实际心跳或当前策略版本读回。
 - **Steam 实例映射及实机待验**：既有只读证据的 V4 目录版本 11 有 Steam 产品，无启用的 macOS 归属规则及该孩子的 Steam 禁止绑定。该受保护范围有 174 个未解析实例，映射采用的证据修订与实例一致，无法仅凭显示名把其中某一实例确认为 Steam。Mac 先前现场报告记录原生 Steam 严格签名验证失败，实例只提供可核实的二进制哈希，映射仍为 `unresolved`。仍待 Mac 回传同一受保护范围下的目标实例、目录和证据修订的脱敏对应结论，Steam 执行未实机验收。见 [云端只读取证](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7600138143) 和 [Mac 映射报告](https://github.com/william-xia-cn/TimeWhereNative/blob/0e279a1089098ebe51be7424922dd41dea7e6f54/agents/macos/MAC-NATIVE-STEAM-POLICY-GAP-2026-12-10.md#L20)。
 
+- **该次实机 30 秒预算归因：无法确认**。只对已归属原机的三条 POST 用秒级窗口回读 Cloudflare 请求号。北京时间 03:15:28.239（`…9630d2d3`）、03:16:01.869（`…e8f203a3`）、03:17:08.544（`…93026e12`），均为 HTTP 200。第一、第三条属同一受保护分配，第二条属另一分配。三个请求号各自独立，历史记录没有同轮关联号、GET 发送或取消阶段。本次复用原机 GET 未见到达和该窗生产终端日志为空的证据。隔离验证已证实该缺陷可造成阻塞，现存记录无法确认这台 Mac 当轮确实耗尽 30 秒预算。已沿 [Issue #12](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7632453338) 回传。
+- 此历史窗口取证已收口，结论保留为无法确认，无需重复查询该段日志。Steam 实例映射继续待确认。
+
 ## COMPLETED（2026-12-12，本地）：两套云端应用统计按网页布局展示
 
 PO 已批准仅修改主控制台和独立 Runtime 的应用统计展示。按顺序实施：① 两端复用网页卡片、7 日周图、24 列网格及表格样式；② 读取现有对象小时记录，按已知类别着色，当前特殊应用用斜线，允许累计超过 60 分钟，选中对象描边、其余淡化；③ 复用日／周及当前应用策略 GET，显示逐日四桶、今日／本周明细和当前单应用日限额；④ 核对两个真实页面入口及桌面／窄屏截图。
