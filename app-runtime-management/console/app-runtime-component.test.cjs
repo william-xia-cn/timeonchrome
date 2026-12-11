@@ -72,7 +72,8 @@ function fixture(){
     range:()=>usageRange,$:()=>({value:'isolated-machine'}),renderUsage:()=>paints.push(usageState.usage),
     applicationReadCache:{async read(key,read){return{value:await read()};}},
     runtime:path=>{const pending=deferred();usageRequests.push({path,...pending});return pending.promise;},
-    AppRuntimeTime:{applicationIdentityView:value=>value},AppRuntimeNetwork:{friendlyError:error=>error},
+    live:()=>true,ComputerUsageView:{readApplicationDisplay:async()=>({})},
+    AppRuntimeTime:{applicationIdentityView:value=>({...value})},AppRuntimeNetwork:{friendlyError:error=>error},
     showError(){throw Error('A stale authentication error must not reopen login');}};
   vm.createContext(usageContext);vm.runInContext(usageFunction,usageContext);
   const firstUsage=usageContext.loadUsage();
@@ -83,7 +84,8 @@ function fixture(){
   const latest={totalDuration:60,childId:'child-b'};
   usageRequests[1].resolve(latest);await secondUsage;
   usageRequests[0].resolve({totalDuration:999,childId:'child-a'});await firstUsage;
-  assert.equal(usageState.usage,latest,'old child/day response cannot replace the new selection');
+  const latestDisplay=usageState.usage;
+  assert.deepEqual({...latestDisplay,applicationDisplay:undefined},{...latest,applicationDisplay:undefined},'old child/day response cannot replace the new selection');
   assert(!paints.some(value=>value?.totalDuration===999));
   const abandonedUsage=usageContext.loadUsage();
   usageState.usageKind='web';await usageContext.loadUsage();
@@ -92,9 +94,9 @@ function fixture(){
   assert.equal(usageState.usageError,null,'old application errors cannot cover the web tab');
   usageState.usageKind='application';
   const failedRefresh=usageContext.loadUsage({refresh:true});
-  assert.equal(usageState.usage,latest,'same-scope refresh keeps valid statistics while loading');
+  assert.equal(usageState.usage,latestDisplay,'same-scope refresh keeps valid statistics while loading');
   usageRequests[3].reject(Error('temporary offline'));await failedRefresh;
-  assert.equal(usageState.usage,latest,'same-scope failure must retain valid statistics');
+  assert.equal(usageState.usage,latestDisplay,'same-scope failure must retain valid statistics');
   assert.match(usageState.usageError,/temporary offline/);
   usageRange={from:20,to:21};
   const differentDay=usageContext.loadUsage();

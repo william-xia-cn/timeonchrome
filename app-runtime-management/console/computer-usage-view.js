@@ -74,12 +74,6 @@ function usageStyle(){
   .computer-view .usage-source-table th,.computer-view .usage-source-table td{padding:12px;border-bottom:1px solid var(--border,#dce7e3)}
   .computer-view .usage-source-table th{background:var(--bg,#f6f9f8);color:var(--muted,#697d78)}
   .computer-view .usage-source-table td:last-child{text-align:right;white-space:nowrap}
-  .computer-view .usage-application-table{table-layout:fixed}
-  .computer-view .usage-application-table th:first-child{width:54%}
-  .computer-view .usage-application-table td{vertical-align:top;overflow-wrap:anywhere}
-  .computer-view .usage-application-table details{font-size:12px;color:var(--muted,#697d78);margin-top:4px}
-  .computer-view .usage-application-table summary{cursor:pointer}
-  .computer-view .usage-application-table code{white-space:normal;overflow-wrap:anywhere}
   .computer-view .usage-distribution{min-width:0}
   .computer-view .usage-distribution h3{font-size:13px;font-weight:400;color:var(--muted,#697d78)}
   .computer-view .usage-list-toolbar{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:12px}
@@ -88,29 +82,72 @@ function usageStyle(){
   @media(max-width:600px){.computer-view section.usage-analysis-card{padding:14px}.computer-view .usage-card-head{display:grid;gap:14px}.computer-view .usage-date-nav{justify-content:flex-start}.computer-view .usage-date-nav>span{width:100%}.computer-view .usage-total-value{font-size:26px}}
   @media(max-width:600px){.computer-view section{padding:16px}.computer-view .computer-metrics{grid-template-columns:1fr}.computer-view .computer-metric strong{font-size:26px}.usage-four-buckets{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.usage-app-toolbar input{width:100%}.usage-app-row{grid-template-columns:minmax(0,1fr);gap:6px}}
   .usage-application-view{font-family:inherit;font-size:14px}
-  .computer-view.usage-application-view .usage-analysis-card{padding:22px 24px;border-radius:12px}
+  .computer-view.usage-application-view .usage-analysis-card{padding:18px 20px}
   .computer-view.usage-application-view .usage-total-value{font-size:32px;line-height:1.3}
-  .usage-application-view .usage-source-stamp{font-size:12px;margin:0 0 20px}
-  .usage-chart-heading{display:flex;align-items:center;justify-content:space-between;color:#697d78;font-size:13px;margin:18px 0 10px}
-  .usage-plot{display:grid;grid-template-columns:48px minmax(0,1fr);gap:8px}
-  .usage-y-axis{height:200px;display:flex;flex-direction:column;justify-content:space-between;text-align:right;font-size:11px;color:#697d78}
-  .usage-application-distribution .usage-time-bars{height:226px;padding:0;gap:6px;min-width:650px}
-  .usage-application-distribution .usage-bar-track{height:200px;background-image:linear-gradient(to top,#e9efed 1px,transparent 1px);background-size:100% 25%}
-  .usage-application-distribution .usage-bar-track.is-missing{background:repeating-linear-gradient(135deg,#f0f3f2,#f0f3f2 4px,#fff 4px,#fff 8px)}
-  .usage-application-distribution .usage-bar-track.is-future{background:#fafbfb}
+  .usage-application-view .usage-source-stamp{font-size:12px;margin:0 0 12px}
   .computer-view .usage-chart-note{font-size:12px;margin:10px 0 16px}
-  .usage-application-view .usage-bucket-summary{border-top:1px solid #e4eeea;padding-top:18px;margin-top:16px}
+  .usage-application-view .usage-bucket-summary{margin-top:16px}
   .usage-application-view .usage-bucket-summary h3{display:none}
   .usage-application-view .usage-four-buckets p{font-size:15px}
   .usage-application-view .usage-app-toolbar label{margin-left:auto}
   .usage-search-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   .computer-view .usage-object-button{border:0;background:transparent;text-align:left;padding:0;min-height:32px;font-weight:650;overflow-wrap:anywhere;color:inherit}
-  .usage-application-table .is-selected{background:#edf6ff;box-shadow:inset 3px 0 #1d6ff2}
-  .usage-application-table tbody tr{cursor:pointer}
   .usage-object-detail{margin-top:14px;padding:16px;background:#f7faf9;border:1px solid #dce7e3;border-radius:10px;overflow-wrap:anywhere}
   .usage-object-detail header{display:flex;justify-content:space-between;align-items:center;gap:12px}
   .usage-object-detail code{white-space:normal}
-  @media(max-width:600px){.computer-view.usage-application-view .usage-analysis-card{padding:16px}.usage-application-view .usage-app-toolbar label{margin-left:0;width:100%;order:3}.usage-application-view .usage-app-toolbar input{width:100%}.computer-view .usage-application-table th:first-child{width:44%}.computer-view .usage-application-table th,.computer-view .usage-application-table td{padding:10px 6px;font-size:12px}.computer-view .usage-application-table td:last-child{white-space:normal}.usage-plot{grid-template-columns:40px minmax(0,1fr)}.usage-application-view .usage-four-buckets p{font-size:13px}}
+  @media(max-width:600px){.usage-application-view .usage-app-toolbar label{margin-left:0;width:100%;order:3}.usage-application-view .usage-app-toolbar input{width:100%}.usage-application-view .usage-four-buckets p{font-size:13px}}
+  .usage-application-view .usage-card-head{margin-bottom:12px}
+  .app-usage-chart-title{font-size:12px;color:var(--muted,#697d78);margin:10px 0 8px}
+  .app-usage-week{display:flex;align-items:end;gap:8px;height:120px;border-bottom:1px solid var(--border,#dce7e3);padding-top:6px}
+  .app-usage-date{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:2px;text-align:center}
+  .app-usage-date small{font-size:10px}
+  .app-usage-week-bar{display:flex;flex-direction:column-reverse;min-height:2px;border-radius:4px 4px 0 0;overflow:hidden;background:#f1f2f1}
+  .app-usage-week-bar.is-missing{background:#e9efed;border:1px dashed #8b9c97}
+  .app-usage-week-bar.is-partial{outline:1px dashed #697d78}
+  .app-usage-scroll{overflow:auto;overscroll-behavior-x:contain;max-height:560px}
+  .app-usage-grid{min-width:880px;display:grid;grid-template-columns:28px minmax(0,1fr);gap:8px}
+  .app-usage-hours{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px}
+  .app-usage-axis,.app-usage-hour{position:relative;min-width:0;height:calc(var(--plot-height) + 22px)}
+  .app-usage-axis span,.app-usage-hour-label{position:absolute;font-size:11px;color:var(--muted,#697d78)}
+  .app-usage-axis span{right:0;transform:translateY(50%)}
+  .app-usage-hour-label{bottom:0;width:100%;text-align:center}
+  .app-usage-track{position:absolute;inset:0 0 22px;border-left:1px solid var(--border,#dce7e3);background:repeating-linear-gradient(to top,#00b89422 0 1px,transparent 1px 25px)}
+  .app-usage-track.is-missing{border:1px dashed #8b9c97;background-color:#f4f6f5}
+  .app-usage-track.is-future{background-color:#fafbfa}
+  .app-usage-sixty{position:absolute;left:0;right:0;bottom:300px;border-top:1px solid #9eb8b0;pointer-events:none}
+  .app-usage-overflow{position:absolute;right:0;top:0;z-index:4;background:#fff;color:#74460e;font-size:10px;white-space:nowrap;padding:0 2px}
+  .app-usage-mark{position:absolute;left:10%;right:10%;min-height:1px;z-index:1;border-radius:3px;background:#64748b}
+  .app-usage-mark.is-selected{outline:2px solid var(--text,#203b35);outline-offset:1px;z-index:3}
+  .app-usage-mark.is-muted{opacity:.18}
+  .app-usage-mark.special,.app-usage-legend .special{background:repeating-linear-gradient(135deg,#edf5f3 0 6px,#55988e 6px 7px,#edf5f3 7px 12px);box-shadow:inset 0 0 0 1px #83a9a3}
+  .app-usage-legend{display:flex;flex-wrap:wrap;gap:8px 16px;margin:10px 0 0;font-size:12px}
+  .app-usage-legend span{display:inline-flex;align-items:center;gap:6px}
+  .app-usage-legend i{width:10px;height:10px;display:inline-block;border-radius:2px;background:#64748b}
+  .app-usage-mark:focus-visible{outline:2px solid var(--text,#203b35);z-index:4}
+  .app-usage-sort{display:inline-flex;border:1px solid var(--border,#dce7e3);border-radius:8px;overflow:hidden}
+  .computer-view .app-usage-sort button{border:0;border-radius:0;font-size:13px;font-weight:650;color:var(--muted,#697d78)}
+  .computer-view .app-usage-sort button[aria-pressed="true"]{background:#2563eb;color:#fff}
+  .app-usage-list-bar{margin-bottom:12px}
+  .computer-view .app-usage-table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}
+  .app-usage-table th{font-weight:650;color:var(--muted,#697d78);background:rgba(0,0,0,.025)}
+  .app-usage-table th,.app-usage-table td{padding:9px 10px;border-bottom:1px solid var(--border,#dce7e3);vertical-align:middle;overflow-wrap:anywhere}
+  .app-usage-table tbody tr{cursor:pointer}
+  .app-usage-table tbody tr:hover{background:#2563eb09}
+  .app-usage-table .is-selected{background:#2563eb10;box-shadow:inset 3px 0 #2563eb}
+  .app-usage-name-icon{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:7px;background:#2563eb1a;color:#1d6ff2;margin-right:8px}
+  .app-usage-range-stamp{font-size:12px;margin:5px 0}
+  @media(max-width:600px){
+    .computer-view.usage-application-view .usage-analysis-card{padding:14px}
+    .app-usage-sort{flex:1}.app-usage-sort button{flex:1}
+    .app-usage-table,.app-usage-table tbody,.app-usage-table tr,.app-usage-table td{display:block;width:100%;box-sizing:border-box}
+    .app-usage-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+    .app-usage-table tr{padding:8px 10px;margin-bottom:8px;border:1px solid var(--border,#dce7e3);border-radius:9px}
+    .app-usage-table td{display:grid;grid-template-columns:84px minmax(0,1fr);gap:8px;border:0;padding:5px 0;text-align:left}
+    .app-usage-table td::before{content:attr(data-label);color:var(--muted,#697d78);font-weight:650}
+    .app-usage-table td:first-child{display:block;margin-bottom:4px;border-bottom:1px solid var(--border,#dce7e3)}
+    .app-usage-table td:first-child::before{display:none}
+    .computer-view .usage-date-nav button{min-height:44px}
+  }
   </style>`;
 }
 function timeDistribution(snapshot,inline=false){
@@ -127,63 +164,264 @@ function timeDistribution(snapshot,inline=false){
     }).join('')+'</div></div>':'<p>当前范围暂无可用时间分布。</p>')+
     (rows.some(row=>!validSeconds(row.duration))?'<p>斜纹表示统计缺失，不代表零用量。</p>':'')+'</'+tag+'>';
 }
-// Position totals in their reported hour/day. Absent slots remain absent; no allocation or re-accounting.
-function applicationDistribution(snapshot,now=Date.now()){
-  const hourly=snapshot.fromDate===snapshot.toDate;
-  const start=Date.parse(snapshot.fromDate+'T00:00:00+08:00'),step=hourly?3600000:86400000;
-  const end=Date.parse(snapshot.toDate+'T00:00:00+08:00')+86400000;
-  if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)return timeDistribution(snapshot,true);
-  const count=hourly?24:Math.min(7,Math.ceil((end-start)/step));
-  const slots=Array.from({length:count},(_,index)=>{
-    const at=start+index*step;
-    const matches=(snapshot.buckets||[]).filter(row=>Number.isFinite(row.startAtMs)&&row.startAtMs>=at&&row.startAtMs<at+step);
-    const row=matches.length===1?matches[0]:null;
-    return {at,value:row?.duration,known:validSeconds(row?.duration)&&!(at>now&&row.duration===0),future:at>now,
-      label:hourly?String(index).padStart(2,'0'):new Date(at+28800000).toISOString().slice(5,10)};
+const dayMs=86400000, hourMs=3600000;
+const beijingStart=date=>Date.parse(date+'T00:00:00+08:00');
+const beijingDate=ms=>new Date(ms+8*hourMs).toISOString().slice(0,10);
+const bucketKeys=Object.keys(bucketColors);
+const appCategoryBucket={study:'study',composite:'composite',unclassified:'composite',
+  restrictedEntertainment:'rest',other:'other',blocked:'other'};
+const objectKey=target=>typeof target?.machineId==='string'&&typeof target.nativeId==='string'
+  ?JSON.stringify([target.machineId,target.nativeId]):null;
+const colorStyle=key=>bucketColors[key]?'background:'+bucketColors[key]:'';
+const displaySeconds=value=>validSeconds(value)?durationSeconds(value):'暂不可用';
+
+function applicationPolicyEntries(policy){
+  if(!Number.isSafeInteger(policy?.version)||policy.version<0)return null;
+  if(policy.nativeApplications===undefined)return new Map();
+  if(!Array.isArray(policy.nativeApplications))return null;
+  const entries=new Map();
+  for(const row of policy.nativeApplications){
+    const key=objectKey(row?.target);
+    if(!key||entries.has(key))return null;
+    entries.set(key,row);
+  }
+  return entries;
+}
+
+// Enrich only the presentation. Supplemental snapshots never replace the primary statistics.
+async function readApplicationDisplay(snapshot,{readRange,readPolicy,isCurrent=()=>true,now=Date.now()}){
+  const start=beijingStart(snapshot.fromDate),hourly=snapshot.fromDate===snapshot.toDate;
+  const monday=start-((new Date(start+8*hourMs).getUTCDay()+6)%7)*dayMs;
+  const dates=Array.from({length:7},(_,i)=>beijingDate(monday+i*dayMs));
+  const today=beijingDate(now),dayDate=hourly?snapshot.fromDate:today;
+  const already=new Map([[snapshot.fromDate+'/'+snapshot.toDate,snapshot]]);
+  const requireCurrent=()=>{if(!isCurrent())throw new Error('SELECTION_CHANGED');};
+  const optional=async(from,to=from)=>{
+    requireCurrent();
+    const key=from+'/'+to;
+    if(!already.has(key))already.set(key,Promise.resolve().then(()=>readRange(from,to)).then(value=>
+      value?.durationUnit==='seconds'&&value.fromDate===from&&value.toDate===to?value:null,
+      error=>{if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')throw error;return null;}));
+    return already.get(key);
+  };
+  const policyRead=Promise.resolve().then(()=>{requireCurrent();return readPolicy();}).then(applicationPolicyEntries,
+    error=>{if(error?.status===401||error?.code==='AUTH_RECOVERY_FAILED')throw error;return null;});
+  const daily=new Map();
+  let next=0;
+  const fill=async()=>{
+    while(next<dates.length){
+      const date=dates[next++];
+      if(date<=today)daily.set(date,await optional(date));
+    }
+  };
+  const [policy,day,week]=await Promise.all([policyRead,
+    dayDate<=today?optional(dayDate):null,optional(dates[0],dates.at(-1)),fill(),fill()]);
+  requireCurrent();
+  return {policy,day,week,dayDate,today,weekDays:dates.map(date=>({date,
+    value:daily.get(date)||null,future:date>today}))};
+}
+
+function applicationSpecial(entries,key){
+  if(!entries||!key)return null;
+  const entry=entries.get(key);
+  return !entry?false:typeof entry.specialApplication==='boolean'?entry.specialApplication:null;
+}
+
+function applicationHourSlots(snapshot,now){
+  const date=snapshot.fromDate,start=beijingStart(date),day=snapshot.days?.find(row=>row.date===date);
+  const targets=new Map((snapshot.applications||[]).map(item=>[item.subjectKey,objectKey(item.target)]));
+  const slots=Array.from({length:24},(_,hour)=>({hour,label:String(hour).padStart(2,'0'),future:start+hour*hourMs>now,
+    reported:null,marks:[],total:0}));
+  for(const row of day?.hours||[]){
+    const slot=slots[row.hour];
+    if(!Number.isInteger(row.hour)||!slot||!validSeconds(row.duration))continue;
+    if(row.kind==='total'){slot.reported=row.duration;continue;}
+    if(row.kind!=='subject'||typeof row.subjectKey!=='string'||!row.subjectKey||row.duration===0)continue;
+    const special=applicationSpecial(snapshot.applicationDisplay?.policy,objectKey(row.target)||targets.get(row.subjectKey));
+    const classes=Array.isArray(row.classifications)?row.classifications:[];
+    const buckets=new Set(classes.map(key=>Object.hasOwn(appCategoryBucket,key)?appCategoryBucket[key]:null));
+    const bucket=buckets.size===1?[...buckets][0]:null;
+    slot.marks.push({key:row.subjectKey,name:row.displayName||'未命名应用',seconds:row.duration,
+      color:special===true?'special':special===false&&bucket?bucket:'neutral',
+      note:special===true?'特殊应用（按当前设置）':special===null?'特殊状态未知':
+        bucket?webBuckets.labels[bucket]:buckets.size>1?'分类无法拆分':'分类信息缺失'});
+    slot.total+=row.duration;
+  }
+  for(const row of snapshot.buckets||[]){
+    const hour=(row.startAtMs-start)/hourMs;
+    if(Number.isInteger(hour)&&slots[hour]&&slots[hour].reported===null&&validSeconds(row.duration))slots[hour].reported=row.duration;
+  }
+  for(const slot of slots){
+    slot.marks.sort((a,b)=>a.key.localeCompare(b.key));
+    if(!slot.marks.length&&slot.reported>0){
+      slot.marks.push({key:null,name:'该小时总用量',seconds:slot.reported,color:'neutral',note:'对象小时明细暂不可用'});
+      slot.total=slot.reported;
+    }
+    if(slot.total>0||slot.reported>0)slot.future=false;
+  }
+  return slots;
+}
+
+function applicationWeekChart(snapshot,now){
+  const start=beijingStart(snapshot.fromDate);
+  if(!Number.isFinite(start))return '';
+  const monday=start-((new Date(start+8*hourMs).getUTCDay()+6)%7)*dayMs;
+  const days=snapshot.applicationDisplay?.weekDays||Array.from({length:7},(_,i)=>{
+    const date=beijingDate(monday+i*dayMs);
+    return {date,value:snapshot.fromDate===date&&snapshot.toDate===date?snapshot:null,future:date>beijingDate(now)};
   });
-  const max=Math.max(60,...slots.filter(slot=>slot.known).map(slot=>slot.value));
-  const interval=Math.max(60,Math.ceil(max/4/60)*60),ceiling=interval*4;
-  const axis=value=>value>=3600?(value/3600).toLocaleString('zh-CN',{maximumFractionDigits:1})+'小时':value/60+'分';
-  return '<div class="usage-distribution usage-application-distribution"><div class="usage-chart-heading"><span>'+(hourly?'每小时使用':'每日使用')+'</span><span class="usage-total-legend"><i aria-hidden="true"></i>总用量</span></div><div class="usage-plot"><div class="usage-y-axis">'+[4,3,2,1,0].map(tick=>'<span>'+axis(interval*tick)+'</span>').join('')+'</div><div class="usage-chart-scroll"><div class="usage-time-bars">'+slots.map(slot=>{
-    const status=slot.known?durationSeconds(slot.value):slot.future?'尚未到来':'数据缺失';
-    const description=slot.label+(hourly?'时':'')+' · '+status;
-    return '<div class="usage-time-column" data-time-slot="'+slot.label+'" title="'+esc(description)+'" aria-label="'+esc(description)+'"><div class="usage-bar-track'+(!slot.known?(slot.future?' is-future':' is-missing'):'')+'">'+(slot.known?'<div class="usage-bar-fill" style="height:'+slot.value/ceiling*100+'%"></div>':'')+'</div><small>'+slot.label+'</small></div>';
-  }).join('')+'</div></div></div><p class="usage-chart-note">北京时间 · '+(hourly?'每柱为该小时累计用量，不表示连续起止时刻。':'每柱为该日累计用量。')+(slots.some(slot=>!slot.known&&!slot.future)?' 斜纹表示数据缺失。':'')+(slots.some(slot=>!slot.known&&slot.future)?' 未来时段尚未到来。':'')+'</p></div>';
+  const columns=days.map(({date,value,future})=>{
+    const result=value?applicationBuckets(value):null;
+    const empty=value?.complete===true&&value.totalDuration===0;
+    const values=result?.values||(empty?webBuckets.empty():null);
+    return {date,future,values,complete:empty||result?.complete===true,
+      cutoff:value?.days?.find(day=>day.date===date)?.settledThroughMs,
+      total:values?Object.values(values).reduce((sum,n)=>sum+n,0):0};
+  });
+  const max=Math.max(1,...columns.map(day=>day.total));
+  return '<div class="app-usage-chart-title">本周每日结构</div><div class="app-usage-week">'+columns.map(day=>{
+    const label=day.date.slice(5);
+    const status=day.future?'尚未到来':!day.values?'四桶暂不可用':
+      bucketKeys.map(key=>webBuckets.labels[key]+' '+durationSeconds(day.values[key])).join(' ／ ')+
+      (day.complete?'':'（已知部分）')+(Number.isSafeInteger(day.cutoff)?' · 截止 '+time(day.cutoff):'');
+    const description=esc(label+' · '+status);
+    return '<div class="app-usage-date" data-week-date="'+day.date+'" tabindex="0" title="'+description+'" aria-label="'+description+'">'+
+      '<div class="app-usage-week-bar'+(!day.values&&!day.future?' is-missing':day.values&&!day.complete?' is-partial':'')+
+      '" style="height:'+Math.max(2,day.total/max*100)+'%">'+
+      (day.total?bucketKeys.filter(key=>day.values[key]>0).map(key=>'<span style="'+colorStyle(key)+';height:'+day.values[key]/day.total*100+'%"></span>').join(''):'')+
+      '</div><small>'+label+'</small></div>';
+  }).join('')+'</div>'+
+    (columns.some(day=>!day.future&&(!day.values||!day.complete))?'<p class="usage-chart-note">虚线标示四桶缺失或仅有部分读数。</p>':'');
+}
+
+function applicationDistribution(snapshot,now=Date.now()){
+  if(snapshot.fromDate!==snapshot.toDate)return applicationWeekChart(snapshot,now);
+  if(!Number.isFinite(beijingStart(snapshot.fromDate)))return '';
+  const slots=applicationHourSlots(snapshot,now);
+  const largest=Math.max(3600,...slots.map(slot=>slot.total));
+  // The first 60 minutes use the webpage's 300px plot. Very large values can scroll within this chart.
+  const height=Math.ceil(largest/300)*25+(largest>3600?16:0);
+  const ticks=[0,15,30,45,60];
+  const legend=bucketKeys.map(key=>'<span><i style="'+colorStyle(key)+'"></i>'+webBuckets.labels[key]+'</span>').join('');
+  return '<div class="app-usage-chart-title">24 小时累计用量</div><div class="app-usage-scroll" tabindex="0" aria-label="应用小时图，可滚动">'+
+    '<div class="app-usage-grid" style="--plot-height:'+height+'px"><div class="app-usage-axis" aria-hidden="true">'+
+    ticks.map(n=>'<span style="bottom:'+(22+n*5)+'px">'+n+'</span>').join('')+
+    '</div><div class="app-usage-hours">'+slots.map(slot=>{
+      const known=slot.reported!==null||slot.marks.length;
+      const status=slot.future?'尚未到来':known?durationSeconds(slot.total):'数据缺失';
+      const description=esc(slot.label+'时 · '+status);
+      let bottom=0;
+      const marks=slot.marks.map(mark=>{
+        const label=esc(slot.label+'时 · '+mark.name+' · '+durationSeconds(mark.seconds)+' · '+mark.note);
+        const style='bottom:'+bottom/12+'px;height:'+mark.seconds/12+'px;'+colorStyle(mark.color);
+        bottom+=mark.seconds;
+        return '<span class="app-usage-mark '+mark.color+'" tabindex="0"'+
+          (mark.key?' data-app-hour-object="'+esc(mark.key)+'"':'')+
+          ' title="'+label+'" aria-label="'+label+'" style="'+style+'"></span>';
+      }).join('');
+      return '<div class="app-usage-hour" data-time-slot="'+slot.label+'" title="'+description+'" aria-label="'+description+'">'+
+        '<div class="app-usage-track'+(slot.future?' is-future':!known?' is-missing':'')+'">'+marks+
+        (largest>3600?'<i class="app-usage-sixty" aria-hidden="true"></i>':'')+
+        (slot.total>3600?'<span class="app-usage-overflow" title="'+esc('超出 '+durationSeconds(slot.total-3600))+'">+'+
+          esc(durationSeconds(slot.total-3600).replace('小时 ','时').replace('分 ','分'))+'</span>':'')+
+        '</div><span class="app-usage-hour-label">'+slot.label+'</span></div>';
+    }).join('')+'</div></div></div><p class="usage-chart-note">北京时间 · 每格 5 分钟 · 按应用累计，可能重叠。色块从底部排列，不表示实际起止和先后。'+
+    (slots.some(slot=>slot.future)?' 浅色列表示尚未到来。':'')+
+    (slots.some(slot=>!slot.future&&slot.reported===null&&!slot.marks.length)?' 虚线列表示小时数据缺失。':'')+
+    '</p><div class="app-usage-legend">'+legend+'<span><i class="special"></i>特殊应用（按当前设置）</span>'+
+    '<span><i></i>未能分色</span></div><p data-app-hour-selection role="status" hidden></p>';
 }
 function applicationCutoff(snapshot){
   const days=snapshot.statistics?.settledThroughByDate||snapshot.days||[];
   const values=days.map(day=>day.settledThroughMs).filter(Number.isSafeInteger);
   return '<p class="usage-source-stamp">统计截止：'+esc(values.length?time(Math.max(...values)):'未提供')+(snapshot.fromDate!==snapshot.toDate&&values.length?'（各日截止见详情）':'')+'</p>';
 }
-function applicationRows(snapshot,search=''){
-  return (snapshot.applications||[]).map((item,index)=>({item,index}))
-    .filter(({item})=>String(item.displayName||'').toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
-    .sort((a,b)=>(validSeconds(b.item.duration)?b.item.duration:-1)-(validSeconds(a.item.duration)?a.item.duration:-1)
-      ||String(a.item.subjectKey||'').localeCompare(String(b.item.subjectKey||'')));
+function applicationDateLabel(snapshot){
+  if(snapshot.fromDate!==snapshot.toDate)return snapshot.fromDate+' — '+snapshot.toDate;
+  const start=beijingStart(snapshot.fromDate);
+  return Number.isFinite(start)?snapshot.fromDate+' '+new Date(start).toLocaleDateString('zh-CN',{weekday:'short',timeZone:'Asia/Shanghai'}):snapshot.fromDate;
 }
-function applicationList(snapshot,search='',selected=null){
-  const rows=applicationRows(snapshot,search);
-  return rows.length?'<table class="usage-source-table usage-application-table"><thead><tr><th>管理对象</th><th>分类</th><th>当前范围用量</th></tr></thead><tbody>'+rows.map(({item})=>'<tr data-application-key="'+esc(item.subjectKey)+'"'+(selected===item.subjectKey?' class="is-selected"':'')+'><td><button class="usage-object-button" data-application-select="'+esc(item.subjectKey)+'" aria-pressed="'+(selected===item.subjectKey)+'">'+
-    esc(item.displayName||'未命名应用')+'</button></td><td>'+esc((item.classifications||[]).map(key=>labels[key]||'分类信息缺失').join('／')||'分类信息缺失')+
-    '</td><td>'+durationSeconds(item.duration)+'</td></tr>').join('')+'</tbody></table>':
-    '<p>'+(search?'没有匹配的应用':snapshot.complete?'暂无使用记录':'尚无可用应用明细')+'</p>';
+function applicationRows(snapshot,search='',sort='today'){
+  const display=snapshot.applicationDisplay;
+  const entries=new Map();
+  for(const source of [snapshot,display?.day,display?.week]){
+    for(const item of source?.applications||[])if(!entries.has(item.subjectKey))entries.set(item.subjectKey,item);
+  }
+  function rangeAmounts(source){
+    const amounts=new Map((source?.applications||[]).map(item=>[item.subjectKey,item.duration]));
+    return key=>amounts.get(key)??(source?.complete===true&&source.productStatus?.complete!==false?0:null);
+  }
+  const today=rangeAmounts(display?display.day:snapshot),week=rangeAmounts(display?.week);
+  const query=search.trim().toLocaleLowerCase();
+  return [...entries.values()].map(item=>({item,today:today(item.subjectKey),week:week(item.subjectKey)}))
+    .filter(({item})=>String(item.displayName||'').toLocaleLowerCase().includes(query))
+    .sort((a,b)=>(b[sort]??-1)-(a[sort]??-1)||a.item.subjectKey.localeCompare(b.item.subjectKey));
+}
+function classificationLabel(item){
+  return (item.classifications||[]).map(key=>Object.hasOwn(labels,key)?labels[key]:'分类信息缺失').join('／')||'分类信息缺失';
+}
+function applicationLimit(display,item){
+  const key=objectKey(item.target),entries=display?.policy;
+  if(!entries||!key)return '暂不可用';
+  const entry=entries.get(key);
+  if(!entry||entry.dailyQuotaMinutes===null)return '不设单应用限额';
+  const minutes=entry.dailyQuotaMinutes;
+  return validSeconds(minutes)&&minutes<=1440?minutes+' 分钟':'暂不可用';
+}
+function applicationRangeLabel(value,source){
+  return displaySeconds(value)+(validSeconds(value)&&source?.complete===false?'（已知）':'');
+}
+function applicationUseNote(display,item){
+  const special=applicationSpecial(display?.policy,objectKey(item.target));
+  return special===true?'特殊应用（当前）':special===null?'特殊状态未知':'已发布应用用量';
+}
+function applicationList(snapshot,search='',selected=null,sort='today'){
+  const rows=applicationRows(snapshot,search,sort),display=snapshot.applicationDisplay;
+  const columns=['管理对象','分类','今日时间','本周时间','单应用日限额','用量说明'];
+  if(!rows.length)return '<p>'+(search?'没有匹配的应用':snapshot.complete?'暂无使用记录':'尚无可用应用明细')+'</p>';
+  return '<table class="app-usage-table"><thead><tr>'+columns.map(label=>'<th scope="col">'+label+'</th>').join('')+
+    '</tr></thead><tbody>'+rows.map(({item,today,week})=>{
+      const key=esc(item.subjectKey),isSelected=selected===item.subjectKey;
+      const name='<button class="usage-object-button" data-application-select="'+key+'" aria-pressed="'+isSelected+'">'+
+        '<span class="app-usage-name-icon" aria-hidden="true">▣</span>'+esc(item.displayName||'未命名应用')+'</button>';
+      const cells=[name,...[classificationLabel(item),applicationRangeLabel(today,display?.day),
+        applicationRangeLabel(week,display?.week),applicationLimit(display,item),applicationUseNote(display,item)].map(esc)];
+      return '<tr data-application-key="'+key+'"'+(isSelected?' class="is-selected"':'')+'>'+
+        cells.map((cell,i)=>'<td data-label="'+columns[i]+'"><span>'+cell+'</span></td>').join('')+'</tr>';
+    }).join('')+'</tbody></table>';
+}
+function applicationRangeStamp(display){
+  if(!display)return '';
+  const stamp=(range,date)=>{
+    const values=(range?.days||[]).map(day=>day.settledThroughMs).filter(Number.isSafeInteger);
+    return date+' · '+(range?(values.length?'截止 '+time(Math.max(...values)):'截止未提供')+
+      (range.complete===false?' · 统计不完整':''):'暂不可用');
+  };
+  const dates=display.weekDays;
+  return '<p class="app-usage-range-stamp">今日列 '+esc(stamp(display.day,display.dayDate))+'　／　本周列 '+
+    esc(stamp(display.week,dates[0].date+' — '+dates.at(-1).date))+'</p>';
 }
 function applicationSummary(snapshot){
   const total=snapshot.totalDuration??snapshot.availableTotalDuration;
   const partial=snapshot.complete!==true,usage=snapshot.applicationUsage;
   const hasTotal=validSeconds(total),days=snapshot.days||[];
   const noRecords=days.filter(day=>(day.reasonCodes||[]).includes('APPLICATION_V3_RECORDS_NOT_AVAILABLE')).map(day=>day.date);
-  return usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">应用使用'+(partial?'已知小计':'时间')+'</div><div class="usage-total-value"><strong>'+durationSeconds(total)+'</strong></div></div><div class="usage-date-nav computer-toolbar"><span>'+esc(snapshot.fromDate)+(snapshot.fromDate===snapshot.toDate?'':' — '+esc(snapshot.toDate))+'</span></div></div>'+
+  return usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">应用使用'+(partial?'已知小计':'时间')+'</div><div class="usage-total-value"><strong>'+durationSeconds(total)+'</strong></div></div><div class="usage-date-nav computer-toolbar"><span>'+esc(applicationDateLabel(snapshot))+'</span></div></div>'+
     applicationCutoff(snapshot)+
     (snapshot.displayStatus?'<p role="status">'+esc(snapshot.displayStatus)+'</p>':'')+
     (partial?'<p>统计不完整；保留已有有效读数，缺失不代表零用量。</p>':'')+
     (snapshot.productStatus?.complete===false?'<p>应用明细尚不完整；'+(hasTotal?'基础用量仍有效。':'基础用量尚不可用。')+'</p>':'')+
     (snapshot.statistics?.stale&&hasTotal?'<p>更新中，保留已有有效读数。</p>':'')+
     (noRecords.length?'<p>无新版应用记录：'+esc(noRecords.join('、'))+'；尚无已发布记录，空白不代表零用量。</p>':partial&&hasTotal?'<p>部分统计可用。</p>':'')+
-    applicationDistribution(snapshot)+
+    applicationWeekChart(snapshot,Date.now())+
+    (snapshot.fromDate===snapshot.toDate?applicationDistribution(snapshot):'')+
     bucketSummary(applicationBuckets(snapshot),'',true)+
     '<p class="usage-chart-note">特殊应用：'+durationSeconds(usage?.specialTotal)+'（已含在总量中）；四桶仅含非特殊应用。</p>'+
-    '</section><section class="usage-analysis-card"><div class="usage-app-toolbar"><h3>应用明细</h3><label><span class="usage-search-label">搜索应用</span><input type="search" data-application-search placeholder="搜索应用名称" aria-label="搜索应用名称"></label><button data-independent-retry>刷新</button></div><p class="usage-chart-note">按当前范围用量降序</p><div class="usage-app-list" data-application-list>'+applicationList(snapshot)+'</div><div data-application-detail></div>'+
+    '</section><section class="usage-analysis-card"><div class="usage-app-toolbar app-usage-list-bar">'+
+    '<div class="app-usage-sort" role="group" aria-label="管理对象排序"><button data-app-sort="today" aria-pressed="true">今日使用</button><button data-app-sort="week" aria-pressed="false">本周使用</button></div>'+
+    '<label><span class="usage-search-label">搜索管理对象</span><input type="search" data-application-search placeholder="搜索管理对象" aria-label="搜索管理对象"></label>'+
+    '<button data-independent-retry>刷新</button></div>'+applicationRangeStamp(snapshot.applicationDisplay)+
+    '<div class="usage-app-list" data-application-list>'+applicationList(snapshot)+'</div><div data-application-detail></div>'+
     '<details class="usage-secondary-details"><summary>应用分类明细（不是时间桶）</summary><p>保留原分类统计，可能重叠，不相加生成总量。</p>'+
     (snapshot.categories||[]).map(row=>'<p>'+esc(labels[row.classification]||'分类信息缺失')+' · '+durationSeconds(row.duration)+'</p>').join('')+'</details>'+
     ((snapshot.instances||[]).length?'<details><summary>基础程序实例（'+snapshot.instances.length+'）</summary>'+(snapshot.instances||[]).map(row=>'<p>'+esc(row.subjectKey)+' · '+durationSeconds(row.duration)+'</p>').join('')+'</details>':'')+
@@ -193,21 +431,40 @@ function applicationSummary(snapshot){
     '<p>'+esc([...(snapshot.productStatus?.reasonCodes||[]),...(usage?.reasonCodes||[])].join(' · ')||'无额外诊断')+'</p></details></section>';
 }
 function createApplicationPresentation(host,{onRange,onRefresh,onDetail,onCategory}={}){
-  let snapshot=null,scope,search='',selected=null;
+  let snapshot=null,scope,search='',selected=null,sort='today';
   host.classList.add('computer-view');
   function list(){
     const target=host.querySelector('[data-application-list]');
-    if(target)target.innerHTML=applicationList(snapshot,search,selected);
+    if(target)target.innerHTML=applicationList(snapshot,search,selected,sort);
     const detail=host.querySelector('[data-application-detail]');
     const index=(snapshot.applications||[]).findIndex(item=>item.subjectKey===selected);
-    const item=index>=0?snapshot.applications[index]:null;
-    if(detail)detail.innerHTML=item?'<div class="usage-object-detail"><header><strong>'+esc(item.displayName||'未命名应用')+'</strong><button data-application-clear>清除选择</button></header><p>当前范围用量：'+durationSeconds(item.duration)+'</p><p>分类：'+esc((item.classifications||[]).map(key=>labels[key]||'分类信息缺失').join('／')||'分类信息缺失')+'</p><details><summary>管理对象标识</summary><code>'+esc(item.subjectKey)+'</code></details>'+(onDetail?'<button data-application-open="'+index+'">查看使用详情</button>':'')+'</div>':'';
+    const row=selected?applicationRows(snapshot).find(({item})=>item.subjectKey===selected):null;
+    if(detail)detail.innerHTML=row?'<div class="usage-object-detail"><header><strong>'+esc(row.item.displayName||'未命名应用')+
+      '</strong><button data-application-clear>清除选择</button></header><p>当前范围用量：'+displaySeconds(index>=0?snapshot.applications[index].duration:null)+
+      ' · 今日：'+applicationRangeLabel(row.today,snapshot.applicationDisplay?.day)+' · 本周：'+applicationRangeLabel(row.week,snapshot.applicationDisplay?.week)+
+      '</p><p>分类：'+esc(classificationLabel(row.item))+' · 当前日限额：'+esc(applicationLimit(snapshot.applicationDisplay,row.item))+
+      '</p><details><summary>管理对象标识</summary><code>'+esc(row.item.subjectKey)+'</code></details>'+
+      (onDetail&&index>=0?'<button data-application-open="'+index+'">查看使用详情</button>':'')+'</div>':'';
+    const matchingHours=new Set();
+    for(const mark of host.querySelectorAll?.('.app-usage-mark')||[]){
+      const match=selected!==null&&mark.dataset.appHourObject===selected;
+      mark.classList.toggle('is-selected',match);
+      mark.classList.toggle('is-muted',selected!==null&&!match);
+      if(match)matchingHours.add(mark.closest('[data-time-slot]')?.dataset.timeSlot);
+    }
+    for(const button of host.querySelectorAll?.('[data-app-sort]')||[])button.setAttribute('aria-pressed',String(button.dataset.appSort===sort));
+    const status=host.querySelector('[data-app-hour-selection]');
+    if(status){
+      status.hidden=!row;
+      status.textContent=!row?'':matchingHours.size?(row.item.displayName||'未命名应用')+' · '+matchingHours.size+' 个小时有使用记录':
+        snapshot.complete?'当前已加载小时中没有该对象的使用记录':'当前数据未显示该对象的小时记录';
+    }
   }
   function update(next,nextScope){
     host.classList.add('usage-application-view');
-    if(scope!==nextScope){scope=nextScope;search='';selected=null;}
+    if(scope!==nextScope){scope=nextScope;search='';selected=null;sort='today';}
     snapshot=next;
-    if(!(snapshot.applications||[]).some(item=>item.subjectKey===selected))selected=null;
+    if(!applicationRows(snapshot).some(({item})=>item.subjectKey===selected))selected=null;
     host.innerHTML=applicationSummary(snapshot);
     const input=host.querySelector('[data-application-search]');if(input)input.value=search;
     if(onRange)host.querySelector('.computer-toolbar')?.insertAdjacentHTML('beforeend','<button data-application-period="previous" aria-label="上一周期">‹</button><button data-application-period="today">'+(next.fromDate===next.toDate?'今天':'本周')+'</button><button data-application-period="next" aria-label="下一周期">›</button>');
@@ -219,12 +476,14 @@ function createApplicationPresentation(host,{onRange,onRefresh,onDetail,onCatego
     if(!snapshot)return;
     const button=event.target.closest('button');
     if(button?.hasAttribute('data-application-clear')){selected=null;list();return;}
+    if(button?.dataset.appSort){sort=button.dataset.appSort;list();return;}
     if(button?.hasAttribute('data-application-open')){onDetail?.(Number(button.dataset.applicationOpen));return;}
     if(button?.dataset.applicationPeriod){onRange?.(button.dataset.applicationPeriod);return;}
     if(button?.dataset.applicationCategory){onCategory?.(button.dataset.applicationCategory);return;}
     if(button?.hasAttribute('data-independent-retry')){onRefresh?.();return;}
     const row=event.target.closest('[data-application-key]');
-    if(row){const key=row.dataset.applicationKey;selected=selected===key?null:key;list();}
+    if(row){const key=row.dataset.applicationKey;selected=selected===key?null:key;list();
+      if(button)[...(host.querySelectorAll?.('[data-application-select]')||[])].find(item=>item.dataset.applicationSelect===key)?.focus();}
   });
   return {update,clear(){snapshot=null;scope=undefined;selected=null;search='';host.classList.remove?.('usage-application-view');},getSelection:()=>selected};
 }
@@ -372,5 +631,5 @@ catch(error){if(token===generation&&currentScope===getScope?.()){if(error?.statu
 host.addEventListener('click',event=>{if(event.target.closest('[data-independent-retry]'))void load(true);const direction=event.target.closest('[data-independent-period]')?.dataset.independentPeriod;if(direction&&onRange)onRange(direction);});
 return{load,invalidate(){generation++;lastMarkup='';snapshot=null;application.clear();host.innerHTML='';}};
 }
-const api={create,createIndependent,createApplicationPresentation,createReadCache,createUsageReadSession,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
+const api={create,createIndependent,createApplicationPresentation,createReadCache,createUsageReadSession,readApplicationDisplay,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
 })(typeof globalThis==='object'?globalThis:this);
