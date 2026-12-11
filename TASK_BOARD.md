@@ -9,6 +9,13 @@
 
 上述为线上只读核对。两项仅在出现相应真实样本后补验，保留现有配置和原账，无需重复部署。
 
+## NEXT（2026-12-12）：Mac 0.1.74 单设备验收已收口，共享 V2 继续跟踪
+
+- **已实机验收**：Mac 0.1.74 补齐安装后会话采集自动恢复和同一进程重连去重；复用既有单设备计时、上传对账、独立配额及到限动作证据。正式单机模式已停用，临时限额已撤销并读回。见 [Issue #12 的 Mac 回报](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7631453581)。
+- **只读 V2 接线待完成，排期未回执**：Mac 报告明确延期的是跨设备共享。只读 V2 接线是否一并延期、是否已领取，仍待 [原 Issue #12 回传](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7631512565) 的 Mac 回复。交接分支较固定候选 `b2f2db2` 的文件差异只涉及验收文档。Runtime 已按机器鉴权及当前受保护分配从 Guardian 读取孩子策略，并要求 `schemaVersion=2`。Mac 仍走旧请求、响应模型和 `shared-policy-lkg-v1` 缓存，请求缺少该参数，心跳未声明 `shared-access-policy-v2`。源码可定位到客户端接线缺口，实机 V2 采用未验。
+- **Steam 策略来源及能力**：Runtime 从家庭 V4 产品目录的孩子 `blocked` 绑定编译 `programInstanceExecutionPolicy`。普通应用分类、Santa 和网页黑名单各有各的来源。机器未上报 `program-instance-execution-policy-v1` 时下发投影移除此字段。`b2f2db2` 心跳仅按条件上报 `product-block-v1`。既有生产只读证据对应 0.1.64，能力数组为空，孩子策略版本 328 无新策略字段，旧禁止条目为空。该证据不作为 0.1.74 实际心跳或当前策略版本读回。
+- **Steam 实例映射及实机待验**：既有只读证据的 V4 目录版本 11 有 Steam 产品，无启用的 macOS 归属规则及该孩子的 Steam 禁止绑定。该受保护范围有 174 个未解析实例，映射采用的证据修订与实例一致，无法仅凭显示名把其中某一实例确认为 Steam。Mac 先前现场报告记录原生 Steam 严格签名验证失败，实例只提供可核实的二进制哈希，映射仍为 `unresolved`。仍待 Mac 回传同一受保护范围下的目标实例、目录和证据修订的脱敏对应结论，Steam 执行未实机验收。见 [云端只读取证](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7600138143) 和 [Mac 映射报告](https://github.com/william-xia-cn/TimeWhereNative/blob/0e279a1089098ebe51be7424922dd41dea7e6f54/agents/macos/MAC-NATIVE-STEAM-POLICY-GAP-2026-12-10.md#L20)。
+
 ## COMPLETED（2026-12-12，本地）：两套云端应用统计按网页布局展示
 
 PO 已批准仅修改主控制台和独立 Runtime 的应用统计展示。按顺序实施：① 两端复用网页卡片、7 日周图、24 列网格及表格样式；② 读取现有对象小时记录，按已知类别着色，当前特殊应用用斜线，允许累计超过 60 分钟，选中对象描边、其余淡化；③ 复用日／周及当前应用策略 GET，显示逐日四桶、今日／本周明细和当前单应用日限额；④ 核对两个真实页面入口及桌面／窄屏截图。
