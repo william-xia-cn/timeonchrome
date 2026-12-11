@@ -89,19 +89,69 @@ const slotData={source:'application',durationUnit:'seconds',fromDate:'2026-12-10
   applications:[{subjectKey:'b',displayName:'同名',duration:60,classifications:['unclassified']},{subjectKey:'a',displayName:'同名',duration:60,classifications:['other']}],categories:[],instances:[]};
 const slotBefore=JSON.stringify(slotData),slotHtml=view.applicationDistribution(slotData,slotStart+4*3600000);
 assert.equal((slotHtml.match(/data-time-slot=/g)||[]).length,24);
-assert.ok(slotHtml.includes('2小时'));assert.ok(slotHtml.includes('01时 · 2小时 0分 0秒'));
+assert.ok(slotHtml.includes('app-usage-overflow'));assert.ok(slotHtml.includes('01时 · 2小时 0分 0秒'));
 assert.ok(slotHtml.includes('00时 · 0分 0秒'));assert.ok(slotHtml.includes('03时 · 数据缺失'));
 assert.ok(slotHtml.includes('05时 · 尚未到来'));assert.ok(!slotHtml.includes('bar-part'));
 assert.ok(view.applicationDistribution({...slotData,buckets:[{startAtMs:slotStart+5*3600000,duration:0}]},slotStart).includes('05时 · 尚未到来'),'future zero placeholder is not elapsed zero usage');
-assert.equal((view.applicationDistribution({...slotData,toDate:'2026-12-16'},slotStart).match(/data-time-slot=/g)||[]).length,7);
+assert.equal((view.applicationDistribution({...slotData,toDate:'2026-12-16'},slotStart).match(/data-week-date=/g)||[]).length,7);
 assert.deepEqual(view.applicationRows(slotData).map(row=>row.item.subjectKey),['a','b']);
 assert.equal(view.applicationRows(slotData,'不匹配').length,0);
 view.independentSummary(slotData);assert.equal(JSON.stringify(slotData),slotBefore,'presentation must not mutate statistics input');
+const target=id=>({machineId:'machine',nativeId:id});
+const subjects=[
+  ['study',['study'],1800],['same',['unclassified','composite'],900],['mixed',['study','other'],600],
+  ['special',['study'],900],['rest',['restrictedEntertainment'],300],['blocked',['blocked'],60],
+].map(([id,classifications,duration])=>({kind:'subject',hour:1,subjectKey:JSON.stringify(['machine',id]),
+  displayName:id==='same'||id==='mixed'?'同名':id,target:target(id),classifications,duration}));
+const primary={...slotData,totalDuration:3000,availableTotalDuration:3000,applications:subjects,
+  days:[{date:slotData.fromDate,complete:true,hours:[{kind:'total',hour:1,duration:3000},...subjects]}],
+  applicationUsage:{nonSpecialTotal:2700,nonSpecialCategories:{study:1800,composite:900},specialTotal:300,complete:true}};
+const primaryBefore=JSON.stringify(primary);
+async function checkApplicationDisplay(){
+  const requests=[];
+  const result=await view.readApplicationDisplay(primary,{
+    now:slotStart+2*3600000,
+    readRange:async(fromDate,toDate)=>{
+      requests.push([fromDate,toDate]);if(fromDate==='2026-12-08'&&fromDate===toDate)throw Error('offline');
+      return {...primary,fromDate,toDate,applications:fromDate===toDate?[]:[{...subjects[2],duration:7000}]};
+    },
+    readPolicy:async()=>({version:12,nativeApplications:[
+      {target:target('special'),specialApplication:true,dailyQuotaMinutes:0},
+      {target:target('mixed'),specialApplication:false,dailyQuotaMinutes:null},
+    ]}),
+  });
+  assert.deepEqual(new Set(requests.map(row=>row.join('/'))),new Set([
+    '2026-12-07/2026-12-13','2026-12-07/2026-12-07','2026-12-08/2026-12-08','2026-12-09/2026-12-09',
+  ]),'reuse selected day and avoid future requests');
+  assert.equal(requests.length,4);
+  assert.equal(result.weekDays.find(day=>day.date==='2026-12-08').value,null);
+  assert.equal(result.weekDays.find(day=>day.date==='2026-12-11').future,true);
+  const snapshot={...primary,applicationDisplay:result};
+  const hours=view.applicationDistribution(snapshot,slotStart+2*3600000);
+  for(const color of ['study','composite','rest','other','neutral','special'])assert.ok(hours.includes('app-usage-mark '+color));
+  assert.match(hours,/分类无法拆分/);
+  assert.match(hours,/超出 16分 0秒/);
+  assert.equal(view.applicationRows(snapshot,'同名','week')[0].item.subjectKey,subjects[2].subjectKey);
+  const rendered=view.independentSummary(snapshot);
+  for(const expected of ['50分 0秒','当前设置','0 分钟','不设单应用限额','四桶暂不可用','今日时间','本周时间'])assert.ok(rendered.includes(expected));
+  assert.equal(JSON.stringify(primary),primaryBefore);
+  const failed=await view.readApplicationDisplay(primary,{now:slotStart,readRange:async()=>{throw Error('offline');},
+    readPolicy:async()=>{throw Error('offline');}});
+  assert.equal(failed.policy,null);assert.equal(failed.week,null);
+  assert.match(view.applicationDistribution({...snapshot,applicationDisplay:failed},slotStart),/特殊状态未知/);
+  let current=true,finish;
+  const pendingPolicy=new Promise(resolve=>{finish=resolve;});
+  const stale=view.readApplicationDisplay(primary,{now:slotStart,isCurrent:()=>current,readRange:async()=>null,
+    readPolicy:()=>{current=false;return pendingPolicy;}});
+  finish({version:0});
+  await assert.rejects(stale,/SELECTION_CHANGED/);
+}
 assert.ok(controller.includes('ComputerUsageView.createApplicationPresentation'));
 assert.ok(!controller.slice(controller.indexOf('function renderSecondsUsage'),controller.indexOf('function observedApps')).includes('usage-chart'));
 const pending=deferred(),events={},host={innerHTML:'',classList:{add(){}},addEventListener(name,fn){events[name]=fn;},querySelector(){return null;}};
 const reader=view.create(host,()=>pending.promise);const work=reader.load();reader.invalidate();pending.resolve(snapshot);
 work.then(async()=>{
+await checkApplicationDisplay();
 const selectionRequests=[],selectionHost={...host,innerHTML:''};
 const selectionReader=view.createIndependent(selectionHost,()=>new Promise((resolve,reject)=>selectionRequests.push({resolve,reject})));
 const oldSelection=selectionReader.load();selectionReader.invalidate();const newSelection=selectionReader.load();

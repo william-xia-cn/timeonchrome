@@ -106,9 +106,11 @@ test('application uses web overview and table hierarchy while preserving identit
   const html=view.independentSummary(sample);
   assert.equal((html.match(/<section class="usage-analysis-card">/g)||[]).length,2);
   assert.match(html,/<div class="usage-date-nav computer-toolbar">/);
-  assert.ok(html.indexOf('class="usage-distribution usage-application-distribution"')<html.indexOf('<div class="usage-bucket-summary">'));
+  const grid=html.indexOf('class="app-usage-grid"');
+  assert.ok(grid>html.indexOf('class="app-usage-week"')&&grid<html.indexOf('<div class="usage-bucket-summary">'));
   assert.match(html,/\.computer-view \.usage-distribution\{min-width:0\}/);
-  assert.match(html,/<th>管理对象<\/th><th>分类<\/th><th>当前范围用量<\/th>/);
+  assert.deepEqual([...html.matchAll(/<th scope="col">([^<]+)<\/th>/g)].map(match=>match[1]),
+    ['管理对象','分类','今日时间','本周时间','单应用日限额','用量说明']);
   assert.match(html,/data-application-detail/);
   assert.match(html,/data-application-select="fixture:machine-a:editor"/);
   assert.match(html,/fixture:machine-a:editor/);

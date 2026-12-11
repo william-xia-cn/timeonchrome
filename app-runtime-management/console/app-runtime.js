@@ -62,9 +62,9 @@
   state.usageKind='web';
   const applicationReadCache=ComputerUsageView.createReadCache();
   const usageReadSession=ComputerUsageView.createUsageReadSession();
-  async function readUsageBatch(options={}){
+  async function readUsageBatch(options={},requestedRange){
     const selected=state.childId,period=range(),date=ms=>new Date(ms+8*3600000).toISOString().slice(0,10);
-    const scope={childId:selected,from:date(period.from),to:date(period.to-1)};
+    const scope={childId:selected,...(requestedRange||{from:date(period.from),to:date(period.to-1)})};
     const params=new URLSearchParams({...scope,detail:'summary',durationUnit:'seconds'});
     const result=await usageReadSession.read(scope,()=>runtime(`/v2/module/computer-usage?${params}`),options);
     const current=range();
@@ -631,7 +631,14 @@
     const requestedView = state.view;
     setLoading(true);
     try {
-      if (freshToken) state.session = null;
+      if (freshToken) {
+        usageRequestVersion++;
+        applicationReadCache.clear();
+        usageReadSession.clear();
+        state.usage=null;state.usageReadInfo=null;state.usageResultKey=null;
+        applicationPresentation.clear();
+        state.session = null;
+      }
       if (mock) { mockData(); renderAll(); markLoaded(); if(state.view==='usage')await loadUsage(); return; }
       await moduleToken(false);
       if (requestedView === 'configuration') {
@@ -692,12 +699,29 @@
     state.usageError = null; state.usageLoading = true; renderUsage();
     try {
       const filtered=['machineId','userId','platform'].some(key=>query.has(key));
+      const session=state.session;
+      const isCurrent=()=>live()&&requestVersion===usageRequestVersion&&state.usageKind==='application'&&session===state.session;
       const read=filtered?await applicationReadCache.read(requestKey,()=>runtime(requestKey),{refresh}):await readUsageBatch({refresh,application:true});
-      if(requestVersion!==usageRequestVersion)return;
+      if(!isCurrent())return;
       const value=AppRuntimeTime.applicationIdentityView(read.value);
-      if (requestVersion === usageRequestVersion) {state.usage=value;state.usageReadInfo=read;state.usageResultKey=requestKey;}
+      value.applicationDisplay=await ComputerUsageView.readApplicationDisplay(read.value,{
+        isCurrent,
+        readPolicy:()=>runtime('/v2/module/app-policy?childId='+encodeURIComponent(query.get('childId'))),
+        readRange:async(from,to)=>{
+          if(!filtered)return (await readUsageBatch({refresh,application:true},{from,to})).value;
+          const parameters=new URLSearchParams(query);
+          parameters.set('fromMs',String(Date.parse(from+'T00:00:00+08:00')));
+          parameters.set('toMs',String(Date.parse(to+'T00:00:00+08:00')+86400000));
+          const path='/v2/module/program-instance-usage?'+parameters;
+          return (await applicationReadCache.read(path,()=>runtime(path),{refresh})).value;
+        },
+      });
+      if(isCurrent()){state.usage=value;state.usageReadInfo=read;state.usageResultKey=requestKey;}
     } catch (error) {
       if (requestVersion !== usageRequestVersion) return;
+      if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED'){
+        state.usage=null;state.usageReadInfo=null;state.usageResultKey=null;
+      }
       state.usageError = `使用统计暂不可用：${AppRuntimeNetwork.friendlyError(error).message}`;
       if (error?.code === 'AUTH_RECOVERY_FAILED') showError(error);
     } finally {
