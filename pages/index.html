@@ -8500,13 +8500,37 @@ async function readCloudUsageBatch(options={},requestedRange=cloudUsageRange()){
   return result;
 }
 const cloudComputerReader=ComputerUsageView.create(document.getElementById('cloud-computer-usage'),async(query,options)=>{
-  if(query.detail==='summary')return (await readCloudUsageBatch(options)).value;
+  if(query.detail==='summary'){
+    const scope=cloudApplicationScope(),child=currentProfileId;
+    const isCurrent=()=>scope===cloudApplicationScope();
+    const batch=(await readCloudUsageBatch(options)).value;
+    const computerDisplay=await ComputerUsageView.readComputerDisplay(batch,{
+      isCurrent,
+      readRange:async(from,to)=>(await readCloudUsageBatch(options,{from,to})).value,
+      readPolicy:()=>api('/app-runtime/manage/v1/app-policy?childId='+encodeURIComponent(child)),
+      readWeb:async(from,to)=>{
+        if(!isCurrent())throw new Error('SELECTION_CHANGED');
+        const [daily,hourly]=await Promise.all([fetchCloudTargetRows(from,to),
+          from===to?fetchCloudHourlyTargetRows(from,to).catch(error=>{
+            if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')throw error;
+            return null;
+          }):null]);
+        return {daily,hourly};
+      },
+    });
+    return {...batch,computerDisplay};
+  }
   const selected=currentProfileId,range=cloudUsageRange();
   const params=new URLSearchParams({from:range.from,to:range.to,...Object.fromEntries(Object.entries(query).filter(([,value])=>value!==''&&value!==undefined).map(([key,value])=>[key,String(value)]))});
   const result=await api(`/profiles/${encodeURIComponent(selected)}/computer-usage/v1?${params}`);
   if(selected!==currentProfileId)throw new Error('SELECTION_CHANGED');
   return result;
-},direction=>document.getElementById(direction==='previous'?'cloud-usage-prev':direction==='next'?'cloud-usage-next':'cloud-usage-today').click(),()=>{const range=cloudUsageRange();return currentProfileId+'|'+range.from+'|'+range.to;});
+},direction=>document.getElementById(direction==='previous'?'cloud-usage-prev':direction==='next'?'cloud-usage-next':'cloud-usage-today').click(),cloudApplicationScope,date=>{
+  cloudUsageState.date=date;
+  cloudUsageState.mode='day';
+  cloudUsageState.detail=null;
+  renderStatsPage();
+});
 
 // ── Stats reconciliation ─────────────────────────────────────
 const cloudApplicationReader=ComputerUsageView.createIndependent(document.getElementById('cloud-application-usage'),async({refresh}={})=>{

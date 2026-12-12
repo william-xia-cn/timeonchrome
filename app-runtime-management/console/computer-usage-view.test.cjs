@@ -241,5 +241,50 @@ let secondsFailureCalls=0;
 const secondsFailureReader=view.create(secondsHost,async()=>{secondsFailureCalls++;return {...computerSeconds,reasonCodes:['APPLICATION_STATISTICS_UNAVAILABLE']};});
 await secondsFailureReader.load();await secondsFailureReader.load();
 assert.equal(secondsFailureCalls,2,'seconds source failures are not cached as a current success');
+// 同日相同名称不提供关联依据。日总量、小时明细和容器扣除分别读取。
+{
+  const date='2026-10-05',start=Date.parse(date+'T00:00:00+08:00');
+  const target=nativeId=>({machineId:'fixture',nativeId});
+  const apps=['editor','browser'].map((subjectKey,i)=>({subjectKey,displayName:'同名',target:target(subjectKey),
+    duration:i?5:10,classifications:['study']}));
+  const batch={...computerSeconds,applicationSnapshot:{complete:true,applications:apps,
+    days:[{date,hours:[...apps.map(row=>({...row,hour:10,kind:'subject'})),{kind:'total',hour:11,duration:0}]}]},
+    displayBuckets:{values:{study:10,rest:3,other:0,composite:0},complete:true}};
+  const rows=['editor','site2'].map((targetKey,i)=>({targetKey,label:'同名',channel:'active',hour:10,date,
+    quotaBucket:'rest',mode:'study',duration:i+1}));
+  const opts={now:start+12*3600000,isCurrent:()=>true,
+    readRange:async(fromDate,toDate)=>({...batch,fromDate,toDate}),
+    readPolicy:async()=>({version:1,nativeApplications:[{target:target('browser'),specialApplication:true}]}),
+    readWeb:async()=>({daily:rows,hourly:[...rows,{...rows[0],channel:'background'}]})};
+  const before=JSON.stringify(batch);
+  const model=await view.readComputerDisplay(batch,opts);
+  assert.deepEqual(model.slots[10].marks.map(m=>[m.key,m.color,m.seconds]),
+    [['app:editor','study',10],['site:editor','rest',1],['site:site2','rest',2]]);
+  assert.equal(model.slots[11].reported,0);assert.equal(model.slots[9].reported,null);
+  assert.equal(model.slots[15].future,true);
+  const markup=view.summary({...batch,computerDisplay:model});
+  assert.equal((markup.match(/class="website-frame tiny"/g)||[]).length,1);
+  assert.equal((markup.match(/data-time-slot=/g)||[]).length,24);
+  assert.ok(markup.includes('查看时间线')&&markup.includes('来源明细'));
+  const independent=await view.readComputerDisplay(batch,{...opts,readWeb:async(fromDate,toDate)=>({
+    source:'web',fromDate,toDate,buckets:[{startAtMs:start+10*3600000,durationMs:3000}],
+    applications:rows.map(r=>({displayName:r.label,durationMs:r.duration*1000,classification:r.mode}))})});
+  const site=independent.slots[10].marks.at(-1);
+  assert.deepEqual([site.key,site.color,site.seconds],[null,'neutral',3]);
+  assert.equal(independent.applications.filter(r=>r.unlinked).length,2);
+  const unknown=await view.readComputerDisplay(batch,{...opts,readPolicy:async()=>null,readWeb:async()=>{throw {status:503};}});
+  assert.equal(unknown.slots[10].marks.length,0);assert.equal(unknown.totalDuration,13);
+  assert.ok(unknown.partial&&unknown.webHoursIncomplete);
+  const large=await view.readComputerDisplay(batch,{...opts,readWeb:async()=>({daily:rows,hourly:[{...rows[0],duration:3890}]})});
+  assert.equal(large.slots[10].total,3900);assert.equal(large.totalDuration,13);
+  assert.match(view.summary({...batch,computerDisplay:large}),/超出 5分 0秒/);
+  const week=await view.readComputerDisplay({...batch,toDate:'2026-10-11'},opts);
+  const weekly=view.summary({...batch,toDate:'2026-10-11',computerDisplay:week});
+  assert.equal((weekly.match(/data-week-date=/g)||[]).length,7);
+  assert.doesNotMatch(weekly,/data-time-slot=/);
+  await assert.rejects(view.readComputerDisplay(batch,{...opts,isCurrent:()=>false}),/SELECTION_CHANGED/);
+  await assert.rejects(view.readComputerDisplay(batch,{...opts,readWeb:async()=>{throw {status:401};}}),e=>e.status===401);
+  assert.equal(JSON.stringify(batch),before);
+}
 console.log('PASS renderer/cache: child summary, precision, source isolation, TTL, refresh, single-flight, eviction, failure, stale response');
 }).catch(error=>{console.error(error);process.exitCode=1;});
