@@ -148,6 +148,61 @@ function usageStyle(){
     .app-usage-table td:first-child::before{display:none}
     .computer-view .usage-date-nav button{min-height:44px}
   }
+  .website-frame{
+    --edge:#51867b;
+    background:repeating-linear-gradient(135deg,#edf5f3 0 6px,#55988e 6px 7px,#edf5f3 7px 12px);
+    border-radius:4px;
+  }
+  .app-usage-track>.website-frame{
+    position:absolute;left:10%;right:10%;z-index:2;min-height:1px;
+  }
+  .website-frame::after{
+    content:"";position:absolute;inset:0 -1px;pointer-events:none;border-radius:inherit;
+    box-shadow:inset 0 0 0 2px var(--edge);z-index:4;
+  }
+  .website-frame>.app-usage-mark{
+    left:15%;right:15%;border-radius:1px;
+  }
+  .website-frame>.app-usage-mark.is-selected,
+  .website-frame>.app-usage-mark:focus-visible{
+    outline:2px solid #173a33;outline-offset:-1px;z-index:5;
+  }
+  .app-usage-track>.website-frame:has(.is-selected){--edge:#29665a}
+  .app-usage-hours:has(.is-selected) .website-frame:not(:has(.is-selected)){
+    background:repeating-linear-gradient(135deg,#f6faf9 0 6px,#cfe3dd 6px 7px,#f6faf9 7px 12px);
+    --edge:#c6ded8;
+  }
+  .app-usage-legend .source-key{border-left:1px solid #c9ddd6;padding-left:16px}
+  .app-usage-legend i.plain-key,.app-usage-legend i.website-frame{
+   width:30px;height:18px;display:inline-block;position:relative;border-radius:3px;
+  }
+  .app-usage-legend i.plain-key,.app-usage-legend .website-frame b{background:#1d6ff2}
+  .app-usage-legend i.website-frame{background:repeating-linear-gradient(135deg,#edf5f3 0 6px,#55988e 6px 7px,#edf5f3 7px 12px)}
+  .app-usage-legend .website-frame b{position:absolute;inset:0 15%}
+  .app-usage-track>.website-frame:has(>.neutral){--edge:#819791}
+
+  .website-frame>.app-usage-mark+.app-usage-mark{box-shadow:0 -1px 0 #fff}
+  .app-usage-track>.website-frame.tiny::after{inset:0;box-shadow:0 0 0 2px var(--edge)}
+  @media(max-width:760px){
+    .app-usage-legend .source-key{border:0;padding:0}
+    .app-usage-legend:has(.source-key){display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 4px}
+    .app-usage-legend:has(.source-key) span:nth-child(n+5){grid-column:span 2}
+    .app-usage-legend i.website-frame,.app-usage-legend i.plain-key{flex-shrink:0}
+  }
+  .computer-combined .app-usage-date{position:relative;cursor:pointer}
+  .computer-combined .app-usage-date[aria-disabled]{cursor:default}
+  .computer-combined .app-usage-date.active-date{background:#edf4ff}
+  .computer-combined .day-n{position:absolute;bottom:18px;align-self:center;background:white;font-size:11px}
+  .computer-combined .app-usage-axis{position:sticky;left:0;background:white;z-index:6}
+  .computer-combined .app-usage-grid{padding-top:6px}
+  .computer-combined [data-app-hour-object]{cursor:pointer}
+  .computer-combined .app-usage-table .site-unlinked{cursor:default}
+  .computer-combined [data-computer-focus]{padding:8px 12px;margin-top:10px;background:#f1f7ff;overflow-wrap:anywhere}
+  .computer-combined .app-usage-legend .website-frame.neutral b{background:#64748b}
+  .computer-combined .usage-source-stamp{overflow-wrap:anywhere}
+  .computer-combined .usage-analysis-card{overflow-wrap:anywhere}
+  .computer-combined [data-computer-list]{margin-bottom:14px}
+  .computer-combined .usage-object-button{max-width:100%}
   </style>`;
 }
 function timeDistribution(snapshot,inline=false){
@@ -189,11 +244,11 @@ function applicationPolicyEntries(policy){
 }
 
 // Enrich only the presentation. Supplemental snapshots never replace the primary statistics.
-async function readApplicationDisplay(snapshot,{readRange,readPolicy,isCurrent=()=>true,now=Date.now()}){
+async function readApplicationDisplay(snapshot,{readRange,readPolicy,isCurrent=()=>true,now=Date.now(),withinWeek=false}){
   const start=beijingStart(snapshot.fromDate),hourly=snapshot.fromDate===snapshot.toDate;
   const monday=start-((new Date(start+8*hourMs).getUTCDay()+6)%7)*dayMs;
   const dates=Array.from({length:7},(_,i)=>beijingDate(monday+i*dayMs));
-  const today=beijingDate(now),dayDate=hourly?snapshot.fromDate:today;
+  const today=beijingDate(now),dayDate=hourly?snapshot.fromDate:withinWeek&&!dates.includes(today)?dates[0]:today;
   const already=new Map([[snapshot.fromDate+'/'+snapshot.toDate,snapshot]]);
   const requireCurrent=()=>{if(!isCurrent())throw new Error('SELECTION_CHANGED');};
   const optional=async(from,to=from)=>{
@@ -271,7 +326,7 @@ function applicationWeekChart(snapshot,now){
     return {date,value:snapshot.fromDate===date&&snapshot.toDate===date?snapshot:null,future:date>beijingDate(now)};
   });
   const columns=days.map(({date,value,future})=>{
-    const result=value?applicationBuckets(value):null;
+    const result=value?(snapshot.computer?value.displayBuckets:applicationBuckets(value)):null;
     const empty=value?.complete===true&&value.totalDuration===0;
     const values=result?.values||(empty?webBuckets.empty():null);
     return {date,future,values,complete:empty||result?.complete===true,
@@ -297,13 +352,13 @@ function applicationWeekChart(snapshot,now){
 function applicationDistribution(snapshot,now=Date.now()){
   if(snapshot.fromDate!==snapshot.toDate)return applicationWeekChart(snapshot,now);
   if(!Number.isFinite(beijingStart(snapshot.fromDate)))return '';
-  const slots=applicationHourSlots(snapshot,now);
+  const slots=snapshot.computer?snapshot.slots:applicationHourSlots(snapshot,now);
   const largest=Math.max(3600,...slots.map(slot=>slot.total));
   // The first 60 minutes use the webpage's 300px plot. Very large values can scroll within this chart.
   const height=Math.ceil(largest/300)*25+(largest>3600?16:0);
   const ticks=[0,15,30,45,60];
   const legend=bucketKeys.map(key=>'<span><i style="'+colorStyle(key)+'"></i>'+webBuckets.labels[key]+'</span>').join('');
-  return '<div class="app-usage-chart-title">24 小时累计用量</div><div class="app-usage-scroll" tabindex="0" aria-label="应用小时图，可滚动">'+
+  return '<div class="app-usage-chart-title">24 小时累计用量</div><div class="app-usage-scroll" tabindex="0" aria-label="'+(snapshot.computer?'电脑':'应用')+'小时图，可滚动">'+
     '<div class="app-usage-grid" style="--plot-height:'+height+'px"><div class="app-usage-axis" aria-hidden="true">'+
     ticks.map(n=>'<span style="bottom:'+(22+n*5)+'px">'+n+'</span>').join('')+
     '</div><div class="app-usage-hours">'+slots.map(slot=>{
@@ -311,25 +366,37 @@ function applicationDistribution(snapshot,now=Date.now()){
       const status=slot.future?'尚未到来':known?durationSeconds(slot.total):'数据缺失';
       const description=esc(slot.label+'时 · '+status);
       let bottom=0;
-      const marks=slot.marks.map(mark=>{
+      function draw(mark){
         const label=esc(slot.label+'时 · '+mark.name+' · '+durationSeconds(mark.seconds)+' · '+mark.note);
         const style='bottom:'+bottom/12+'px;height:'+mark.seconds/12+'px;'+colorStyle(mark.color);
         bottom+=mark.seconds;
         return '<span class="app-usage-mark '+mark.color+'" tabindex="0"'+
           (mark.key?' data-app-hour-object="'+esc(mark.key)+'"':'')+
           ' title="'+label+'" aria-label="'+label+'" style="'+style+'"></span>';
-      }).join('');
+      }
+      const sites=slot.marks.filter(mark=>mark.website);
+      let marks=slot.marks.filter(mark=>!mark.website).map(draw).join('');
+      if(sites.length){
+        const start=bottom;
+        bottom=0;
+        const content=sites.map(draw).join('');
+        const label=slot.label+'时 · 网页累计 '+durationSeconds(bottom);
+        marks+='<div class="website-frame'+(bottom<72?' tiny':'')+'" role="group" aria-label="'+label+'" title="'+label+
+          '" style="bottom:'+start/12+'px;height:'+bottom/12+'px">'+content+'</div>';
+      }
       return '<div class="app-usage-hour" data-time-slot="'+slot.label+'" title="'+description+'" aria-label="'+description+'">'+
         '<div class="app-usage-track'+(slot.future?' is-future':!known?' is-missing':'')+'">'+marks+
         (largest>3600?'<i class="app-usage-sixty" aria-hidden="true"></i>':'')+
         (slot.total>3600?'<span class="app-usage-overflow" title="'+esc('超出 '+durationSeconds(slot.total-3600))+'">+'+
           esc(durationSeconds(slot.total-3600).replace('小时 ','时').replace('分 ','分'))+'</span>':'')+
         '</div><span class="app-usage-hour-label">'+slot.label+'</span></div>';
-    }).join('')+'</div></div></div><p class="usage-chart-note">北京时间 · 每格 5 分钟 · 按应用累计，可能重叠。色块从底部排列，不表示实际起止和先后。'+
+    }).join('')+'</div></div></div><p class="usage-chart-note">北京时间 · 每格 5 分钟 · '+(snapshot.computer?'按对象累计，网页合框展示，不指向特定浏览器。':'按应用累计，可能重叠。')+'色块从底部排列，不表示实际起止和先后。'+
     (slots.some(slot=>slot.future)?' 浅色列表示尚未到来。':'')+
     (slots.some(slot=>!slot.future&&slot.reported===null&&!slot.marks.length)?' 虚线列表示小时数据缺失。':'')+
-    '</p><div class="app-usage-legend">'+legend+'<span><i class="special"></i>特殊应用（按当前设置）</span>'+
-    '<span><i></i>未能分色</span></div><p data-app-hour-selection role="status" hidden></p>';
+    '</p><div class="app-usage-legend">'+legend+
+    (snapshot.computer?'<span class="source-key"><i class="plain-key"></i>普通应用</span><span><i class="website-frame'+
+      (snapshot.independent?' neutral':'')+'"><b></b></i>特殊应用内的网站</span>':'<span><i class="special"></i>特殊应用（按当前设置）</span>')+
+    (!snapshot.computer||slots.some(s=>s.marks.some(m=>m.color==='neutral'&&(!m.website||!snapshot.independent)))?'<span><i></i>未能分色</span>':'')+'</div><p data-app-hour-selection role="status" hidden></p>';
 }
 function applicationCutoff(snapshot){
   const days=snapshot.statistics?.settledThroughByDate||snapshot.days||[];
@@ -487,7 +554,213 @@ function createApplicationPresentation(host,{onRange,onRefresh,onDetail,onCatego
   });
   return {update,clear(){snapshot=null;scope=undefined;selected=null;search='';host.classList.remove?.('usage-application-view');},getSelection:()=>selected};
 }
+// Supplemental data is for display only. The server's computer totals and four buckets stay authoritative.
+function webDisplayRows(data,from,to){
+  const items=new Map(),hours=[],independent=data?.source==='web';
+  if(independent){
+    if(data.fromDate!==from||data.toDate!==to)return null;
+    // Runtime has no website key. Each item belongs to a single response only.
+    for(const [i,row] of (data.applications||[]).entries()){
+      const subjectKey='site-range:'+from+':'+to+':'+i;
+      if(validSeconds(row.durationMs/1000)&&row.durationMs>0)items.set(subjectKey,{subjectKey,website:true,unlinked:true,
+        displayName:row.displayName,classifications:[row.classification],duration:row.durationMs/1000});
+    }
+    if(from===to)for(const row of data.buckets||[]){
+      const hour=(row.startAtMs-beijingStart(from))/hourMs;
+      if(Number.isInteger(hour)&&hour>=0&&hour<24&&validSeconds(row.durationMs/1000)&&row.durationMs>0)
+        hours.push({hour,website:true,key:null,name:'网页小时累计',seconds:row.durationMs/1000,color:'neutral',note:'未提供网站小时明细'});
+    }
+  }else{
+    if(!Array.isArray(data?.daily))return null;
+    const relevant=r=>r.channel==='active'&&r.date>=from&&r.date<=to&&validSeconds(r.duration)&&r.duration>0;
+    for(const row of data.daily.filter(relevant)){
+      if(!row.targetKey)continue;
+      const subjectKey='site:'+row.targetKey;
+      const item=items.get(subjectKey)||{subjectKey,website:true,displayName:row.label,classifications:[],duration:0};
+      item.duration+=row.duration;
+      const kind=row.targetClassificationAtTime||row.mode;
+      const classification=({restricted:'restrictedEntertainment',pending_composite:'unclassified',rejected:'blocked'})[kind]||kind;
+      if(!item.classifications.includes(classification))item.classifications.push(classification);
+      items.set(subjectKey,item);
+    }
+    if(from===to)for(const row of (data.hourly||[]).filter(relevant)){
+      if(!Number.isInteger(row.hour)||row.hour<0||row.hour>23)continue;
+      const bucket=webBuckets.category(row);
+      hours.push({hour:row.hour,website:true,key:row.targetKey?'site:'+row.targetKey:null,name:row.label,
+        seconds:row.duration,color:bucket||'neutral',note:bucket?webBuckets.labels[bucket]:'未提供时间桶'});
+    }
+  }
+  return {items:[...items.values()],hours,independent,daily:data.daily,hourlyAvailable:Array.isArray(independent?data.buckets:data.hourly)};
+}
+async function readComputerDisplay(snapshot,{readWeb,readRange,readPolicy,isCurrent,now=Date.now()}){
+  const {fromDate:from,toDate:to}=snapshot;
+  const ranges=await readApplicationDisplay(snapshot,{readRange,readPolicy,isCurrent,now,withinWeek:true});
+  const {policy,dayDate,weekDays}=ranges,first=weekDays[0].date,last=weekDays.at(-1).date;
+  async function websites(start,end){
+    try{return webDisplayRows(await readWeb(start,end),start,end);}
+    catch(error){if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')throw error;return null;}
+  }
+  const [weekly,daily]=await Promise.all([websites(first,last),dayDate<=ranges.today?websites(dayDate,dayDate):null]);
+  if(!isCurrent())throw new Error('SELECTION_CHANGED');
+  function project(batch,web){
+    if(!batch)return null;
+    const app=batch.applicationSnapshot;
+    const applications=[];
+    let partial=!policy||!app||app.complete!==true;
+    for(const item of app?.applications||[]){
+      const special=applicationSpecial(policy,objectKey(item.target));
+      if(special===null)partial=true;
+      if(special===false)applications.push({...item,subjectKey:'app:'+item.subjectKey});
+    }
+    const sites=web?.items||[];
+    const webComplete=!!web&&batch.sourceStatus?.web==='complete'&&sites.reduce((n,r)=>n+r.duration,0)===batch.totals.web;
+    return {fromDate:batch.fromDate,toDate:batch.toDate,days:app?.days||[],complete:batch.complete,
+      applications:[...applications,...sites],partial,webComplete,displayBuckets:batch.displayBuckets,totalDuration:batch.totals.computer};
+  }
+  const day=project(ranges.day,daily),week=project(ranges.week,weekly);
+  const dates=weekDays.map(d=>({...d,value:project(d.value,weekly&&!weekly.independent?
+    webDisplayRows(weekly,d.date,d.date):null)}));
+  const display={...ranges,day,week,weekDays:dates};
+  const selected=from===to?(day||project(snapshot,null)):week;
+  const result={...selected,applicationDisplay:display,computer:true,independent:!!(weekly?.independent||daily?.independent)};
+  if(from===to){
+    const app=snapshot.applicationSnapshot;
+    const slots=applicationHourSlots({...app,fromDate:from,applicationDisplay:{policy}},now);
+    const targets=new Map((app?.applications||[]).map(row=>[row.subjectKey,objectKey(row.target)]));
+    for(const row of app?.days?.find(d=>d.date===from)?.hours||[]){
+      if(row.kind==='subject'&&objectKey(row.target))targets.set(row.subjectKey,objectKey(row.target));
+    }
+    const allWebHours=daily?.hourlyAvailable&&snapshot.sourceStatus?.web==='complete'
+      &&daily.hours.reduce((n,m)=>n+m.seconds,0)===snapshot.totals.web;
+    for(const slot of slots){
+      const plain=slot.marks.filter(m=>m.key&&applicationSpecial(policy,targets.get(m.key))===false)
+        .map(m=>({...m,key:'app:'+m.key}));
+      if(slot.marks.some(m=>!m.key||applicationSpecial(policy,targets.get(m.key))===null))result.partial=true;
+      slot.marks=[...plain,...(daily?.hours||[]).filter(m=>m.hour===slot.hour)];
+      slot.total=slot.marks.reduce((n,m)=>n+m.seconds,0);
+      if(slot.total>0)slot.future=false;
+      slot.reported=slot.total||(allWebHours&&slot.reported===0?0:null);
+    }
+    result.slots=slots;
+    result.webHoursIncomplete=!allWebHours;
+  }
+  return result;
+}
+function computerList(model,search,sort,selected){
+  const {day,week}=model.applicationDisplay;
+  const entries=new Map();
+  for(const [period,range] of [['today',day],['week',week]]){
+    for(const item of range?.applications||[]){
+      if(item.unlinked&&sort!==period)continue;
+      const entry=entries.get(item.subjectKey)||{item};
+      entry[period]=item.duration;
+      entries.set(item.subjectKey,entry);
+    }
+  }
+  const rows=[...entries.values()].filter(({item})=>String(item.displayName).toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
+    .sort((a,b)=>(b[sort]??-1)-(a[sort]??-1)||a.item.subjectKey.localeCompare(b.item.subjectKey));
+  const heads=['管理对象','分类','当日时间','本周时间','单项日限额','用量说明'];
+  if(!rows.length)return '<p>'+(search?'没有匹配的管理对象':model.partial||!model.webComplete?'明细暂不可用':'暂无使用记录')+'</p>';
+  return '<table class="app-usage-table"><thead><tr>'+heads.map(h=>'<th scope="col">'+h+'</th>').join('')+
+    '</tr></thead><tbody>'+rows.map(({item,today,week:w})=>{
+      const active=selected===item.subjectKey,key=esc(item.subjectKey);
+      const name='<span class="app-usage-name-icon" aria-hidden="true">'+(item.website?'◎':'▣')+'</span>'+esc(item.displayName);
+      const amount=(value,range)=>validSeconds(value)?durationSeconds(value):
+        item.unlinked?'—':range&&(item.website?range.webComplete:!range.partial)?'0分 0秒':'暂不可用';
+      const cells=[item.unlinked?name:'<button class="usage-object-button" aria-pressed="'+active+'">'+name+'</button>',
+        esc(classificationLabel(item)),amount(today,day),amount(w,week),item.website?'—':applicationLimit(model.applicationDisplay,item),
+        item.unlinked?'网页 · 仅当前列':item.website?'网页':'普通应用'];
+      return '<tr '+(item.unlinked?'class="site-unlinked"':'data-computer-key="'+key+'"')+(active?' class="is-selected"':'')+'>'+
+        cells.map((cell,i)=>'<td data-label="'+heads[i]+'"><span>'+cell+'</span></td>').join('')+'</tr>';
+    }).join('')+'</tbody></table>';
+}
+function computerCharts(model){
+  const daily=!!model.slots;
+  return applicationWeekChart(model,Date.now())+(daily?applicationDistribution(model):'')+
+    '<div data-computer-focus role="status" hidden></div>'+
+    (model.independent?'<p class="usage-chart-note">网页仅提供小时总量，无法定位单个网站。网站明细随排序显示当日或本周用量。</p>':'')+
+    (model.partial?'<p>应用明细或特殊状态不完整，仅展示已确认的普通应用。</p>':'')+
+    (!model.webComplete||model.webHoursIncomplete?'<p>网页明细缺失或与汇总读数不一致，仅显示已读取部分。</p>':'');
+}
+function computerObjects(model){
+  return '<div class="usage-app-toolbar app-usage-list-bar"><div class="app-usage-sort" role="group" aria-label="管理对象排序">'+
+    '<button data-computer-sort="today">当日使用</button><button data-computer-sort="week">本周使用</button></div>'+
+    '<label><input type="search" data-computer-search placeholder="搜索管理对象" aria-label="搜索管理对象"></label>'+
+    '<button data-computer-retry>刷新</button></div><p class="app-usage-range-stamp">当日 '+esc(model.applicationDisplay.dayDate)+' · 所在周 '+esc(model.applicationDisplay.weekDays[0].date)+' — '+esc(model.applicationDisplay.weekDays.at(-1).date)+'</p><div data-computer-list></div>';
+}
+function computerInteractions(host,onDate){
+  let model,selected,sort,search;
+  const all=selector=>host.querySelectorAll(selector);
+  function list(){
+    host.querySelector('[data-computer-list]').innerHTML=computerList(model,search,sort,selected);
+    for(const b of all('[data-computer-sort]'))b.setAttribute('aria-pressed',String(b.dataset.computerSort===sort));
+  }
+  function select(key){
+    selected=selected===key?null:key;
+    const {day,week,weekDays}=model.applicationDisplay;
+    const find=range=>range?.applications.find(row=>row.subjectKey===selected);
+    const row=find(day)||find(week);
+    const hours=new Set();
+    for(const mark of all('.app-usage-mark')){
+      const match=!!row&&mark.dataset.appHourObject===selected;
+      mark.classList.toggle('is-selected',match);
+      if(match)hours.add(mark.closest('[data-time-slot]').dataset.timeSlot);
+    }
+    for(const mark of all('.app-usage-mark'))mark.classList.toggle('is-muted',hours.size>0&&!mark.classList.contains('is-selected'));
+    for(const [index,column] of [...all('[data-week-date]')].entries()){
+      const item=find(weekDays[index].value);
+      column.classList.toggle('active-date',!!item);
+      column.querySelector('.day-n')?.remove();
+      if(item)column.insertAdjacentHTML('beforeend','<span class="day-n">'+Math.round(item.duration/60)+'分</span>');
+    }
+    const detail=host.querySelector('[data-computer-focus]');
+    detail.hidden=!row;
+    detail.innerHTML=row?'<b>'+esc(row.displayName)+'</b> · '+displaySeconds(find(model)?.duration)+
+      (model.slots?' · '+(hours.size?'使用小时 '+[...hours].join('、'):'当前没有可定位的小时记录'):'')+
+      ' <button data-computer-clear>清除选择</button>':'';
+    list();
+    const first=host.querySelector('.app-usage-mark.is-selected')||host.querySelector('.active-date');
+    if(row){
+      detail.querySelector('button').focus({preventScroll:true});
+      (first||detail).scrollIntoView({block:'center',inline:'center'});
+    }
+  }
+  host.addEventListener('input',event=>{
+    if(model&&event.target.matches('[data-computer-search]')){search=event.target.value;list();}
+  });
+  host.addEventListener('click',event=>{
+    if(!model)return;
+    const el=event.target.closest('[data-computer-key],[data-app-hour-object],[data-week-date],[data-computer-sort],[data-computer-clear]');
+    if(!el)return;
+    const d=el.dataset;
+    if(d.weekDate){if(d.weekDate<=model.applicationDisplay.today)onDate?.(d.weekDate);return;}
+    if(d.computerSort){sort=d.computerSort;list();return;}
+    select(d.computerKey||d.appHourObject||null);
+  });
+  host.addEventListener('keydown',event=>{
+    if(!model)return;
+    if(event.key==='Escape'&&selected)select(null);
+    if(['Enter',' '].includes(event.key)&&event.target.matches('[data-week-date],[data-app-hour-object]')){
+      event.preventDefault();event.target.click();
+    }
+  });
+  return next=>{
+    model=next;selected=null;
+    if(!model)return;
+    sort=model.slots?'today':'week';search='';
+    for(const el of all('[data-week-date]')){
+      el.setAttribute('role','button');
+      if(el.dataset.weekDate>model.applicationDisplay.today){el.tabIndex=-1;el.setAttribute('aria-disabled','true');}
+    }
+    list();
+    const first=host.querySelector('.app-usage-overflow')||host.querySelector('.app-usage-mark');
+    const scroll=host.querySelector('.app-usage-scroll');
+    if(first&&scroll&&scroll.scrollWidth>scroll.clientWidth)
+      scroll.scrollLeft=first.getBoundingClientRect().left-scroll.getBoundingClientRect().left-48;
+  };
+}
 function summary(snapshot){
+const model=snapshot.computerDisplay;
 const seconds=snapshot.schemaVersion===2;
 if(seconds&&snapshot.durationUnit!=='seconds')throw new Error('INVALID_STATISTICS_SECONDS');
 const format=seconds?durationSeconds:duration,totals=snapshot.totals;
@@ -500,12 +773,12 @@ const sourceStatus=snapshot.sourceStatus||{web:'unavailable',application:'unavai
 const sourceCategories=kind=>'<div><b>'+esc(kind==='web'?'网页原分类':'应用原分类')+'</b><p>'+Object.entries((seconds?snapshot.sourceCategories:snapshot.sourceCategoriesMs)?.[kind]||{}).map(([category,value])=>esc(labels[category]||category)+' '+format(value)).join(' · ')+'</p></div>';
 return '<style>.computer-view{display:grid;gap:16px}.computer-view button,.computer-view select{max-width:100%}.computer-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.computer-metric{padding:16px;border:1px solid #dce7e3;border-radius:12px;background:#fff}.computer-metric strong{display:block;font-size:22px;margin-top:8px}.computer-view section{padding:18px;background:#fff;border:1px solid #dce7e3;border-radius:12px}.computer-view p{margin:8px 0;color:#697d78;line-height:1.6}.computer-view ul{padding:0;list-style:none}.computer-view li{padding:10px 0;border-bottom:1px solid #e7eeeb;overflow-wrap:anywhere}.computer-view small{color:#697d78}.computer-category-list{display:flex;gap:20px;flex-wrap:wrap}.computer-status{background:#fff5df!important}.computer-toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.computer-timeline{max-height:500px;overflow:auto}.computer-view details{padding:10px 0}.computer-view [hidden]{display:none!important}</style>'+
 '<style>.computer-view button,.computer-view select{min-height:44px;padding:9px 14px;border:1px solid #c9ddd6;border-radius:10px;background:#fff;color:inherit;font:inherit;line-height:1.4}.computer-view button{cursor:pointer}.computer-view button:hover{background:#edf7f3}.computer-view button:disabled{opacity:.55;cursor:default}.computer-view button:focus-visible,.computer-view select:focus-visible{outline:2px solid #168d72;outline-offset:2px}.computer-view summary{cursor:pointer;min-height:44px;display:list-item;padding:10px 0}</style>'+
-usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">'+(seconds&&!snapshot.complete?'电脑已知小计（来源累计）':'电脑使用时间')+'</div><div class="usage-total-value">'+format(computer)+'</div></div><div class="usage-date-nav computer-toolbar"><span>'+esc(snapshot.fromDate)+(snapshot.fromDate===snapshot.toDate?'':' — '+esc(snapshot.toDate))+'</span></div></div>'+
+usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">'+(seconds&&!snapshot.complete?'电脑已知小计（来源累计）':'电脑使用时间')+'</div><div class="usage-total-value">'+format(computer)+'</div></div><div class="usage-date-nav computer-toolbar"><span>'+esc(applicationDateLabel(snapshot))+'</span></div></div>'+
 (!snapshot.complete?'<p>来源未齐，当前仅显示可用部分，不是完整合计。</p>':'')+
-applicationStamp(snapshot.applicationSnapshot)+
-bucketSummary(snapshot.displayBuckets||{values:null,complete:false},'网页桶与非特殊应用桶的已知用量；总量沿用原统计，不从四桶反推。当前没有电脑小时分布。',true)+'</section>'+
-'<section class="usage-analysis-card"><div class="usage-list-toolbar"><h3>来源明细</h3><button data-computer-retry>刷新</button></div><table class="usage-source-table"><thead><tr><th>来源</th><th>使用时间</th></tr></thead><tbody><tr><td>网页主用量</td><td>'+format(web)+'</td></tr><tr><td>应用主用量</td><td>'+format(application)+'</td></tr><tr><td>'+container+' 容器扣除</td><td>'+format(special)+'</td></tr></tbody></table>'+
-'<p>电脑使用＝网页＋应用－应用总量中 '+container+' 的贡献。其他应用与网页同时使用仍分别累计。</p>'+
+(model?applicationCutoff(snapshot.applicationSnapshot||{}).replace('统计截止','应用统计截止')+computerCharts(model):applicationStamp(snapshot.applicationSnapshot))+
+bucketSummary(snapshot.displayBuckets||{values:null,complete:false},model?'网页 '+format(web)+' ＋ 应用 '+format(application)+' − 特殊应用 '+format(special)+'。小时按当前特殊设置展示，对象可能重叠，不相加生成总量。':'网页桶与非特殊应用桶的已知用量；总量沿用原统计，不从四桶反推。当前没有电脑小时分布。',true)+'</section>'+
+'<section class="usage-analysis-card">'+(model?computerObjects(model)+'<details class="usage-secondary-details"><summary>来源明细</summary>':'<div class="usage-list-toolbar"><h3>来源明细</h3><button data-computer-retry>刷新</button></div>')+'<table class="usage-source-table"><thead><tr><th>来源</th><th>使用时间</th></tr></thead><tbody><tr><td>网页主用量</td><td>'+format(web)+'</td></tr><tr><td>应用主用量</td><td>'+format(application)+'</td></tr><tr><td>'+container+' 容器扣除</td><td>'+format(special)+'</td></tr></tbody></table>'+
+'<p>电脑使用＝网页＋应用－应用总量中 '+container+' 的贡献。其他应用与网页同时使用仍分别累计。</p>'+(model?'</details>':'')+
 '<div class="usage-detail-actions"><button data-computer-detail="products">查看产品</button><button data-computer-detail="timeline">查看时间线</button></div><div data-computer-products></div><div data-computer-timeline class="computer-timeline"></div>'+
 '<details class="usage-secondary-details"><summary>分类归集（不是时间桶）</summary><p>排除已确认 '+container+' 容器，分类允许重叠，不能相加为电脑总量。</p><div class="computer-category-list">'+Object.entries(categories).map(([key,value])=>'<p><b>'+esc(labels[key]||key)+'</b><br>'+format(value)+'</p>').join('')+'</div><h4>独立权威分类（原口径）</h4>'+sourceCategories('web')+sourceCategories('application')+'</details>'+
 '<details class="usage-secondary-details"><summary>来源状态与诊断详情</summary><p>云端按孩子汇总网页与应用使用；多台设备分别累计，不做跨设备重叠扣除。</p><p>产品与 Chrome 内容：容器只扣除一次；时间线区间宽度不代表网页有效计秒，不用于推算小时分布。</p><p>网页：'+esc(statusLabels[sourceStatus.web])+' · 应用：'+esc(statusLabels[sourceStatus.application])+'</p><p>'+esc(seconds?'权威来源整数秒统计':snapshot.historyStatus==='bestEffort'?'历史数据，尽力还原':'当前来源')+'</p><ul>'+[...new Set(codes)].map(code=>'<li>'+esc(reasons[code]||code)+' <small>'+esc(code)+'</small></li>').join('')+'</ul><ul>'+versions+'</ul></details></section>';
@@ -526,15 +799,24 @@ return '<ul>'+rows.map(row=>kind==='products'
 ?'<li><strong>'+esc(row.name)+'</strong> · '+(row.special?'特殊应用（内容决定分类）':esc(row.source==='web'?'网页':'应用'))+' · '+duration(row.durationMs)+historyLabel(row)+'<br><small>'+originalClassification(row)+esc(row.classification.map(c=>labels[c]||c).join(' / '))+'</small>'+(row.special?chromeDetails(row):'')+'</li>'
 :'<li><b>'+esc(row.source==='web'?'网页':'应用')+'</b> · '+esc(row.label)+historyLabel(row)+(row.special?' · Chrome 容器':'')+(row.containerRelation==='outsideContainer'?' · 容器外网页（独立来源）':row.containerRelation==='childContent'?' · 该孩子的网页内容（不表示发生于此 Chrome）':'')+'<br>'+esc(time(row.startMs))+' — '+esc(time(row.endMs))+'<br><small>权威有效用量 '+duration(row.creditedMs)+' · '+originalClassification(row)+esc(labels[row.classification]||row.classification)+(row.source==='web'?' · 网页与其他应用分别累计':'')+'</small></li>').join('')+'</ul>';
 }
-function create(host,read,onRange,getScope){
+function create(host,read,onRange,getScope,onDate){
+const bindComputer=computerInteractions(host,onDate);
 let generation=0,snapshot=null,scope,lastMarkup='';
 const cache=createReadCache({shouldCache:value=>!(value.schemaVersion===2?value.reasonCodes:value.reasons)?.some(code=>/UNAVAILABLE|PENDING|STALE|SOURCE_VERSION_CHANGED|MEMORY_LIMIT/.test(code))});
 const readView=(query,refresh=false)=>cache.read(JSON.stringify([getScope?.()??null,query]),()=>read(query),{refresh});
 async function load({refresh=false}={}){
 const currentScope=getScope?.();if(currentScope!==scope){scope=currentScope;snapshot=null;lastMarkup='';}
-const token=++generation;host.innerHTML='<p>正在读取云端电脑使用…</p>';
-try{const result=await read({detail:'summary',durationUnit:'seconds'},{refresh});if(token!==generation)return;const markup=summary(result);snapshot=result;host.classList.add('computer-view');host.innerHTML=markup;if(onRange)host.querySelector('.computer-toolbar').insertAdjacentHTML('beforeend','<button data-computer-period="previous" aria-label="上一日或上一周">‹</button><button data-computer-period="today">'+(result.fromDate===result.toDate?'今天':'本周')+'</button><button data-computer-period="next" aria-label="下一日或下一周">›</button>');lastMarkup=host.innerHTML;}
-catch(error){if(token!==generation)return;if(error?.status===401||error?.status===403){cache.clear();snapshot=null;lastMarkup='';}host.innerHTML=lastMarkup?lastMarkup+'<section><p>更新失败，保留本范围上次有效统计；不是当前同步结果。</p><small>'+esc(error?.code||'COMPUTER_USAGE_UNAVAILABLE')+'</small><button data-computer-retry>重试</button></section>':'<section><h3>电脑使用暂不可用</h3><p>独立网页、媒体与应用统计不受影响。请重试。</p><button data-computer-retry>重试</button></section>';}
+const token=++generation;bindComputer(null);host.innerHTML='<p>正在读取云端电脑使用…</p>';
+try{const result=await read({detail:'summary',durationUnit:'seconds'},{refresh});if(token!==generation||currentScope!==getScope?.())return;
+const markup=summary(result);snapshot=result;host.classList.add('computer-view');
+if(result.computerDisplay)host.classList.add('usage-application-view','computer-combined');
+host.innerHTML=markup;bindComputer(result.computerDisplay);
+if(onRange){
+  const last=result.toDate>=beijingDate(Date.now());
+  host.querySelector('.computer-toolbar').insertAdjacentHTML('beforeend','<button data-computer-period="previous" aria-label="上一日或上一周">‹</button><button data-computer-period="today">'+(result.fromDate===result.toDate?'今天':'本周')+'</button><button data-computer-period="next" aria-label="下一日或下一周"'+(last?' disabled':'')+'>›</button>');
+}
+lastMarkup=host.innerHTML;}
+catch(error){if(token!==generation||currentScope!==getScope?.())return;if(error?.status===401||error?.status===403||error?.code==='AUTH_RECOVERY_FAILED'){cache.clear();snapshot=null;lastMarkup='';}host.innerHTML=lastMarkup?lastMarkup+'<section><p>更新失败，保留本范围上次有效统计；不是当前同步结果。</p><small>'+esc(error?.code||'COMPUTER_USAGE_UNAVAILABLE')+'</small><button data-computer-retry>重试</button></section>':'<section><h3>电脑使用暂不可用</h3><p>独立网页、媒体与应用统计不受影响。请重试。</p><button data-computer-retry>重试</button>'+(onRange?'<button data-computer-period="today">返回当前周期</button>':'')+'</section>';bindComputer(snapshot?.computerDisplay);}
 }
 async function details(kind,offset=0,product){
 if(!snapshot)return;const token=generation,version=snapshot.revision;
@@ -549,7 +831,7 @@ if(result.nextCursor!==null)target.insertAdjacentHTML('beforeend','<button data-
 finally{if(token===generation&&button)button.disabled=false;}
 }
 host.addEventListener('click',event=>{const button=event.target.closest('button');if(!button)return;if(button.hasAttribute('data-computer-retry')){cache.clear();void load({refresh:true});}if(button.dataset.computerDetail)void details(button.dataset.computerDetail);if(button.dataset.computerChrome)void details('timeline',0,button.dataset.computerChrome);if(button.dataset.computerMore)void details(button.dataset.computerMore,Number(button.dataset.offset),button.dataset.product);if(button.dataset.computerPeriod&&onRange)onRange(button.dataset.computerPeriod);});
-return {load,invalidate(){generation++;snapshot=null;lastMarkup='';host.innerHTML='';}};
+return {load,invalidate(){generation++;bindComputer(null);snapshot=null;lastMarkup='';host.innerHTML='';}};
 }
 
 // Memory only, scoped by the complete authorized URL. No credentials or ledger
@@ -631,5 +913,5 @@ catch(error){if(token===generation&&currentScope===getScope?.()){if(error?.statu
 host.addEventListener('click',event=>{if(event.target.closest('[data-independent-retry]'))void load(true);const direction=event.target.closest('[data-independent-period]')?.dataset.independentPeriod;if(direction&&onRange)onRange(direction);});
 return{load,invalidate(){generation++;lastMarkup='';snapshot=null;application.clear();host.innerHTML='';}};
 }
-const api={create,createIndependent,createApplicationPresentation,createReadCache,createUsageReadSession,readApplicationDisplay,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
+const api={readComputerDisplay,webDisplayRows,create,createIndependent,createApplicationPresentation,createReadCache,createUsageReadSession,readApplicationDisplay,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
 })(typeof globalThis==='object'?globalThis:this);

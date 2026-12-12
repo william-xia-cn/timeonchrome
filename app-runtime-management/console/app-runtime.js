@@ -72,7 +72,18 @@
     return result;
   }
   const computerReader=ComputerUsageView.create($('#runtime-computer-usage'),async(query,options)=>{
-    if(!mock&&query.detail==='summary')return (await readUsageBatch(options)).value;
+    if(!mock&&query.detail==='summary'){
+      const childId=state.childId,version=usageRequestVersion;
+      const isCurrent=()=>live()&&childId===state.childId&&version===usageRequestVersion&&state.usageKind==='computer';
+      const batch=(await readUsageBatch(options)).value;
+      const computerDisplay=await ComputerUsageView.readComputerDisplay(batch,{
+        isCurrent,
+        readRange:async(from,to)=>(await readUsageBatch(options,{from,to})).value,
+        readPolicy:()=>runtime('/v2/module/app-policy?childId='+encodeURIComponent(childId)),
+        readWeb:(from,to)=>runtime('/v2/module/computer-usage?'+new URLSearchParams({childId,from,to,source:'web'})),
+      });
+      return {...batch,computerDisplay};
+    }
     const selected=state.childId,period=range();
     const date=ms=>new Date(ms+8*3600000).toISOString().slice(0,10);
     const params=new URLSearchParams({childId:selected,from:date(period.from),to:date(period.to-1),...Object.fromEntries(Object.entries(query).filter(([,value])=>value!==''&&value!==undefined).map(([key,value])=>[key,String(value)]))});
@@ -80,7 +91,15 @@
     if(mock){return window.__computerUsageMock||{schemaVersion:1,revision:'mock-only',fromDate:date(period.from),toDate:date(period.to-1),complete:false,reasons:['APPLICATION_SOURCE_UNAVAILABLE'],totals:{computerMs:null,webMs:600000,applicationMs:null,overlapMs:null},categoriesMs:{study:null,composite:null},devices:[],products:[],timeline:[],sourceVersions:[],nextCursor:null};}
     const result=await runtime(`/v2/module/computer-usage?${params}`);
     if(selected!==state.childId)throw new Error('SELECTION_CHANGED');return result;
-  },null,()=>{const period=range();return state.childId+'|'+period.from+'|'+period.to;});
+  },direction=>{
+    state.offset=direction==='today'?0:state.offset+(direction==='previous'?-1:1);
+    loadUsage().catch(showError);
+  },()=>{const period=range();return state.childId+'|'+period.from+'|'+period.to;},date=>{
+    state.period='day';
+    state.offset=(Date.parse(date+'T00:00:00+08:00')-AppRuntimeTime.beijingRange('day',0).from)/86400000;
+    $$('[data-period]').forEach(item=>item.classList.toggle('active',item.dataset.period==='day'));
+    loadUsage().catch(showError);
+  });
   const independentReader=ComputerUsageView.createIndependent($('#runtime-web-usage'),async()=>{
     const selected=state.childId,source=state.usageKind,period=range();
     const date=ms=>new Date(ms+8*3600000).toISOString().slice(0,10);
@@ -226,7 +245,7 @@
     const seconds=state.usageKind==='application'&&state.usage?.durationUnit==='seconds';
     $('#runtime-application-overview').hidden=!seconds;
     $$('[data-legacy-application]').forEach(section=>section.hidden=seconds);
-    ['previous','today','range-label'].forEach(id=>$('#'+id).hidden=seconds);
+    ['previous','today','range-label'].forEach(id=>$('#'+id).hidden=seconds||computer);
     if(!seconds)applicationPresentation.clear();
     if(state.usageKind!=='application')return;
     if (!mock && !state.usage) {
