@@ -1,5 +1,9 @@
 # TimeOnChrome — 技术设计文档
 
+## 1.7.66 当日累计休息提醒（2026-12-14）
+
+控件发布版本为 1.7.66，Windows 内部交付版本为 2.6.74。Guardian 只读投影档案显式配置。Runtime 通过既有设备鉴权和分配范围提供独立读取，原 V2 策略载荷保持原结构。Windows 读取同一范围的累计休息秒数，在 90／30 配置下于 90、120 分钟等档位发软提醒，按作用域和回执去重。缺少显式启用和可信读数时不触发。该路径不执行退出或修改统计、历史原账及配置。线上与实机状态见任务板。
+
 ## 设备历史小时只读查询（2026-10-22，未部署）
 
 新增既有地址的GET /device/hourly-target-stats/v1?date=YYYY-MM-DD，仅接受一个合法自然日date参数，Bearer设备令牌经现有设备认证限定profileId/deviceId，拒绝解绑/无设备身份及额外筛选参数。不更新last_seen，不写账、配置或绑定；POST上传与家长GET保持。读取既有hourly_target_stats_v1并复用现有更正解释，最终仅返回active网页行；响应为{stats,correctionsApplied,profileId,deviceId,date}，Cache-Control:no-store。

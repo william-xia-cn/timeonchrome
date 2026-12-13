@@ -1,5 +1,12 @@
 # TASK_BOARD
 
+## 2026-12-14 90／30 交付及验收状态
+
+- Guardian Worker `cbb69dd2-02a5-4a8a-a192-057bd13f3e9f` 与 Runtime Worker `7463a5a8-f8bf-4ee7-90b4-fde0a63c06f7` 已从固定源码 `85746fc9f139fff9087fb9a9a9737e9a53ba2fb1` 发布。App Runtime 与 Guardian CI 均通过，生产健康与鉴权拒绝回读通过，迁移检查无待应用版本。云端只含 1.59.0 读取依赖。两套业务 Pages、GitHub Pages、家庭配置、历史原账与 Mac 均未操作。[生产记录](https://github.com/william-xia-cn/timeonchrome/actions/runs/49161258539)
+- 正式受管 Chrome 更新渠道已发布 1.7.66，生产部署 `0c7ce471`。同一源树的构建只将 manifest 版本递增，183 个签名载荷文件逐一核对，CRX3 签名与现有 ID 核验通过，SHA-256 为 `4a543b9e859df2019d0c71c2f2cf6fe75e4aeadbe89a469652e5d6e1b5fb6719`。首个直传版本缺 CRX 的响应 MIME，已用同一签名包补齐。稳定与部署域名的更新清单、摘要、新旧 CRX 共八项 200 且逐字节一致，两个 CRX 均返回正确 MIME。发布目录逐哈希保留 25 个旧包。[正式更新清单](https://timeonchrome-update.pages.dev/timeonchrome/update.xml)
+- Windows 主线 `7005f6106a81c8bcdffd129c59f8c42f58f834da` 已交付原机 2.6.74。复用 35 项 Windows 聚焦及三端隔离联调。构建的 EXE 和 MSI 与 1.59.0 契约锁及清单一致，MSI SHA-256 为 `f7953d5e36628b8ff6ce902558bd257785e96b6c82f2bc6b64d371ecd1ab1ea4`。受保护备份逐文件核验后按既有内部 MSI 路径升级，安装退出 0，Service 正常运行，七个已装组件文件和受保护设置的哈希核验通过。Service、WPF 会话代理和 Native Host 文件版本 2.6.74.0。Windows 安装器未 Authenticode 签名，仍为内部交付，R2 latest 未切换。[Windows 源码](https://github.com/william-xia-cn/TimeWhereNative/commit/7005f6106a81c8bcdffd129c59f8c42f58f834da)
+- 实机 90／120 分钟和跨端去重待验。正式更新站已更新，原 Windows Chrome 当前为 1.7.65 开发目录，不采用 CRX 更新源。生产档案只读检查为 0／6 启用 90／30。现有三端隔离证据覆盖 90、120 分钟各一次、跨网页与应用以及回执去重、关闭后无提醒、零退出指令。未产生实机弹窗通过证据。
+
 ## 2026-12-14 Windows 与控件的 90／30 累计休息提醒
 
 - PO 批准交付 Windows、控件及其最小云端配置读取依赖。采用独立 1.59.0 契约、原 Guardian 配置投影、Runtime 设备鉴权读取，以及固定 Windows 提交 7005f61。复用三端隔离联调，已有 90 和 120 分钟各一次、跨网页应用不重复及退出指令为零的证据。
