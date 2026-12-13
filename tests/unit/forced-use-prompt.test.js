@@ -20,7 +20,7 @@ vm.runInNewContext(ts.transpileModule(source, {
 function fixture({ deliveryFails = false, hardAtConfirm = false, grantFails = false,
   evidenceFails = false, diagnosticFails = false, dismissFails = false,
   accountingFails = false, recheckThrows = false, grantThrows = false, evidenceThrows = false } = {}) {
-  const diagnostics = [];
+  const diagnostics = [], visible = [];
   const values = {}, messages = [], blocks = [], grants = [], alarms = [], evidence = [], closures = [];
   let clock = 1000;
   let closeFails = false;
@@ -45,6 +45,7 @@ function fixture({ deliveryFails = false, hardAtConfirm = false, grantFails = fa
     return Object.assign(values, next);
   } };
   const runtime = moduleExports.createForcedUsePromptRuntime({ api, storage, now: () => clock,
+    onVisible: admission => visible.push(admission),
     diagnostic: (kind, details) => {
       if (diagnosticFails) throw new Error('diagnostic unavailable');
       diagnostics.push({ kind, details });
@@ -63,7 +64,7 @@ function fixture({ deliveryFails = false, hardAtConfirm = false, grantFails = fa
     },
     closeGrants: async (host, endedAt) => { closures.push([host, endedAt]); return { ok: !closeFails }; },
     block: async (prompt, reason) => { blocks.push([prompt, reason]); return { ok: true }; } });
-  return { runtime, admission, values, messages, blocks, grants, alarms, evidence, closures, diagnostics,
+  return { runtime, admission, values, visible, messages, blocks, grants, alarms, evidence, closures, diagnostics,
     setClock: value => { clock = value; }, setCloseFailure: value => { closeFails = value; },
     setStorageFailure: (read, write) => { readFails = read; writeFails = write; } };
 }
@@ -73,6 +74,7 @@ function fixture({ deliveryFails = false, hardAtConfirm = false, grantFails = fa
   const handoff = fixture();
   await handoff.runtime.request({ tabId: 7, host: 'wiki.example', admission: handoff.admission });
   assert.equal((await handoff.runtime.readIndependentRound()).roundId, 'test-token');
+  assert.deepEqual(handoff.visible, [handoff.admission]);
   assert.equal((await handoff.runtime.retireIndependentRound('other-token')).error, 'independent_round_changed');
   assert.equal(handoff.values[moduleExports.FORCED_USE_PROMPT_KEY].prompt.token, 'test-token');
   assert.equal((await handoff.runtime.retireIndependentRound('test-token')).retiredIndependentRoundId, 'test-token');
@@ -148,6 +150,7 @@ function fixture({ deliveryFails = false, hardAtConfirm = false, grantFails = fa
     admission: failedDelivery.admission })).error, 'forced_use_delivery_failed');
   assert.equal(failedDelivery.values[moduleExports.FORCED_USE_PROMPT_KEY].prompt, null);
   assert.equal(failedDelivery.alarms.length, 0);
+  assert.deepEqual(failedDelivery.visible, []);
   for (const failRead of [false, true]) {
     const startupFault = fixture();
     startupFault.setStorageFailure(failRead, !failRead);

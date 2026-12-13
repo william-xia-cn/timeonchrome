@@ -4,6 +4,7 @@ import { validateQuotaAuditRequest } from '../../../extension/core/quota-audit.j
 import { applySystemAccessDefaultsToProfileConfig, getSystemAccessConfig, mergeWithDefaults, stripDerivedSiteAccessFields, systemAccessDefaultsResponse, type SystemAccessConfig } from '../config/system-access-config';
 import { normalizeSiteClassificationTarget, validateSiteAccessConfig } from '../../../extension/core/site-classification.js';
 import { buildEffectiveTimeQuota } from '../../../extension/core/quota-config.js';
+import { projectDailyRestReminderV1 } from '@timeonchrome/app-runtime-contracts/daily-rest-reminder';
 import { projectSharedAccessPolicyV2, createSharedAccessPolicyIdentityV2, type UnifiedChildAccessPolicyV2 } from '@timeonchrome/app-runtime-contracts/shared-access';
 import { nativeChildDeletedOutboxStatement } from '../services/nativeAppIdentityBridge';
 import { appRuntimeChildDeletedOutboxStatement } from '../services/appRuntimeIdentityBridge';
@@ -332,6 +333,19 @@ export async function readSharedAccessPolicyV2ForChild(db: D1Database, accountId
   childId: string, executionEnabled = false): Promise<UnifiedChildAccessPolicyV2 | null> {
   const source = await readSharedAccessConfiguration(db, accountId, childId);
   if (!source) return null;
+  return projectAccessSnapshot(source, executionEnabled);
+}
+
+export async function readDailyRestReminderForChild(db: D1Database, accountId: string,
+  childId: string, executionEnabled = false) {
+  const source = await readSharedAccessConfiguration(db, accountId, childId);
+  if (!source) return null;
+  const identity = await createSharedAccessPolicyIdentityV2(projectAccessSnapshot(source, executionEnabled));
+  return projectDailyRestReminderV1(source.config.restConfig, identity);
+}
+
+function projectAccessSnapshot(source: NonNullable<Awaited<ReturnType<typeof readSharedAccessConfiguration>>>,
+  executionEnabled: boolean): UnifiedChildAccessPolicyV2 {
   const policy = projectSharedAccessPolicyV2({...source.config,
     downtimeConfig: normalizeDowntimeConfig(source.config.downtimeConfig)}, source.version, source.updatedAt);
   const rollout = normalizeSharedAccessRolloutV1(source.config.sharedAccessRolloutV1);

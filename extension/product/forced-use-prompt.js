@@ -12,7 +12,7 @@ export async function readForcedUsePromptProgress() {
 
 export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted, block,
   persistGrant = async () => ({ ok: true }), closeGrants = async () => ({ ok: true }),
-  diagnostic = () => {}, now = Date.now }) {
+  diagnostic = () => {}, onVisible = () => {}, now = Date.now }) {
   const report = (prompt, phase, extra = {}) => {
     try {
       Promise.resolve(diagnostic('prompt', { auditId: prompt?.auditId, evaluationId: prompt?.evaluationId, phase,
@@ -167,6 +167,7 @@ export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted
     }
     await api.alarms.create(FORCED_USE_PROMPT_DEADLINE_ALARM, { when: active.deadlineAt });
     report(active, 'visible', { visible: true });
+    onVisible(active.admission);
     return { ok: true, prompted: true, deadlineAt: active.deadlineAt };
   });
 
@@ -323,6 +324,7 @@ export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted
     }
     await api.alarms.create(FORCED_USE_PROMPT_DEADLINE_ALARM, { when: prompt.deadlineAt });
     report(prompt, 'restored', { visible: true });
+    onVisible(prompt.admission);
     return { ok: true, restored: true };
   });
 

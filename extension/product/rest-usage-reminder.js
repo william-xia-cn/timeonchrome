@@ -39,6 +39,8 @@ function validReminderMinutes(value) {
 }
 
 function firstReminderMinutes(config = {}) {
+  // Explicit daily opt-in belongs to the non-blocking path, never to this confirmation dialog.
+  if (Object.hasOwn(config?.restConfig || {}, 'dailyReminderEnabled')) return null;
   const value = config?.restConfig?.firstReminderMinutes;
   if (value === null) return null;
   return validReminderMinutes(value) ? Number(value) : REST_USAGE_REMINDER_DEFAULT_FIRST_MINUTES;

@@ -52,6 +52,10 @@ export function initSharedAccessIntegration({ allowed, onExecutionChanged, v2 } 
   chrome.runtime.onInstalled.addListener(refresh);
   chrome.storage.onChanged.addListener((_changes, area) => { if (area === 'local' || area === 'managed') refresh(); });
   observeSharedAccessPolicyCapability(refresh);
-  setInterval(() => { refresh(); void pollSharedAccessIntegration(); }, 5000);
+  setInterval(async () => {
+    const state = await bootstrapController.reconcile();
+    if (state?.ok && !state.execution) await v2?.pollDailyActivity?.();
+    else if (state?.execution) await pollSharedAccessIntegration();
+  }, 5000);
   refresh();
 }

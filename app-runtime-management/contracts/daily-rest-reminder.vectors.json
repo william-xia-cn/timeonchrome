@@ -1,0 +1,5 @@
+[
+  {"first":90,"repeat":30,"used":[null,0,5399,5400,7199,7200,9200,10800],"threshold":[null,null,null,5400,5400,7200,9000,10800]},
+  {"first":120,"repeat":30,"used":[5400,7199,7200,9000],"threshold":[null,null,7200,9000]},
+  {"first":null,"repeat":30,"used":[5400,7200],"threshold":[null,null]}
+]
