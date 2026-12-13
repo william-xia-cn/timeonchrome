@@ -69,6 +69,7 @@ let bindingCutoverAtMs = null;
 
 export function recordBindingCutover(atMs = Date.now()) {
   bindingCutoverAtMs = atMs;
+  compositeRoutes.clear();
 }
 
 export function predatesBindingCutover(atMs) {
@@ -343,7 +344,7 @@ async function readManagedTargetInputs() {
         : [],
     };
   } catch (_) {
-    return { config: {}, requests: [] };
+    return { config: {}, requests: [], unavailable: true };
   }
 }
 
@@ -352,7 +353,8 @@ async function resolveManagedTargetForOpen(domain, options = {}, mode = null) {
     return managedTargetFieldsFrom(options, mode);
   }
   const source = options.url || options.observedUrl || options.eventUrl || domain || '';
-  const { config, requests } = await readManagedTargetInputs();
+  const { config, requests, unavailable } = await readManagedTargetInputs();
+  if (unavailable && options.compareOnly) return null;
   const resolveAttribution = typeof managedTargets !== 'undefined' && typeof managedTargets.resolveManagedTargetAttribution === 'function'
     ? managedTargets.resolveManagedTargetAttribution
     : null;
@@ -368,9 +370,63 @@ async function resolveManagedTargetForOpen(domain, options = {}, mode = null) {
   return snapshotFields(attribution, mode);
 }
 
+// 路由和计时事件先后均可。仅交接同一对象的最近一次明确借用，不从全局休息模式推断。
+const compositeRoutes = new Map();
+const ROUTE_HANDOFF_MS = 5000;
+
+export function recordCompositeRoute(scope, at, borrowed, hasModeChange = false) {
+  if (!Number.isFinite(at) || predatesBindingCutover(at) || !Number.isInteger(scope?.tabId) || !scope.targetId
+      || at < compositeRoutes.get(scope.tabId)?.at) return;
+  for (const [tabId, route] of compositeRoutes) {
+    if (at - route.at > ROUTE_HANDOFF_MS) compositeRoutes.delete(tabId);
+  }
+  compositeRoutes.set(scope.tabId, { scope, at, borrowed });
+  if (hasModeChange) return;
+  // 已经处于休息模式时只有 notice，没有全局 mode boundary。
+  // 不在 checkpoint 持有的串行队列里等待自己。
+  void applyModeEffectiveBoundary(at, 'composite_route', {
+    webScope: scope, routeBucket: borrowed ? 'rest' : 'composite',
+  }).catch(error => recordFallbackLog({ level: 'warn', eventCode: 'web_route_boundary_failed',
+    module: 'runtime/session', reason: error?.name || 'route_boundary_failed' }));
+}
+
+function isCompositeTarget(fields) {
+  return ['composite', 'pending_composite'].includes(fields.targetClassificationAtTime);
+}
+
+function activeFields(fields, modeAtOpen, identity, at, explicitBorrow = false) {
+  let quotaBucketAtTime = fields.quotaBucketAtTime;
+  const type = fields.targetClassificationAtTime;
+  if (type === 'restricted' || type === 'rejected' || type === 'rest') quotaBucketAtTime = 'rest';
+  else if (type === 'study' || type === 'other') quotaBucketAtTime = type;
+  else if (isCompositeTarget(fields)) {
+    const route = compositeRoutes.get(identity.tabId);
+    const recent = route?.borrowed && at >= route.at && at - route.at <= ROUTE_HANDOFF_MS
+      && matchesWebScope({ ...identity, managedTargetId: fields.managedTargetId }, route.scope);
+    if (recent) compositeRoutes.delete(identity.tabId);
+    quotaBucketAtTime = explicitBorrow || recent ? 'rest' : 'composite';
+  }
+  return { ...fields, modeAtOpen, quotaBucketAtTime };
+}
+
+// 旧 ACTIVE 快照没有模式时，优先用已固定的有效桶恢复。
+function openedMode(session, fallback) {
+  if (session.state !== 'ACTIVE') return fallback;
+  return session.modeAtOpen || (['study', 'composite', 'rest', 'locked'].includes(session.quotaBucketAtTime)
+    ? session.quotaBucketAtTime : fallback);
+}
+
+function frozenFields(session, fallback) {
+  const fields = managedTargetFieldsFrom(session, fallback);
+  if (session.state === 'ACTIVE' && session.quotaBucketAtTime) {
+    fields.quotaBucketAtTime = session.quotaBucketAtTime;
+  }
+  return fields;
+}
+
 async function managedTargetFieldsForReopen(session = {}, domain = null, options = {}, mode = null) {
   if (hasManagedTargetSnapshot(session) && (!domain || !session.domain || domain === session.domain)) {
-    return managedTargetFieldsFrom(session, mode);
+    return frozenFields(session, openedMode(session, mode));
   }
   return resolveManagedTargetForOpen(domain || session.domain || null, options, mode);
 }
@@ -496,7 +552,8 @@ function settlementResolverOptions(options = {}) {
 
 function operationSourceForReason(reason) {
   const value = String(reason || '');
-  if (value === 'tabActivated' ||
+  if (value === 'windowMinimizedCheck') return 'timer';
+  if (value === 'exemptBrowserPage' || value === 'windowMinimized' || value === 'tabActivated' ||
     value === 'tabUpdated' ||
     value === 'windowFocusChanged' ||
     value === 'windowFocusLost' ||
@@ -556,12 +613,27 @@ function sameKnownIdentity(aValue, bValue) {
   return a === b;
 }
 
+// 只在新增的连续对象/借用切点传递不足 1 秒的余数。保持真实起止，不越过自然日或补计被截断的尾部。
+function splitRemainder(session, at) {
+  if (at < session.startTime || at - session.startTime > FOREGROUND_CHECKPOINT_MS) return 0;
+  const dayMs = 86400000;
+  const offset = -new Date().getTimezoneOffset() * 60000;
+  const midnight = Math.floor((at + offset) / dayMs) * dayMs - offset;
+  const prior = session.startTime < midnight ? 0 : (session.targetCarryMs || 0);
+  return (at - Math.max(midnight, session.startTime) + prior) % 1000;
+}
+
+function changedTarget(session, candidate) {
+  return !!candidate && ((session.managedTargetId || null) !== candidate.managedTargetId
+    || (session.targetClassificationAtTime || null) !== candidate.targetClassificationAtTime);
+}
+
 function isDuplicateForegroundOpen(session, newState, newDomain, reason, options = {}) {
   return isForegroundPageSession(session) &&
     newState === 'ACTIVE' &&
     session.state === newState &&
     session.domain === newDomain &&
-    isCoalescibleForegroundOpenReason(reason) &&
+    (options.verifyManagedTarget || isCoalescibleForegroundOpenReason(reason)) &&
     sameKnownIdentity(session.tabId, options.tabId) &&
     sameKnownIdentity(session.windowId, options.windowId);
 }
@@ -681,6 +753,11 @@ export async function transitionStateAt(newState, newDomain, timestamp = Date.no
     if (!session) return;
 
     const now = Number.isFinite(timestamp) ? timestamp : Date.now();
+    // 窗口采样与提交之间可能已切页或恢复，迟到的关闭只对原段有效。
+    if (options.minimizedWindowId != null && (
+      session.state !== 'ACTIVE' || session.windowId !== options.minimizedWindowId ||
+      session.startTime > now || (options.expectedStart != null && session.startTime !== options.expectedStart)
+    )) return { ok: true, skipped: true, reason: 'minimized_session_changed' };
     if (isDisabledTimingReason(reason)) {
       await emitTrace('transition_skipped', {
         source: 'runtime-session',
@@ -707,7 +784,18 @@ export async function transitionStateAt(newState, newDomain, timestamp = Date.no
     const sessionBefore = { state: session.state, domain: session.domain, startTime: session.startTime };
     const hasOpenSession = !!(session.state && session.startTime);
 
-    if (hasOpenSession && newState && isDuplicateForegroundOpen(session, newState, newDomain, reason, options)) {
+    const duplicate = hasOpenSession && newState &&
+      isDuplicateForegroundOpen(session, newState, newDomain, reason, options);
+    let replacement = null;
+    let targetCarryMs = 0;
+    if (duplicate && options.url && now >= session.startTime && hasManagedTargetSnapshot(session)) {
+      const candidate = await resolveManagedTargetForOpen(newDomain, { ...options, compareOnly: true }, cachedEffectiveMode);
+      if (changedTarget(session, candidate)) {
+        replacement = candidate;
+        targetCarryMs = splitRemainder(session, now);
+      }
+    }
+    if (duplicate && !replacement) {
       await emitTrace('transition_skipped', {
         source: 'runtime-session',
         reason,
@@ -851,8 +939,9 @@ export async function transitionStateAt(newState, newDomain, timestamp = Date.no
     }
 
     // 4. 更新 session
+    const modeAtOpen = cachedEffectiveMode;
     const managedTargetFields = newState
-      ? await resolveManagedTargetForOpen(newDomain, options, cachedEffectiveMode)
+      ? replacement || await resolveManagedTargetForOpen(newDomain, options, modeAtOpen)
       : {};
     const sessionAfter = {
       state: newState,
@@ -863,7 +952,8 @@ export async function transitionStateAt(newState, newDomain, timestamp = Date.no
       startOperationSource: newState ? operationSourceForReason(reason) : null,
       startAtMs: newState ? now : null,
       ...sessionMetadataFromOptions(options),
-      ...managedTargetFields,
+      ...(targetCarryMs ? { targetCarryMs } : {}),
+      ...(newState === 'ACTIVE' ? activeFields(managedTargetFields, modeAtOpen, options, now) : managedTargetFields),
     };
     await saveSession(sessionAfter);
   });
@@ -914,6 +1004,13 @@ export function setCachedEffectiveMode(mode) {
   return cachedEffectiveMode;
 }
 
+function matchesWebScope(session, scope) {
+  return Number.isInteger(scope?.tabId) && scope.tabId === session.tabId
+    && (!Number.isInteger(scope.windowId) || scope.windowId === session.windowId)
+    && (!Number.isFinite(scope.startTime) || scope.startTime === session.startTime)
+    && (scope.targetId === undefined || scope.targetId === (session.managedTargetId || null));
+}
+
 export async function applyModeEffectiveBoundary(effectiveAtMs, reason = 'auto_mode_effective_boundary', options = {}) {
   return runSerialized(async () => {
     const session = await getSession();
@@ -932,16 +1029,26 @@ export async function applyModeEffectiveBoundary(effectiveAtMs, reason = 'auto_m
       windowId: session.windowId ?? null,
     };
 
-    if (boundary <= session.startTime) {
-      if (options.toMode) {
-        setCachedEffectiveMode(options.toMode);
-      } else {
-        await refreshCachedMode();
+    if (predatesBindingCutover(boundary)) return { ok: true, applied: false, reason: 'binding_scope_changed' };
+    if (session.state === 'ACTIVE' && !matchesWebScope(session, options.webScope)) {
+      return { ok: true, applied: false, reason: 'mode_boundary_scope_mismatch' };
+    }
+    if (options.routeBucket) {
+      const route = compositeRoutes.get(session.tabId);
+      if (session.state !== 'ACTIVE' || !isCompositeTarget(session) || boundary < session.startTime
+          || route?.scope !== options.webScope || route.at !== boundary) {
+        return { ok: true, applied: false, reason: 'route_not_applicable' };
       }
-      await saveSession({
-        ...session,
-        ...managedTargetFieldsFrom(session, cachedEffectiveMode),
-      });
+      compositeRoutes.delete(session.tabId);
+      if (session.quotaBucketAtTime === options.routeBucket) {
+        return { ok: true, applied: false, reason: 'route_unchanged' };
+      }
+      if (boundary === session.startTime) {
+        await saveSession({ ...session, quotaBucketAtTime: options.routeBucket });
+        return { ok: true, applied: true, reason: 'route_at_open' };
+      }
+    }
+    if (boundary <= session.startTime) {
       await emitTrace('auto_mode_effective_boundary', {
         source: 'runtime-session',
         reason,
@@ -988,11 +1095,14 @@ export async function applyModeEffectiveBoundary(effectiveAtMs, reason = 'auto_m
       return { ok: false, applied: false, reason: 'settlement_not_durable', error: settlement?.error || null };
     }
 
-    if (options.toMode) {
-      setCachedEffectiveMode(options.toMode);
-    } else {
-      await refreshCachedMode();
+    if (!options.routeBucket) {
+      if (options.toMode) setCachedEffectiveMode(options.toMode);
+      else await refreshCachedMode();
     }
+    const nextMode = options.routeBucket ? openedMode(session, cachedEffectiveMode) : cachedEffectiveMode;
+    const nextFields = hasManagedTargetSnapshot(session)
+      ? managedTargetFieldsFrom(session, nextMode)
+      : await resolveManagedTargetForOpen(session.domain, options, nextMode);
 
     const startEvent = {
       type: EVENT_TYPE.START,
@@ -1017,6 +1127,7 @@ export async function applyModeEffectiveBoundary(effectiveAtMs, reason = 'auto_m
       startTime: boundary,
       lastHeartbeat: Math.max(Number(session.lastHeartbeat) || boundary, boundary),
       startReason: 'mode_effective_boundary_reopen',
+      ...(options.routeBucket ? { targetCarryMs: splitRemainder(session, boundary) } : {}),
       startOperationSource: 'mode_boundary',
       startAtMs: boundary,
       tabId: session.tabId ?? null,
@@ -1024,7 +1135,10 @@ export async function applyModeEffectiveBoundary(effectiveAtMs, reason = 'auto_m
       incognito: session.incognito === true,
       domainResolutionReason: session.domainResolutionReason || null,
       domainResolutionError: session.domainResolutionError || null,
-      ...(await managedTargetFieldsForReopen(session, session.domain, options, cachedEffectiveMode)),
+      ...(session.state === 'ACTIVE'
+        ? activeFields(nextFields, nextMode, session, boundary,
+            options.routeBucket === 'rest' || reason === 'composite_exhausted_to_rest')
+        : nextFields),
     });
 
     await emitTrace('auto_mode_effective_boundary', {
@@ -1038,7 +1152,7 @@ export async function applyModeEffectiveBoundary(effectiveAtMs, reason = 'auto_m
         boundaryAt: boundary,
         sessionBefore,
         settlement,
-        refreshedMode: cachedEffectiveMode || 'unknown',
+        refreshedMode: nextMode || 'unknown',
       },
     });
 
@@ -1048,7 +1162,7 @@ export async function applyModeEffectiveBoundary(effectiveAtMs, reason = 'auto_m
       reason,
       boundaryAt: boundary,
       settledSeconds: settlement?.durationSeconds || 0,
-      mode: cachedEffectiveMode || 'unknown',
+      mode: nextMode || 'unknown',
     };
   });
 }
@@ -1156,7 +1270,9 @@ export async function settleCurrentSessionSegment(timingSession, closeTimeMs, re
     }
 
     const durationMs = endMs - startMs;
-    const durationSeconds = Math.floor(durationMs / 1000);
+    const carry = effectiveSession.state === 'ACTIVE' ? effectiveSession.targetCarryMs : 0;
+    const targetCarryMs = Number.isInteger(carry) && carry > 0 && carry < 1000 ? carry : 0;
+    const durationSeconds = Math.floor((durationMs + targetCarryMs) / 1000);
     if (effectiveSession.state && !isCountedState(effectiveSession.state)) {
       return { appended: 0, durationSeconds: 0, skipped: 'non_counted_state' };
     }
@@ -1170,16 +1286,17 @@ export async function settleCurrentSessionSegment(timingSession, closeTimeMs, re
     }
 
     // 使用 segment 打开时缓存的模式（而不是当前 guardian_session 中的模式）
-    const mode = options.modeOverride || cachedEffectiveMode || 'unknown';
+    const mode = openedMode(effectiveSession, options.modeOverride || cachedEffectiveMode || 'unknown');
     const identity = reason === 'binding_scope_changed' && options.bindingScope
       ? options.bindingScope : await resolveSettlementIdentity(effectiveSession, reason);
     const managedTargetFields = hasManagedTargetSnapshot(effectiveSession)
-      ? managedTargetFieldsFrom(effectiveSession, mode)
+      ? frozenFields(effectiveSession, mode)
       : await resolveManagedTargetForOpen(effectiveSession.domain || null, options, mode);
 
     const settlementInput = {
       startMs,
       endMs,
+      ...(targetCarryMs ? { targetCarryMs, durationSeconds } : {}),
       domain: effectiveSession.domain || null,
       tabId: Number.isInteger(effectiveSession.tabId) ? effectiveSession.tabId : null,
       windowId: Number.isInteger(effectiveSession.windowId) ? effectiveSession.windowId : null,
@@ -1560,6 +1677,7 @@ export async function flushOpenSessionToStats(reason = 'ui_flush', options = {})
         ? 'unknown_recovered_at_settlement'
         : session.domainResolutionReason || null,
       domainResolutionError: null,
+      ...(session.state === 'ACTIVE' ? { modeAtOpen: openedMode(session, cachedEffectiveMode) } : {}),
       ...(await managedTargetFieldsForReopen(session, reopenedDomain, options, cachedEffectiveMode)),
     });
 
@@ -1859,7 +1977,8 @@ export async function runPeriodicCheckpoint(now = Date.now(), options = {}) {
         tabId: sample.tabId,
         windowId: sample.windowId,
         incognito: sample.incognito,
-        ...(await resolveManagedTargetForOpen(domain, { observedUrl: sample.url || null }, cachedEffectiveMode)),
+        ...activeFields(await resolveManagedTargetForOpen(domain, { observedUrl: sample.url || null }, cachedEffectiveMode),
+            cachedEffectiveMode, sample, now, accessRoute.result?.decision?.notice?.kind === 'composite_exhausted_to_rest'),
       };
       try {
         await saveSession(repairedSession);
@@ -2033,7 +2152,8 @@ export async function runPeriodicCheckpoint(now = Date.now(), options = {}) {
             tabId: nextSample.tabId,
             windowId: nextSample.windowId,
             incognito: nextSample.incognito === true || session.incognito === true,
-            ...(await resolveManagedTargetForOpen(nextSample.domain, { observedUrl: nextSample.url || null }, cachedEffectiveMode)),
+            ...activeFields(await resolveManagedTargetForOpen(nextSample.domain, { observedUrl: nextSample.url || null }, cachedEffectiveMode),
+                cachedEffectiveMode, nextSample, now, accessRoute.result?.decision?.notice?.kind === 'composite_exhausted_to_rest'),
           });
         } else {
           await saveSession(emptySession(now));
@@ -2127,6 +2247,22 @@ export async function runPeriodicCheckpoint(now = Date.now(), options = {}) {
           incognito: session.incognito === true || confirmation?.incognito === true,
         });
       }
+      // URL 变化事件可能缺失。只从已确认的同一前台页更新下一段，强媒体补偿仍沿用原对象。
+      const observedUrl = confirmation?.observedUrl;
+      const checkpointMode = openedMode(session, cachedEffectiveMode);
+      let checkpointFields = {
+        modeAtOpen: checkpointMode,
+        ...await managedTargetFieldsForReopen(session, session.domain || FOREGROUND_UNKNOWN_DOMAIN,
+          { observedUrl }, checkpointMode),
+      };
+      if (observedUrl && !confirmation.foregroundMediaActive && confirmation.observedDomain === session.domain
+          && sampleTabIdFromConfirmation(confirmation) === session.tabId
+          && sampleWindowIdFromConfirmation(confirmation) === session.windowId) {
+        const candidate = await resolveManagedTargetForOpen(session.domain, { observedUrl, compareOnly: true }, checkpointMode);
+        if (changedTarget(session, candidate)) {
+          checkpointFields = activeFields(candidate, checkpointMode, session, checkpointEnd);
+        }
+      }
       await saveSession({
         state: session.state,
         domain: session.domain || FOREGROUND_UNKNOWN_DOMAIN,
@@ -2138,9 +2274,7 @@ export async function runPeriodicCheckpoint(now = Date.now(), options = {}) {
         tabId: session.tabId ?? sampleTabIdFromConfirmation(confirmation),
         windowId: session.windowId ?? sampleWindowIdFromConfirmation(confirmation),
         incognito: session.incognito === true || confirmation?.incognito === true,
-        ...(await managedTargetFieldsForReopen(session, session.domain || FOREGROUND_UNKNOWN_DOMAIN, {
-          observedUrl: confirmation?.observedUrl || null,
-        }, cachedEffectiveMode)),
+        ...checkpointFields,
       });
       return {
         ok: true,

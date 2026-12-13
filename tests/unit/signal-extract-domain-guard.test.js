@@ -179,6 +179,39 @@ async function run() {
   expectTrue('buildContext should preserve isFocused=true', context.isFocused === true);
   expectTrue('resolveState should return ACTIVE for focused non-idle tab', resolveState(context) === AttentionState.ACTIVE);
 
+  section('SG2a: idle is not a page observation, even after signal batching');
+  emitted.length = 0;
+  hooks.onStateChanged('idle');
+  await new Promise((r) => setTimeout(r, 110));
+  const idleEvent = emitted[0];
+  expectTrue('pure idle signal received', emitted.length === 1 && idleEvent._reason === 'idleStateChanged');
+  const idle = buildContext(context, idleEvent);
+  expectTrue('idle preserves page identity', idle.domain === context.domain &&
+    idle.tabId === context.tabId && idle.windowId === context.windowId);
+  expectTrue('ordinary idle still stops', resolveState(idle) === AttentionState.IDLE);
+  expectTrue('weak audible cannot keep web timing', resolveState({ ...idle, isAudible: true }) !== AttentionState.ACTIVE);
+  for (const mediaKind of ['video', 'audio']) {
+    const strong = { ...idle, mediaKind, foregroundMediaActive: true };
+    expectTrue('strong ' + mediaKind + ' keeps the original page', resolveState(strong) === AttentionState.ACTIVE &&
+      strong.domain === 'focus.example.com');
+    expectTrue('lock still stops ' + mediaKind, resolveState({ ...strong, idleState: 'locked' }) !== AttentionState.ACTIVE);
+  }
+  expectTrue('idle without a previous page invents no target', !buildContext(null, idleEvent).domain);
+  expectTrue('explicit loss of focus still clears domain', !buildContext(context, { ...idleEvent, isFocused: false }).domain);
+  expectTrue('different tab without URL cannot inherit page', buildContext(context, { ...idleEvent,
+    tabId: 999 }).domain === 'unknown-page.chrome-local');
+  expectTrue('different window cannot inherit page', buildContext(context, { ...idleEvent,
+    windowId: 999 }).domain !== context.domain);
+  expectTrue('explicit empty URL does not reuse prior target', buildContext(context, { ...idleEvent,
+    url: '' }).domain === 'unknown-page.chrome-local');
+  emitted.length = 0;
+  await hooks.onUpdated(202, { status: 'complete' }, {
+    active: true, windowId: 20, url: 'https://next.example.org/lesson' });
+  hooks.onStateChanged('idle');
+  await new Promise((r) => setTimeout(r, 110));
+  expectTrue('navigation batched with idle keeps its new domain', emitted.length === 1 &&
+    emitted[0]._reason === 'idleStateChanged' && buildContext(context, emitted[0]).domain === 'next.example.org');
+
   section('SG3: WINDOW_ID_NONE keeps unfocused behavior');
   emitted.length = 0;
   await hooks.onFocusChanged(-1);
@@ -188,16 +221,44 @@ async function run() {
   expectTrue('focus lost signal should set isFocused=false', emitted[0]?.isFocused === false);
   expectTrue('focus lost signal reason should remain windowFocusLost', emitted[0]?._reason === 'windowFocusLost');
 
-  section('SG4: active tab query failure emits minimal focused signal');
+  section('SG4: failed or stale queries cannot claim focus');
   emitted.length = 0;
   hooks.queryTabs = async () => { throw new Error('query failed'); };
   await hooks.onFocusChanged(21);
   await new Promise((r) => setTimeout(r, 100));
 
   expectTrue('query failure still emits signal', emitted.length === 1);
-  expectTrue('query failure signal keeps focus=true', emitted[0]?.isFocused === true);
+  expectTrue('query failure does not create active time', emitted[0]?.isFocused === false);
   expectTrue('query failure signal keeps windowId', emitted[0]?.windowId === 21);
   expectTrue('query failure signal includes error info', emitted[0]?.error === 'query failed');
+
+  emitted.length = 0;
+  let resume;
+  hooks.queryTabs = () => new Promise(resolve => { resume = resolve; });
+  const old = hooks.onFocusChanged(21);
+  await hooks.onFocusChanged(-1);
+  resume([{ id: 202, active: true, windowId: 21, url: 'https://example.org/' }]);
+  await old;
+  await new Promise(r => setTimeout(r, 110));
+  expectTrue('late tab lookup cannot overwrite blur', emitted.length === 1 &&
+    emitted[0].isFocused === false && emitted[0]._reason === 'windowFocusLost');
+  emitted.length = 0;
+  hooks.getWindow = () => new Promise(resolve => { resume = resolve; });
+  const lateUpdate = hooks.onUpdated(202, { status: 'complete' },
+    { active: true, windowId: 21, url: 'https://example.org/' });
+  await hooks.onFocusChanged(-1);
+  resume({ focused: true, state: 'normal' });
+  await lateUpdate;
+  await new Promise(r => setTimeout(r, 110));
+  expectTrue('late tabUpdated cannot overwrite blur', emitted.length === 1 &&
+    emitted[0].isFocused === false && emitted[0]._reason === 'windowFocusLost');
+  hooks.getWindow = async () => ({ focused: true, state: 'minimized' });
+  hooks.queryTabs = async () => [{ id: 202, active: true, windowId: 21, url: 'https://example.org/' }];
+  emitted.length = 0;
+  await hooks.onFocusChanged(21);
+  await new Promise(r => setTimeout(r, 110));
+  expectTrue('minimized defeats stale focus', emitted[0]?.isFocused === false);
+  hooks.getWindow = async () => ({ focused: true, state: 'normal' });
 
   section('SG5: focus polling is not a foreground boundary source');
   emitted.length = 0;

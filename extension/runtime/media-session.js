@@ -1199,7 +1199,7 @@ export async function closeForbiddenPiPSessionsForTab(tabId, reason = PIP_FORBID
   });
 }
 
-export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = Date.now()) {
+export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = Date.now(), expectedSession = null) {
   return runMediaSerialized(async () => {
     const factsList = Array.isArray(factsInput) ? factsInput : [factsInput];
     const facts = await readFacts();
@@ -1211,6 +1211,19 @@ export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = 
       if (factsForTab(frameFacts, tabId).some(f => f.lastObservedAt >= atMs) ||
           Object.values(sessions).some(s => s.tabId === tabId && (s.startTime > atMs || s.lastObservedAt > atMs))) {
         return { ok: true, skipped: 'stale_media_checkpoint' };
+      }
+    }
+    // 异步窗口查询返回时，暂停、换页、切换标签或另一窗口事件可能已先结算。
+    if (expectedSession) {
+      const { tabId, mediaClass, windowId, startTime, domain } = expectedSession;
+      const current = sessions[sessionKey(tabId, mediaClass)];
+      const evidence = aggregateCheckpointMediaFact(tabId, frameFacts, facts, atMs);
+      if (!current || current.startTime !== startTime || current.windowId !== windowId ||
+          current.domain !== domain || current.lastObservedAt !== expectedSession.lastObservedAt ||
+          !evidence?.isActiveTab || evidence.windowId !== windowId || evidence.domain !== domain ||
+          (evidence.windowState === 'minimized') === (factsInput.windowState === 'minimized') ||
+          classifyMediaFact(evidence)?.mediaClass !== mediaClass) {
+        return { ok: true, skipped: 'stale_media_window_check' };
       }
     }
     const results = [];
@@ -1292,7 +1305,7 @@ export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = 
         sessions[key] = {
           ...existing,
           windowId: tabFact.windowId,
-          lastObservedAt: atMs,
+          lastObservedAt: expectedSession ? existing.lastObservedAt : atMs,
           evidenceTier: tabFact.evidenceTier || existing.evidenceTier || 'audible_fallback',
           incognito: existing.incognito === true || tabFact.incognito === true,
         };
@@ -1310,6 +1323,7 @@ export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = 
       closed += closeResult.closed;
       appended += closeResult.appended;
       sessions[key] = await openSessionFromFact(tabFact, classification, reason, atMs);
+      if (expectedSession) sessions[key].lastObservedAt = expectedSession.lastObservedAt;
       opened++;
       results.push({ ok: true, tabId: tabFact.tabId, mediaClass: classification.mediaClass, changed: true, frameId: fact.frameId });
     }

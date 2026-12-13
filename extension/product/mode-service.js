@@ -199,6 +199,7 @@ export async function commitModeChange({
   config = null,
   session = null,
   drainModeBoundary = null,
+  webScope = null,
   auditId = null,
 } = {}) {
   const normalizedTo = normalizeMode(toMode);
@@ -269,6 +270,7 @@ export async function commitModeChange({
     reason,
     source,
   };
+  if (webScope) boundaryIntent.webScope = webScope;
   if (auditId) {
     boundaryIntent.auditId = auditId;
   }
@@ -792,6 +794,13 @@ async function handleAccessObserved(event = {}) {
   const isRestricted = siteClassification.classification === 'restricted' || isRejected;
   const isStudyDomain = siteClassification.classification === 'study';
   event.classification = siteClassification.classification;
+  if (Number.isInteger(event.tabId) && typeof resolveManagedTargetAttribution === 'function') {
+    // 新登记的待归类对象可能尚未出现在本次读取的请求列表中。
+    const records = siteClassification.request ? [...siteClassificationRecords, siteClassification.request] : siteClassificationRecords;
+    const target = resolveManagedTargetAttribution(config, records, url);
+    event.webScope = { tabId, windowId: event.windowId, targetId: target?.managedTargetId || null };
+    event.observedAtMs = nowMs;
+  }
   const isTemporaryCompositeDomain = !isRestricted && !isUnsafe && !isStudyDomain && (
     await hasTemporaryCompositePermission(Number.isInteger(tabId) ? tabId : null, domain) ||
     siteClassification.classification === 'pending_composite'
@@ -1430,7 +1439,9 @@ export async function handleModeEvent(event = {}) {
     decision = await handleRequestedModeChange(event);
   }
   if (type === 'EVALUATE_QUOTA_STATE') decision = await handleQuotaEvaluation(event);
-  return { ...(decision || baseDecision({
+  const webScope = event.webScope || (Number.isInteger(event.tabId)
+    ? { tabId: event.tabId, windowId: event.windowId } : null);
+  return { webScope, observedAtMs: event.observedAtMs, ...(decision || baseDecision({
     ok: false,
     access: 'ignore',
     reason: 'unknown_mode_event',

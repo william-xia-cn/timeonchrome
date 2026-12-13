@@ -113,7 +113,25 @@ async function run() {
     check('weak media remains a diagnostic media state while webpage result is IDLE', result.state === 'IDLE' && result.mediaState === 'BACKGROUND_ACTIVE', JSON.stringify(result));
   }
 
-  console.log('[Foreground Timing Boundary Dedupe] 8/8 passed');
+  {
+    const ref = { current: { state: 'ACTIVE', domain: 'lesson.example', startTime: 1000, tabId: 1, windowId: 10 } };
+    const transitions = [];
+    const deps = makeStubs(ref, transitions);
+    const apply = deps.transitionStateAt;
+    deps.transitionStateAt = async (...args) => args[3] === 'mediaState'
+      ? { ok: true, skipped: true, reason: 'media_signal_not_foreground_boundary' } : apply(...args);
+    const { processForegroundSignal } = loadForegroundTiming(deps);
+    const idle = { tabId: 1, windowId: 10, domain: 'lesson.example', isIdle: true, idleState: 'idle' };
+    await processForegroundSignal({ ...idle, _reason: 'mediaState' });
+    check('pause alone does not settle the web segment', transitions.length === 0 && ref.current.state === 'ACTIVE');
+    const navigation = { ...idle, _reason: 'tabUpdated', url: 'https://lesson.example/next' };
+    await processForegroundSignal(navigation);
+    await processForegroundSignal(navigation);
+    check('same-host navigation after idle pause settles once', transitions.length === 1 &&
+      transitions[0].reason === 'tabUpdated' && ref.current.state === 'IDLE');
+  }
+
+  console.log('[Foreground Timing Boundary Dedupe] 10/10 passed');
 }
 
 run().catch((err) => {

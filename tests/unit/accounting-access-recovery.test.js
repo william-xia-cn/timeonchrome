@@ -16,14 +16,16 @@ const clone = value => structuredClone(value);
     newState: {}, lockedDomains: [], usage: clone(usage), ...overrides });
   const event = { type: 'ACCESS_OBSERVED', url: 'https://fixture.test/', tabId: 5,
     foreground: true, auditId: 'synthetic-audit', nowMs: Date.parse('2026-10-17T12:00:00+08:00') };
-  for (const [stage, overrides] of [
+  for (const [stage, overrides, expectedStage = stage, expectedCause] of [
     ['quota_read', { evaluateQuotaState: async () => result({ accountingUnavailable: true, usage: { ok: false } }) }],
+    // V1 准入已移除。生产读取失败时返回空模型，已取得 V2 模型时则走共享准入。
     ['shared_day_missing', { evaluateQuotaState: async () => result({ sharedRuntime: true,
-      sharedModel: { policy: { schemaVersion: 1 }, preparation: { projection: { days: [], week: {} } } } }) }],
+      sharedModel: null, accountingUnavailable: true, usage: { ok: false } }) }, 'quota_read', 'quota_read_unavailable'],
     ['shared_admission', { evaluateQuotaState: async () => result({ sharedRuntime: true,
-      sharedModel: { policy: { schemaVersion: 1 }, preparation: { projection: {
-        days: [{ date: '2026-10-17' }], week: {}, complete: false } } } }),
-      sharedAccessAdmissionV1: () => ({ decision: 'deny', reasonCode: 'MISSING_SYNTHETIC_EVIDENCE' }) }],
+      sharedModel: { policy: { schemaVersion: 2 }, policyIdentity: { policyHash: 'a'.repeat(64) } } }),
+      readForcedUsePolicy: () => ({ enabled: true }),
+      prepareSharedForcedUseAdmission: () => ({ ok: false, action: 'block', reasons: ['shared_forced_use_policy_unavailable'] }),
+    }, 'forced_admission', 'shared_forced_use_policy_unavailable'],
     ['forced_admission', { readForcedUsePolicy: () => ({ enabled: true }),
       ensureForcedUseContributions: async () => ({ ok: false, reason: 'grant_journal_missing' }),
       prepareForcedUseAdmission: () => ({ ok: false, action: 'block', reasons: ['forced_use_evidence_unavailable'] }) }],
@@ -37,7 +39,8 @@ const clone = value => structuredClone(value);
     assert.equal(decision.access, 'allow', stage);
     assert.equal(decision.reminder, null, stage);
     assert.equal(decision.modeChange, null, stage);
-    assert.equal(decision.accountingEvidence.stage, stage);
+    assert.equal(decision.accountingEvidence.stage, expectedStage, stage);
+    if (expectedCause) assert.equal(decision.accountingEvidence.causeCode, expectedCause, stage);
     assert.equal(decision.auditId, event.auditId);
     assert.equal(typeof decision.evaluationId, 'string');
   }

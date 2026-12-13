@@ -9,8 +9,8 @@ import { initApplicationIdentityBinding } from './infra/shared-web-reusable-bind
 import { beginForcedUseContributionRecovery, initForcedUseContributionObserver, markDerivedIncomplete,
   persistForcedUseGrantEvidence, closeForcedUseGrantEvidence } from './infra/forced-use-contribution-store.js';
 import { dispatchTimingSignal, drainPendingModeBoundaries } from './core/timing-dispatcher.js';
-import { confirmForegroundPageCheckpoint, resolveUnknownDomainForSettlement } from './core/foreground-timing.js';
-import { closeMediaForTabLifecycle, handleMediaTabActivated, handleMediaTabReplaced, handleMediaWindowFocusChanged, handleMediaWindowStateChanged, runMediaCheckpoint } from './core/media-timing.js';
+import { checkOpenWindowMinimized, closeMinimizedWindow, confirmForegroundPageCheckpoint, resolveUnknownDomainForSettlement } from './core/foreground-timing.js';
+import { checkOpenMediaWindows, closeMediaForTabLifecycle, handleMediaTabActivated, handleMediaTabReplaced, handleMediaWindowFocusChanged, handleMediaWindowStateChanged, runMediaCheckpoint } from './core/media-timing.js';
 import { runForegroundCheckpoint, runTimingCheckpoints } from './core/checkpoint-scheduler.js';
 import { closeCurrentSession, initSession, getSession as getTimingSession } from './runtime/session.js';
 import { recover } from './runtime/recovery.js';
@@ -400,13 +400,8 @@ async function bootstrapActiveTabTiming(reason = 'bootstrap_active_tab') {
   const domain = extractDomain(tab.url || '');
   if (!domain) return { ok: true, skipped: true, reason: 'domain_unresolved' };
 
-  let focused = true;
-  try {
-    const win = Number.isInteger(tab.windowId) ? await chrome.windows.get(tab.windowId) : null;
-    focused = win?.focused !== false;
-  } catch (_) {
-    focused = true;
-  }
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  if (!win) return { ok: false, skipped: true, reason: 'window_query_failed' };
 
   return dispatchTimingSignal({
     tabId: tab.id,
@@ -414,7 +409,8 @@ async function bootstrapActiveTabTiming(reason = 'bootstrap_active_tab') {
     url: tab.url,
     domain,
     incognito: tab.incognito === true,
-    isFocused: focused,
+    isFocused: win.focused === true && win.state !== 'minimized',
+    windowState: win.state,
     _reason: reason,
   }, {
     ensureBootstrapped,
@@ -660,9 +656,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 // ── 信号接入：background 只负责 wiring，业务分发由 dispatcher 完成 ─────────────
 
 initSignal((rawEvent) => {
-  if (!isMonitoringEnabled()) return;
-  Promise.resolve(dispatchTimingSignal(rawEvent, {
-    ensureBootstrapped,
+  ensureBootstrapped('signal').then(() => isMonitoringEnabled() && dispatchTimingSignal(rawEvent, {
     scheduleBadgeUpdate: scheduleCurrentTabBadgeUpdate,
     emitTrace,
   })).catch((err) => {
@@ -1089,6 +1083,29 @@ function scheduleCurrentTabBadgeUpdate() {
 
 const badgeTimer = setInterval(scheduleCurrentTabBadgeUpdate, 1000);
 badgeTimer?.unref?.();
+
+// Chrome 可能同时漏发失焦和窗口尺寸变化。网页与媒体分别核实已开段，不从采样发现新对象。
+let checkingMediaWindows = false;
+let checkingMinimized = false;
+const minimizedTimer = setInterval(async () => {
+  if (!isMonitoringEnabled()) return;
+  if (!checkingMediaWindows) {
+    checkingMediaWindows = true;
+    checkOpenMediaWindows()
+      .catch(err => console.warn('[Timing] media window check failed', err?.message))
+      .finally(() => { checkingMediaWindows = false; });
+  }
+  if (checkingMinimized) return;
+  checkingMinimized = true;
+  try {
+    await checkOpenWindowMinimized();
+  } catch (err) {
+    console.warn('[Timing] minimized check failed', err?.message);
+  } finally {
+    checkingMinimized = false;
+  }
+}, 1000);
+minimizedTimer?.unref?.();
 scheduleCurrentTabBadgeUpdate();
 
 async function processDebugControlledTimingSignal(rawEvent = {}) {
@@ -1135,6 +1152,7 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
     type: 'ACCESS_OBSERVED',
     source: 'webNavigationCommitted',
     tabId,
+    windowId: tab?.windowId,
     url: url || tab?.url || '',
     incognito: tab?.incognito === true,
     foreground,
@@ -1156,6 +1174,7 @@ chrome.webNavigation.onHistoryStateUpdated?.addListener?.(async (details) => {
     type: 'ACCESS_OBSERVED',
     source: 'webNavigationHistoryStateUpdated',
     tabId,
+    windowId: tab?.windowId,
     url: url || tab?.url || '',
     incognito: tab?.incognito === true,
     foreground,
@@ -1225,12 +1244,19 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 chrome.windows.onBoundsChanged?.addListener?.(async (win) => {
   const previousState = Number.isInteger(win?.id) ? lastWindowStateById.get(win.id) : null;
   if (Number.isInteger(win?.id) && win?.state) lastWindowStateById.set(win.id, win.state);
-  await handleMediaWindowStateChanged(win?.id, win?.state || null).catch(() => {});
+  const observedAt = Date.now();
+  const media = handleMediaWindowStateChanged(win?.id, win?.state || null).catch(() => {});
+  if (win?.state === 'minimized') {
+    await ensureBootstrapped('windowMinimized');
+    if (isMonitoringEnabled()) await closeMinimizedWindow(win.id, observedAt);
+    return;
+  }
+  await media;
   const currentWindow = Number.isInteger(win?.id)
     ? await chrome.windows.get(win.id).catch(() => null)
     : null;
   if (currentWindow?.focused === true && previousState !== win.state) {
-    await dispatchWindowStateTiming(win.id, currentWindow, 'windowStateChanged').catch(() => {});
+    await dispatchWindowStateTiming(win.id, 'windowStateChanged').catch(() => {});
   }
   if (currentWindow?.focused === true && currentWindow?.state !== 'minimized' && previousState !== win.state) {
     await reevaluateFocusedWindowActiveTab(win.id);
@@ -1256,11 +1282,13 @@ async function isForegroundTab(tab) {
   }
 }
 
-async function dispatchWindowStateTiming(windowId, currentWindow, source = 'windowStateChanged') {
+async function dispatchWindowStateTiming(windowId, source = 'windowStateChanged') {
   if (!isMonitoringEnabled() || !Number.isInteger(windowId)) return;
   const tabs = await chrome.tabs.query({ active: true, windowId });
   const tab = tabs && tabs[0];
   if (!tab?.id || !tab?.url) return;
+  const currentWindow = await chrome.windows.get(windowId).catch(() => null);
+  if (!currentWindow?.focused || currentWindow.state === 'minimized') return;
   const domain = extractDomain(tab.url);
   if (!domain) return;
   await dispatchTimingSignal({
@@ -1269,6 +1297,7 @@ async function dispatchWindowStateTiming(windowId, currentWindow, source = 'wind
     url: tab.url,
     domain,
     incognito: tab.incognito === true,
+    windowState: currentWindow.state,
     isFocused: currentWindow?.focused === true && currentWindow?.state !== 'minimized',
     _reason: source,
   }, {
@@ -1312,6 +1341,7 @@ async function reevaluateTabById(tabId, options = {}) {
     source: options.source || 'tabReevaluate',
     auditId: options.auditId,
     tabId,
+    windowId: tab?.windowId,
     url: targetUrl,
     incognito: tab?.incognito === true,
     foreground,

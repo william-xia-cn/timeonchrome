@@ -69,6 +69,7 @@ const mediaApi = loadProdModule('runtime/media-session.js', [
   'closeForbiddenPiPSessionsForTab',
   'getMediaFrameFacts',
   'getMediaFact',
+  'getMediaFacts',
   'getFreshContentMediaFact',
   'getMediaSessions',
   'getMediaSegments',
@@ -857,6 +858,81 @@ async function testLifecycleRecoveryCapsStaleEvidenceAndClearsSessions() {
   const freshSegments = Object.values((await chrome.storage.local.get('media_segments_v1')).media_segments_v1 || {});
   check('fresh lifecycle session settles to current time', freshResult.stale === 0 && freshSegments[0].endMs === now, JSON.stringify(freshSegments[0]));
 }
+// 使用实际媒体消费及串行结算，模拟 Chrome 漏掉 bounds/focus 事件。
+async function testWindowSamplingBoundaries() {
+  const timing = loadProdModule('core/media-timing.js', ['checkOpenMediaWindows'], mediaApi);
+  const originalNow = Date.now;
+  const base = Date.UTC(2026, 11, 14, 4);
+  let now = base;
+  let state = 'normal';
+  let active = true;
+  let delay = null;
+  const prior = { tabs: chrome.tabs, windows: chrome.windows };
+  try {
+    Date.now = () => now;
+    chrome.windows = { get: async () => ({ state, focused: state === 'normal' }) };
+    chrome.tabs = { get: async id => {
+      if (delay) await delay();
+      return { id, windowId: 10, active, audible: true };
+    } };
+    for (const media of ['Video', 'Audio']) {
+      resetAll();
+      now = base;
+      const fact = media === 'Video' ? videoFact(31, 'window.test')
+        : audioFact(31, 'window.test', { frameId: 0, evidenceTier: 'content', isActiveTab: true });
+      await mediaApi.applyMediaFacts(fact, 'play', base);
+      state = 'minimized';
+      now += 3000;
+      await Promise.all([timing.checkOpenMediaWindows(), timing.checkOpenMediaWindows()]);
+      now += 4000;
+      await timing.checkOpenMediaWindows();
+      state = 'normal';
+      await timing.checkOpenMediaWindows();
+      const current = Object.values(await mediaApi.getMediaSessions());
+      check('one live session and no simulated heartbeat', current.length === 1 && current[0].lastObservedAt === base);
+      await mediaApi.closeMediaForTab(31, 'tab_close', { now: now + 2000 });
+      const rows = (await segments()).sort((a, b) => a.startMs - b.startMs);
+      check('foreground/background/foreground ' + media,
+        rows.map(r => r.mediaClass).join() === ['foreground'+media, 'background'+media, 'foreground'+media].join());
+      check('adjacent boundaries, exactly nine seconds', rows.map(r => r.durationSeconds).join() === '3,4,2' &&
+        rows[0].endMs === rows[1].startMs && rows[1].endMs === rows[2].startMs);
+    }
+    resetAll();
+    now = base;
+    await mediaApi.applyMediaFacts(videoFact(32, 'old.test'), 'play');
+    state = 'minimized';
+    now += 2000;
+    active = false;
+    await timing.checkOpenMediaWindows();
+    check('inactive tab not promoted by window scan', !(await segments()).length);
+    active = true;
+    delay = async () => {
+      await mediaApi.closeMediaForTab(32, 'navigate');
+      await mediaApi.applyMediaFacts(videoFact(32, 'new.test'), 'new_page');
+    };
+    await timing.checkOpenMediaWindows();
+    const after = Object.values(await mediaApi.getMediaSessions());
+    check('late window result cannot split replacement', after.length === 1 &&
+      after[0].domain === 'new.test' && after[0].mediaClass === 'foregroundVideo');
+    now += 3000;
+    delay = () => mediaApi.applyMediaFacts(stoppedFact(32, 'new.test', { frameId: 0 }), 'pause');
+    await timing.checkOpenMediaWindows();
+    check('pause while query pending does not reopen', !Object.keys(await mediaApi.getMediaSessions()).length);
+    resetAll();
+    delay = null;
+    await mediaApi.applyMediaFacts(videoFact(33, 'stale.test'), 'play');
+    now += 91000;
+    await timing.checkOpenMediaWindows();
+    check('no extension of stale evidence', !(await segments()).length &&
+      Object.values(await mediaApi.getMediaSessions())[0].lastObservedAt === now - 91000);
+  } finally {
+    Date.now = originalNow;
+    Object.assign(chrome, prior);
+    resetAll();
+  }
+}
+
+
 async function testColdMediaOpeningMode() {
   resetAll();
   let reads = 0;
@@ -972,6 +1048,7 @@ async function run() {
     testClassifierRules,
     testColdMediaOpeningMode,
     testPauseAfterFrameCheckpoint,
+    testWindowSamplingBoundaries,
     testTwoTabsCountConcurrently,
     testVideoTakesPrecedenceWithinTab,
     testRepeatedSameMediaFactDoesNotWriteSegment,

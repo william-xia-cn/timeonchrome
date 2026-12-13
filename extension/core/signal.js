@@ -11,7 +11,7 @@ const IDLE_DETECTION_SECONDS = 90;
 export function initSignal(onContextChange) {
   let pending = {};
   let batchTimer = null;
-  let lastWindowFocusKey = null;
+  let focusRevision = 0;
 
   try {
     chrome.idle?.setDetectionInterval?.(IDLE_DETECTION_SECONDS);
@@ -98,52 +98,52 @@ export function initSignal(onContextChange) {
   }
 
   async function getWindowFocusState(windowId) {
-    if (!windowId || windowId === chrome.windows.WINDOW_ID_NONE) return {};
+    if (!windowId || windowId === chrome.windows.WINDOW_ID_NONE) return { isFocused: false };
     try {
       const win = await chrome.windows.get(windowId);
-      return { isFocused: !!win?.focused, windowState: win?.state || null };
+      return { isFocused: win?.focused === true && win?.state !== 'minimized', windowState: win?.state || null };
     } catch (err) {
-      return { error: err?.message || String(err) };
+      return { isFocused: false, error: err?.message || String(err) };
     }
   }
 
-  async function emitFocusedWindowSignal(windowId, reason) {
+  async function emitFocusedWindowSignal(windowId, reason, revision) {
+    let tab;
+    let error;
     try {
-      const tabs = await chrome.tabs.query({ active: true, windowId });
-      const tab = tabs && tabs[0];
-      const url = tab?.url || null;
-      const domain = url ? extractDomain(url) : null;
-      lastWindowFocusKey = `focused:${windowId}`;
-      onEvent({
-        windowId,
-        isFocused: true,
-        tabId: tab?.id ?? null,
-        url,
-        domain,
-        incognito: tab?.incognito === true,
-        _reason: reason,
-      });
+      [tab] = await chrome.tabs.query({ active: true, windowId });
     } catch (err) {
-      lastWindowFocusKey = `focused:${windowId}`;
-      onEvent({
-        windowId,
-        isFocused: true,
-        error: err?.message || String(err),
-        _reason: reason,
-      });
+      error = err?.message || String(err);
     }
+    const focus = await getWindowFocusState(windowId);
+    // tabs.query 返回时可能已切换或最小化，旧回调不能盖掉失焦。
+    if (revision !== focusRevision) return;
+    const url = tab?.url || null;
+    onEvent({
+      windowId, ...focus,
+      isFocused: focus.isFocused === true && !!tab?.id,
+      tabId: tab?.id ?? null,
+      url,
+      domain: url ? extractDomain(url) : null,
+      incognito: tab?.incognito === true,
+      error: error || focus.error,
+      _reason: reason,
+    });
   }
 
   // ── Chrome 事件监听 ─────────────────────────────────────────────
 
   // 标签页激活
   chrome.tabs.onActivated.addListener(async (activeInfo) => {
+    const revision = focusRevision;
     // 主动查询 tab URL（onActivated 不提供 URL，onUpdated 对已加载标签不触发）
     try {
       const tab = await chrome.tabs.get(activeInfo.tabId);
+      if (tab.active === false) return;
       const url = tab.url || null;
       const domain = url ? extractDomain(url) : null;
       const focus = await getWindowFocusState(activeInfo.windowId);
+      if (revision !== focusRevision) return;
       onEvent({
         tabId: activeInfo.tabId,
         windowId: activeInfo.windowId,
@@ -154,9 +154,11 @@ export function initSignal(onContextChange) {
         _reason: 'tabActivated',
       });
     } catch (err) {
+      if (revision !== focusRevision) return;
       onEvent({
         tabId: activeInfo.tabId,
         windowId: activeInfo.windowId,
+        isFocused: false,
         error: err?.message || String(err),
         _reason: 'tabActivated',
       });
@@ -173,9 +175,10 @@ export function initSignal(onContextChange) {
       const windowId = tab.windowId ?? null;
       const domain = extractDomain(tab.url);
       if (domain) {
+        const revision = focusRevision;
         const focus = await getWindowFocusState(windowId);
         const navigationClearsMedia = changeInfo.url || changeInfo.status === 'loading';
-        onEvent({
+        if (revision === focusRevision) onEvent({
           tabId,
           windowId,
           url: tab.url,
@@ -219,6 +222,7 @@ export function initSignal(onContextChange) {
   // 主 frame 导航提交是网页 URL 事实；只对当前 active tab 进入前台计时链路。
   chrome.webNavigation?.onCommitted?.addListener?.(async (details) => {
     if (!details || details.frameId !== 0 || details.tabId == null) return;
+    const revision = focusRevision;
     try {
       const tab = await chrome.tabs.get(details.tabId);
       if (!tab?.active) return;
@@ -228,6 +232,7 @@ export function initSignal(onContextChange) {
       if (!domain) return;
       const windowId = tab.windowId ?? null;
       const focus = await getWindowFocusState(windowId);
+      if (revision !== focusRevision) return;
       onEvent({
         tabId: details.tabId,
         windowId,
@@ -238,8 +243,10 @@ export function initSignal(onContextChange) {
         _reason: 'webNavigationCommitted',
       });
     } catch (err) {
+      if (revision !== focusRevision) return;
       onEvent({
         tabId: details.tabId,
+        isFocused: false,
         error: err?.message || String(err),
         _reason: 'webNavigationCommitted',
       });
@@ -248,6 +255,7 @@ export function initSignal(onContextChange) {
 
   // 标签页替换（prerender / instant / discard restore 可能让可见 tab 换 tabId）
   chrome.tabs.onReplaced?.addListener?.(async (addedTabId, removedTabId) => {
+    const revision = focusRevision;
     try {
       const tab = await chrome.tabs.get(addedTabId);
       if (!tab?.active) return;
@@ -255,6 +263,7 @@ export function initSignal(onContextChange) {
       const url = tab.url || null;
       const domain = url ? extractDomain(url) : null;
       const focus = await getWindowFocusState(windowId);
+      if (revision !== focusRevision) return;
       onEvent({
         tabId: addedTabId,
         replacedTabId: removedTabId ?? null,
@@ -266,9 +275,11 @@ export function initSignal(onContextChange) {
         _reason: 'tabReplaced',
       });
     } catch (err) {
+      if (revision !== focusRevision) return;
       onEvent({
         tabId: addedTabId,
         replacedTabId: removedTabId ?? null,
+        isFocused: false,
         error: err?.message || String(err),
         _reason: 'tabReplaced',
       });
@@ -277,11 +288,11 @@ export function initSignal(onContextChange) {
 
   // 窗口焦点变化
   chrome.windows.onFocusChanged.addListener(async (windowId) => {
+    const revision = ++focusRevision;
     if (windowId === chrome.windows.WINDOW_ID_NONE) {
-      lastWindowFocusKey = 'none';
       onEvent({ isFocused: false, _reason: 'windowFocusLost' });
     } else {
-      await emitFocusedWindowSignal(windowId, 'windowFocusChanged');
+      await emitFocusedWindowSignal(windowId, 'windowFocusChanged', revision);
     }
   });
 
@@ -324,14 +335,17 @@ export function initSignal(onContextChange) {
 
   // 标签页关闭时清理
   chrome.tabs.onRemoved.addListener(async () => {
+    const revision = focusRevision;
     try {
       const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       const tab = tabs && tabs[0];
+      if (revision !== focusRevision) return;
       if (!tab?.id) {
         onEvent({ tabId: null, windowId: null, url: null, domain: null, isFocused: false, _reason: 'tabClosedNoActiveTab' });
         return;
       }
       const focus = await getWindowFocusState(tab.windowId);
+      if (revision !== focusRevision) return;
       const url = tab.url || null;
       onEvent({
         tabId: tab.id,
@@ -343,6 +357,7 @@ export function initSignal(onContextChange) {
         _reason: 'tabClosedSuccessor',
       });
     } catch (err) {
+      if (revision !== focusRevision) return;
       onEvent({ tabId: null, windowId: null, url: null, domain: null, isFocused: false, error: err?.message || String(err), _reason: 'tabClosedNoActiveTab' });
     }
   });

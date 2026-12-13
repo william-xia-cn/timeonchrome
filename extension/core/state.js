@@ -10,7 +10,7 @@ export const AttentionState = {
 
 function isForegroundPageEligible(context) {
   if (!context || context.tabId == null || !context.domain) return false;
-  if (context.idleState === 'locked') return false;
+  if (context.windowState === 'minimized' || context.idleState === 'locked') return false;
   if (context.isFocused === true && isSystemActive(context)) return true;
   return context.foregroundMediaActive === true;
 }

@@ -50,6 +50,14 @@ function normalizeIntent(input = {}) {
     source: normalizeString(input.source, 'unknown'),
     createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
   };
+  // 只保存计时对象标识，不将原始网址写入边界队列。
+  if (Number.isInteger(input.webScope?.tabId)) {
+    const { tabId, windowId, targetId, startTime } = input.webScope;
+    intent.webScope = { tabId };
+    if (Number.isInteger(windowId)) intent.webScope.windowId = windowId;
+    if (typeof targetId === 'string' || targetId === null) intent.webScope.targetId = targetId;
+    if (Number.isFinite(startTime)) intent.webScope.startTime = startTime;
+  }
   if (!intent.id) intent.id = makeIntentId(intent);
   return intent;
 }

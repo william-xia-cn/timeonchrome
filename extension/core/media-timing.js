@@ -7,6 +7,7 @@ import {
   closeMediaForTab,
   getFreshContentMediaFact,
   getMediaFact,
+  getMediaFacts,
   getMediaSessions,
   runMediaPeriodicCheckpoint,
   splitOpenMediaSessionsAtModeBoundary,
@@ -485,6 +486,32 @@ export async function handleMediaTabReplaced(addedTabId, removedTabId) {
   const fact = await queryTabMediaFact(addedTabId, { mediaFactSource: 'tab_replaced_reopen' });
   const reopen = await applyMediaFacts(fact, 'tab_replaced_reopen', Date.now());
   return { ok: true, addedTabId, removedTabId, close, reopen };
+}
+
+// 窗口最小化不一定触发 bounds 或 focus。只核对已有活动标签的媒体段，
+// 不能依赖可能早已结束的网页 ACTIVE，也不把查询当成新的播放心跳。
+export async function checkOpenMediaWindows() {
+  const sessions = Object.values(await getMediaSessions()).filter(session =>
+    session?.startTime && session.mediaClass !== 'pip' && Number.isInteger(session.windowId)
+  );
+  if (!sessions.length || !chrome.tabs?.get) return;
+  const facts = await getMediaFacts();
+  const windows = new Map();
+  for (const session of sessions) {
+    const { tabId, windowId } = session;
+    const fact = facts[tabId];
+    if (!fact?.isActiveTab || fact.windowId !== windowId) continue;
+    if (!windows.has(windowId)) windows.set(windowId, await getWindowSnapshot(windowId));
+    const win = windows.get(windowId);
+    if (!win.state || (win.state === 'minimized') === (fact.windowState === 'minimized')) continue;
+    const tab = await chrome.tabs.get(Number(tabId)).catch(() => null);
+    if (!tab?.active || tab.windowId !== windowId) continue;
+    if (fact.evidenceTier === 'audible_fallback' && !tab.audible) continue;
+    await applyMediaFacts({
+      tabId, windowId, windowState: win.state, isActiveTab: true,
+      isWindowFocused: win.focused, contextOnly: true,
+    }, 'media_window_check', Date.now(), session);
+  }
 }
 
 export async function handleMediaWindowStateChanged(windowId, windowState = null) {

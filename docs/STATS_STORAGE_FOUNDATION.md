@@ -288,7 +288,7 @@ transitionState / periodicCheckpoint / lifecycle recovery close
 
 | 触发来源 | 典型入口 | settlementReason | Open / reopen reason | 是否允许结算前台 ACTIVE | 说明 |
 |---|---|---|---|---|---|
-| 前台状态切换 | tab activated / updated / focus / idle event 直接进入 `transitionStateAt()` | `transition_complete` / `idle_inactive_close` | 原始来源事件，例如 `tabActivated`、`tabUpdated` | 是 | 普通前台网页、特殊页、本地文件、扩展页都按 focused Chrome active tab 计时 |
+| 前台状态切换 | tab activated / updated / focus / idle event 直接进入 `transitionStateAt()` | `transition_complete` / `idle_inactive_close` | 原始来源事件，例如 `tabActivated`、`tabUpdated` | 是 | 按聚焦且未最小化的活动标签计时，内部页豁免及 D-069 强媒体例外见下文 |
 | Popup 打开 | popup `GET_STATS source=popup` | `popup_open` | `popup_open_reopen` | 是 | 低频用户动作，用作 durable settlement boundary |
 | 周期确认 | `periodicCheckpoint` alarm | `periodic_checkpoint` | `periodic_checkpoint_reopen` | 是，但必须主动确认 foreground | 普通运行期间的补充计时落账机制；同时承担采样对账 |
 | 模式生效边界 | `mode_boundary` intent → `dispatchTimingSignal()` | `mode_effective_boundary` | `mode_effective_boundary_reopen` | 是 | 系统级补充计时信号；foreground/media 各自按同一 boundary 切分 |
@@ -346,10 +346,11 @@ URL 暂缺短段属于上述临时完整性策略的一部分：当 `tabActivate
 | 类型 | 事件 / 来源 | 当前接入状态 | 处理判定 | 开账 | 落账 | 账务 reason / 操作 | 处理方案 |
 |---|---|---:|---|---:|---:|---|---|
 | Chrome tab | `chrome.tabs.onActivated` | 已接入 | 主计时 + 媒体重分类 | 是 | 是 | `transition_complete`; `description` 使用 `tabActivated` | dispatcher 分轨：foreground 查询 active tab URL 后进入 `foreground-timing`；media 只重分类 old/new 中已有 media fact 或 open media session 的 tab |
-| Chrome tab | `chrome.tabs.onUpdated` | 已接入 | 主计时 | 是 | 是 | `transition_complete`; `description` 使用 `tabUpdated` | 处理当前 tab URL/domain 变化；特殊页/本地文件也映射为伪域名计时 |
+| Chrome tab | `chrome.tabs.onUpdated` | 已接入 | 主计时 | 是 | 是 | `transition_complete`; `description` 使用 `tabUpdated` | 处理当前 tab URL/domain 变化，豁免页只停旧段，其他特殊页仍按伪域名计时 |
 | Chrome tab | `chrome.tabs.onRemoved` | 已接入 | 主计时偏落账 + 媒体关闭 | 可能 | 是 | `tab_close` / successor reason | foreground 关闭被移除 tab 对应 session；media 关闭该 tab 的已知媒体 session；若存在 successor active tab，后续重评估可开新账 |
 | Chrome navigation | `chrome.webNavigation.onCommitted` | 已接入 | 辅助重评估 | 可能 | 可能 | 汇入 transition / redirect check | 不作为独立账务事实源；用于导航提交后的拦截检查和前台状态重评估 |
 | Chrome window | `chrome.windows.onFocusChanged` | 已接入 | 主计时 | 是 | 是 | `transition_complete` / inactive close; `description` 使用 `windowFocusChanged` | Chrome 聚焦时按 active tab 开账；Chrome 失焦时关闭 foreground session |
+| Chrome window | 最小化事件及已开段窗口状态核验 | 已接入 | 只停同一窗口的 ACTIVE | 否 | 是 | windowMinimized / windowMinimizedCheck | 每秒只检查已开段的窗口，确认最小化后按观察时刻结算，迟到结果不得关闭新段 |
 | Chrome window | synthetic focus polling / `windowFocusPolled` | 禁用 | 不计时 | 否 | 否 | 无 | 聚焦轮询不是 Chrome 原始边界事件；不得进入 foreground 开合，漏判由 `periodicCheckpoint` 采样修复 |
 | Chrome idle | `chrome.idle.onStateChanged` | 已接入 | 主计时边界提示 | 是 | 是 | `idle_inactive_close` / active reopen reason | 只处理 active/idle/locked 边界；不作为持续确认机制 |
 | Runtime message | `MEDIA_STATE` | 已接入 | 主计时（本地媒体账本） + PiP policy | 是 | 是 | media boundary / `periodic_checkpoint` / `pip_forbidden_cleanup` | content script 上报媒体/PiP 状态，经 `timing-dispatcher` → `media-timing` → `runtime/media-session.js` 写本地媒体账本；`isPiP=true` 先记录事实再触发全局退出 PiP；media-only signal 不进入 foreground consumer |
@@ -372,7 +373,7 @@ URL 暂缺短段属于上述临时完整性策略的一部分：当 `tabActivate
 | Chrome tab | `chrome.tabs.onReplaced` | 已接入 | 辅助重评估 + 媒体迁移 | 可能 | 可能 | 汇入 transition / media reclassify | prerender/discard replacement 可能改变 tabId；foreground 对 active/focused added tab re-eval；media 只有 removed tab 已有 fact/session 时才关闭 removed 并按 added 当前事实重开 |
 | Chrome tab | `chrome.tabs.onDetached` / `chrome.tabs.onAttached` | 未接入 | 确认暂不实现 | 否 | 否 | 无 | tab 跨窗口移动通常由 focus/activated 覆盖；当前不接入，未来若接入也只能作为 re-eval 辅助 |
 | Chrome window | `chrome.windows.onCreated` | 未接入 | 确认暂不实现 / 明确不计时 | 否 | 否 | 无 | 新窗口不代表 active tab 已可计时 |
-| Chrome window | `chrome.windows.onBoundsChanged` / window state change | 已接入 | 媒体重分类 | 否 | 可能 | media reclassify | window minimized/restored 只重分类该 window active tab 中已知媒体对象；不凭空开媒体账，不写 foreground usage segment |
+| Chrome window | `chrome.windows.onBoundsChanged` / 窗口状态变化及已开媒体段每秒核验 | 已接入 | 媒体重分类 | 否 | 可能 | media reclassify / media_window_check | 最小化或恢复时沿用原分类，后台播放可继续。补查仅限原窗口活动标签正在计时且证据有效的非 PiP 媒体，不刷新播放证据，不创建新对象，不开网页账。 |
 | Chrome window | `chrome.windows.onRemoved` | 待实现 | 已确认补强：辅助关闭/重评估 | 否 | 可能 | inactive / close | 如果 removed window 是当前 session windowId，触发 foreground re-eval；若已无 focused Chrome window/active tab，则关闭 foreground session |
 | Chrome navigation | `chrome.webNavigation.onHistoryStateUpdated` | 待实现 | 已确认补强：辅助重评估 | 可能 | 可能 | 汇入 transition | 仅 main frame 且 tab 是 active/focused 时触发 re-eval；不直接写账 |
 | Chrome navigation | `chrome.webNavigation.onCompleted` | 未接入 | 确认暂不实现 / 明确不计时 | 否 | 否 | 无 | 完成事件太晚且噪声大；当前以 committed/updated/focus 为准 |
@@ -419,7 +420,7 @@ URL 暂缺短段属于上述临时完整性策略的一部分：当 `tabActivate
 - HTTP/HTTPS 记录归一化后的**精确 hostname**。`www.example.com`、`m.example.com`、`sub.example.com` 分别落账和聚合，不自动合并到 `example.com`。
 - 父域覆盖子域只用于规则匹配（study/composite/restricted/unsafe）和配额/拦截判断，不改变账本 `domain` key。
 - 当前 v1 若需要“主站”视图，应在读取/展示层增加 `siteGroup` 聚合，不改写原始 domain 粒度。D-045 已确认下一阶段会引入 managedTarget 快照和 target 聚合；该升级不是当前 domain schema 的隐式行为，必须作为独立里程碑实施。
-- 特殊 URL 不形成空窗，而是映射为安全伪域名：`chrome-extension:` → `extension-page.chrome-local`，`chrome://extensions` → `chrome-extensions.chrome-local`，`chrome://settings` → `chrome-settings.chrome-local`，其他 `chrome://` → `chrome-page.chrome-local`，`file:` → `local-file.chrome-local`，`about:` → `about-page.chrome-local`，`data:`/`blob:` → `embedded-page.chrome-local`。
+- 本扩展自身页面（按 runtime.id 判断）、chrome://extensions 和 chrome://settings 含下级路径豁免网页计费，进入即停，返回真实网页再开，检查点不得补开豁免页。URL 解析仍映射为安全伪域名，其他特殊页维持计时。`chrome-extension:` → `extension-page.chrome-local`，`chrome://extensions` → `chrome-extensions.chrome-local`，`chrome://settings` → `chrome-settings.chrome-local`，其他 `chrome://` → `chrome-page.chrome-local`，`file:` → `local-file.chrome-local`，`about:` → `about-page.chrome-local`，`data:`/`blob:` → `embedded-page.chrome-local`。
 - 不记录本地文件路径、扩展 ID、完整内部 URL 查询参数。
 
 #### 3.1.5 媒体原始事实来源

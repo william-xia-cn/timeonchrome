@@ -66,9 +66,14 @@ export function buildContext(current, rawEvent) {
   const activeMediaForegroundSignal = isMediaSignal &&
     rawEvent.isActiveTab === true &&
     mediaSourceDomain != null;
-  const hasForegroundObservation = hasTabSignal ||
+  // signal 合并纯空闲通知时也会生成值为 undefined 的 url/domain。
+  // 仅忽略这类占位，保留同批真实切页、焦点变化和恢复时的活动页重查。
+  const idleOnly = rawEvent._reason === 'idleStateChanged' && rawEvent.idleState === 'idle' &&
+    rawEvent.tabId === undefined && rawEvent.windowId === undefined &&
+    rawEvent.url === undefined && rawEvent.domain === undefined && rawEvent.isFocused === undefined;
+  const hasForegroundObservation = !idleOnly && (hasTabSignal ||
     Object.prototype.hasOwnProperty.call(rawEvent, 'url') ||
-    Object.prototype.hasOwnProperty.call(rawEvent, 'domain');
+    Object.prototype.hasOwnProperty.call(rawEvent, 'domain'));
   const nextDomain = isMediaSignal
     ? (activeMediaForegroundSignal ? mediaSourceDomain : (current?.domain ?? null))
     : (hasExplicitFocusLoss

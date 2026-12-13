@@ -369,7 +369,10 @@ export function splitSegmentByLocalDate(input) {
 
     const segEndMs = Math.min(endMs, dayEndEpoch);
     const durationMs = segEndMs - currentMs;
-    const durationSeconds = Math.max(0, Math.floor(durationMs / 1000));
+    // 同域对象交接的取整余数仅属于第一天，不能带入新的一天。
+    const carry = currentMs === startMs && Number.isInteger(input.targetCarryMs)
+      && input.targetCarryMs > 0 && input.targetCarryMs < 1000 ? input.targetCarryMs : 0;
+    const durationSeconds = Math.max(0, Math.floor((durationMs + carry) / 1000));
 
     if (durationMs > 0) {
       partIndex++;

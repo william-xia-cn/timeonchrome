@@ -70,6 +70,18 @@ function tabMatchesContext(tab, context = {}) {
   return false;
 }
 
+// 伪域名无法区分本控件与第三方扩展，必须按实际 URL 判断。
+function isExemptBrowserPage(url) {
+  if (!url) return false;
+  try {
+    const { protocol, hostname } = new URL(url);
+    if (protocol === 'chrome-extension:') return hostname === chrome.runtime?.id;
+    return protocol === 'chrome:' && (hostname === 'extensions' || hostname === 'settings');
+  } catch {
+    return false;
+  }
+}
+
 function domainFromCandidateTab(tab, context = {}, source = 'candidate') {
   if (!tab?.id) return { ok: false, reason: `${source}_missing_tab` };
   if (!tabMatchesContext(tab, context)) {
@@ -80,6 +92,7 @@ function domainFromCandidateTab(tab, context = {}, source = 'candidate') {
     };
   }
   if (!tab.url) return { ok: false, reason: 'active_tab_missing_url' };
+  if (isExemptBrowserPage(tab.url)) return { ok: false, reason: 'exempt_browser_page' };
   const domain = extractDomain(tab.url || '');
   if (!domain) return { ok: false, reason: 'special_page', error: tab.url || null };
   return { ok: true, domain, reason: source, tabId: tab.id, windowId: tab.windowId ?? null };
@@ -92,7 +105,7 @@ async function resolveActiveUnknownDomain(context = {}) {
     try {
       const tab = await chrome.tabs.get(context.tabId);
       const result = domainFromCandidateTab(tab, context, 'tabs_get');
-      if (result.ok) return result;
+      if (result.ok || result.reason === 'exempt_browser_page') return result;
       lastFailure = result;
     } catch (err) {
       lastFailure = { ok: false, reason: 'tabs_get_failed', error: err?.message || String(err) };
@@ -104,7 +117,7 @@ async function resolveActiveUnknownDomain(context = {}) {
       const tabs = await chrome.tabs.query({ active: true, windowId: context.windowId });
       const tab = tabs && tabs[0];
       const result = domainFromCandidateTab(tab, context, 'tabs_query_window');
-      if (result.ok) return result;
+      if (result.ok || result.reason === 'exempt_browser_page') return result;
       lastFailure = result;
     } catch (err) {
       lastFailure = { ok: false, reason: 'tabs_query_window_failed', error: err?.message || String(err) };
@@ -115,7 +128,7 @@ async function resolveActiveUnknownDomain(context = {}) {
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const tab = tabs && tabs[0];
     const result = domainFromCandidateTab(tab, context, 'tabs_query_last_focused');
-    if (result.ok) return result;
+    if (result.ok || result.reason === 'exempt_browser_page') return result;
     lastFailure = result;
   } catch (err) {
     lastFailure = { ok: false, reason: 'tabs_query_last_focused_failed', error: err?.message || String(err) };
@@ -156,28 +169,16 @@ async function readActiveTabSignal(reason = 'active_tab_lookup') {
         _reason: reason,
       };
     }
-    let isFocused = true;
-    try {
-      const win = Number.isInteger(tab.windowId) ? await chrome.windows.get(tab.windowId) : null;
-      isFocused = win?.focused !== false;
-    } catch (err) {
-      return {
-        tabId: tab.id,
-        windowId: tab.windowId ?? null,
-        url: tab.url || null,
-        domain: tab.url ? extractDomain(tab.url) : null,
-        isFocused: true,
-        error: err?.message || String(err),
-        _reason: reason,
-      };
-    }
+    const win = await getWindowSnapshot(tab.windowId);
     const url = tab.url || null;
     return {
       tabId: tab.id,
       windowId: tab.windowId ?? null,
       url,
       domain: url ? extractDomain(url) : null,
-      isFocused,
+      isFocused: win.focused === true && win.state !== 'minimized',
+      windowState: win.state,
+      error: win.error,
       _reason: reason,
     };
   } catch (err) {
@@ -319,10 +320,13 @@ async function enrichContextWithForegroundMedia(context, previousContext, rawEve
 }
 
 async function applyForegroundBoundary(boundary, applyReason) {
-  await transitionStateAt(boundary.state, boundary.domain, boundary.boundaryAt, applyReason, {
+  const result = await transitionStateAt(boundary.state, boundary.domain, boundary.boundaryAt, applyReason, {
     ...(boundary.metadata || {}),
+    verifyManagedTarget: boundary.state === 'ACTIVE' && !!boundary.metadata?.url,
     resolveUnknownDomainForSettlement,
   });
+  // 空闲中暂停媒体不会结算网页，不能据此去重下一次真实切页。
+  if (result?.skipped && result.reason === 'media_signal_not_foreground_boundary') return;
   appliedForegroundBoundary = appliedBoundaryFrom(boundary.state, boundary.domain, boundary.metadata || {});
 }
 
@@ -362,10 +366,12 @@ async function handleForegroundBoundary(state, domain, reason, boundaryAt, metad
     pendingForegroundGapDiagnostic = null;
   }
 
-  if (sameBoundary(target, appliedForegroundBoundary)) return;
+  // URL 可匹配到同域下的另一个管理对象。交给 session 在串行区内比较对象快照。
+  const checkTarget = state === 'ACTIVE' && !!metadata.url;
+  if (!checkTarget && sameBoundary(target, appliedForegroundBoundary)) return;
 
   const openSessionBoundary = boundaryFromSession(await getTimingSession());
-  if (sameBoundary(target, openSessionBoundary)) {
+  if (!checkTarget && sameBoundary(target, openSessionBoundary)) {
     appliedForegroundBoundary = { ...target };
     await emitTrace('foreground_boundary_skipped', {
       source: 'foreground-boundary',
@@ -400,6 +406,31 @@ async function handleForegroundBoundary(state, domain, reason, boundaryAt, metad
   }, reason || 'foreground_boundary');
 }
 
+// 只结束匹配的前台段。即使强媒体上一帧仍然新鲜，也不能跨过最小化。
+export async function closeMinimizedWindow(windowId, observedAt, expectedStart = null) {
+  if (!Number.isInteger(windowId)) return;
+  const before = currentContext;
+  const reason = expectedStart == null ? 'windowMinimized' : 'windowMinimizedCheck';
+  const result = await transitionStateAt('IDLE', null, observedAt, reason, {
+    windowId, minimizedWindowId: windowId, expectedStart, resolveUnknownDomainForSettlement,
+  });
+  if (result?.skipped || result?.ok === false) return result;
+  if (before === currentContext && before?.windowId === windowId) {
+    currentContext = { ...before, domain: null, isFocused: false, windowState: 'minimized', foregroundMediaActive: false };
+    appliedForegroundBoundary = appliedBoundaryFrom('IDLE', null, before);
+  }
+  return result;
+}
+
+export async function checkOpenWindowMinimized() {
+  const session = await getTimingSession();
+  if (session?.state !== 'ACTIVE' || !Number.isInteger(session.windowId)) return;
+  const win = await getWindowSnapshot(session.windowId);
+  if (win.state === 'minimized') {
+    return closeMinimizedWindow(session.windowId, Date.now(), session.startTime);
+  }
+}
+
 export async function processForegroundSignal(rawEvent, options = {}) {
   let signal = rawEvent || {};
   const scheduleBadgeUpdate = typeof options.scheduleBadgeUpdate === 'function'
@@ -430,6 +461,10 @@ export async function processForegroundSignal(rawEvent, options = {}) {
     });
   }
 
+  if (signal.windowState === 'minimized' && Number.isInteger(signal.windowId)) {
+    return closeMinimizedWindow(signal.windowId, Date.now());
+  }
+
   await emitTrace('signal_received', {
     source: 'signal',
     reason: signal._reason || 'unknown',
@@ -440,8 +475,28 @@ export async function processForegroundSignal(rawEvent, options = {}) {
   });
 
   const previousContext = currentContext;
-  currentContext = buildContext(currentContext, signal);
-  currentContext = await enrichContextWithForegroundMedia(currentContext, previousContext, signal, options.mediaObservation || null);
+  const observed = buildContext(previousContext, signal);
+  if (isExemptBrowserPage(signal.url)) {
+    // 其他失焦窗口的内部页事件不能打断当前网页，也不能继承旧媒体续计。
+    if (!observed.isFocused) {
+      const session = await getTimingSession();
+      if (session?.windowId !== signal.windowId) return { skipped: true, reason: 'other_window' };
+    }
+    currentContext = { ...observed, domain: null, isFocused: false, foregroundMediaActive: false,
+      isAudible: false, isPiP: false, mediaSourceTabId: null, mediaSourceDomain: null };
+    await handleForegroundBoundary('IDLE', null, 'exemptBrowserPage', Date.now(), {
+      tabId: observed.tabId, windowId: observed.windowId, incognito: observed.incognito,
+    });
+    scheduleBadgeUpdate();
+    return { state: 'IDLE', domain: null, context: currentContext };
+  }
+  const snapshot = await enrichContextWithForegroundMedia(observed, previousContext, signal, options.mediaObservation || null);
+  currentContext = snapshot;
+  return applyForegroundSnapshot(snapshot, signal, scheduleBadgeUpdate);
+}
+
+// 一次处理持有自己的上下文，异步 trace/查询期间不得将下一事件的 tab 与本事件 URL 拼接。
+async function applyForegroundSnapshot(currentContext, signal, scheduleBadgeUpdate) {
   const foregroundDiagnostics = {
     eventDomain: currentContext?.domain ?? null,
     idleState: currentContext?.idleState ?? null,
@@ -478,6 +533,13 @@ export async function processForegroundSignal(rawEvent, options = {}) {
     (Number.isInteger(currentContext?.tabId) || Number.isInteger(currentContext?.windowId))
   ) {
     const resolved = await resolveActiveUnknownDomain(currentContext);
+    if (resolved.reason === 'exempt_browser_page') {
+      await handleForegroundBoundary('IDLE', null, 'exemptBrowserPage', Date.now(), {
+        tabId: currentContext.tabId, windowId: currentContext.windowId, incognito: currentContext.incognito,
+      });
+      scheduleBadgeUpdate();
+      return { state: 'IDLE', domain: null, context: currentContext };
+    }
     if (resolved.ok) {
       domain = resolved.domain;
       domainResolution = { reason: `pre_open_recheck:${resolved.reason}`, error: null };
@@ -529,7 +591,8 @@ export async function processForegroundSignal(rawEvent, options = {}) {
   const metadata = {
     tabId: currentContext?.tabId ?? null,
     windowId: currentContext?.windowId ?? null,
-    url: currentContext?.url || signal.url || null,
+    url: currentContext?.foregroundMediaActive && !currentContext?.isFocused
+      ? null : currentContext?.url || signal.url || null,
     incognito: currentContext?.incognito === true || signal.incognito === true,
     domainResolutionReason: domainResolution.reason,
     domainResolutionError: domainResolution.error,
@@ -661,6 +724,7 @@ export async function processForegroundModeBoundary(intent = {}) {
     fromMode: intent.fromMode || null,
     toMode: intent.toMode || null,
     modeBoundaryIntentId: intent.id || null,
+    webScope: intent.webScope || null,
   });
 }
 
@@ -690,12 +754,18 @@ export async function confirmForegroundPageCheckpoint(session) {
 
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const tab = tabs && tabs[0];
-    let win = { focused: true, state: null };
+    let win = { focused: false, state: null };
     if (tab?.id && tab.windowId && chrome.windows?.get) {
       win = await getWindowSnapshot(tab.windowId);
       if (win.error) {
         return { ok: false, reason: 'observed_query_failed', error: win.error };
       }
+    }
+    if (win.state === 'minimized' && (!session || session.windowId === tab?.windowId)) {
+      return { ok: false, reason: 'window_minimized' };
+    }
+    if (isExemptBrowserPage(tab?.url) && (win.focused || !session || session.windowId === tab.windowId)) {
+      return { ok: false, reason: 'exempt_browser_page' };
     }
     const observedDomain = tab?.id
       ? (extractDomain(tab.url || '') || 'unknown-page.chrome-local')
@@ -753,7 +823,7 @@ export async function confirmForegroundPageCheckpoint(session) {
       return { ok: false, reason: 'no_active_tab' };
     }
 
-    if (!win.focused) {
+    if (!win.focused || win.state === 'minimized') {
       const mediaSample = await foregroundMediaSample('window_unfocused');
       if (mediaSample) return mediaSample;
       return { ok: false, reason: 'window_unfocused' };

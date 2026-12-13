@@ -61,6 +61,7 @@ const stateApi = loadProdModule('core/state.js', ['resolveState', 'AttentionStat
 
 const settled = [];
 const sessionApi = loadProdModule('runtime/session.js', [
+  'applyModeEffectiveBoundary',
   'closeCurrentSession',
   'flushOpenSessionToStats',
   'getSession',
@@ -430,12 +431,12 @@ async function testIdleActiveReopenStartsNewActiveSession() {
   check('idle active reopen stores attribution context', session.tabId === 7 && session.windowId === 1);
 }
 
-async function testSpecialPageCountsAsForeground() {
+async function testOtherSpecialPageCountsAsForeground() {
   resetAll();
-  const ctx = contextApi.buildContext(null, { tabId: 8, windowId: 1, url: 'chrome://extensions', isFocused: true, isIdle: false });
+  const ctx = contextApi.buildContext(null, { tabId: 8, windowId: 1, url: 'chrome://history', isFocused: true, isIdle: false });
   const state = stateApi.resolveState(ctx);
   check('special page resolves ACTIVE', state === 'ACTIVE');
-  check('special page maps to safe pseudo domain', ctx.domain === 'chrome-extensions.chrome-local');
+  check('special page maps to safe pseudo domain', ctx.domain === 'chrome-page.chrome-local');
 }
 
 async function testSpecialPagesCreateContinuousForegroundSegments() {
@@ -736,6 +737,103 @@ async function testForegroundMediaLegacyCompensationIsStillPresent() {
   check('locked with media is not ordinary foreground ACTIVE', stateApi.resolveState(lockedWithMedia) !== 'ACTIVE');
 }
 
+function foregroundApi() {
+  return loadProdModule('core/foreground-timing.js', [
+    'closeMinimizedWindow', 'checkOpenWindowMinimized', 'processForegroundSignal',
+    'confirmForegroundPageCheckpoint', 'readActiveTabSignal',
+  ], {
+    buildContext: contextApi.buildContext, resolveState: stateApi.resolveState,
+    emitTrace: async () => {}, getTimingSession: sessionApi.getSession,
+    transitionStateAt: sessionApi.transitionStateAt,
+    queryForegroundMediaForOpenSession: async () => ({ ok: false }),
+    extractDomain: url => new URL(url).hostname,
+  });
+}
+
+async function testMinimizedCloseOnly() {
+  resetAll();
+  const api = foregroundApi();
+  const base = 1778800000000;
+  const tab = { tabId: 8, windowId: 1 };
+  await seedActiveSession(base, 'example.org', tab);
+  chrome.windows = { get: async () => ({ focused: true, state: 'minimized' }) };
+  chrome.tabs = { query: async () => [{ id: 8, windowId: 1, url: 'https://example.org' }] };
+  chrome.idle = { queryState: (_, cb) => cb('active') };
+  try {
+    await api.closeMinimizedWindow(2, base + 5000);
+    check('unrelated window stays open', (await sessionApi.getSession()).state === 'ACTIVE');
+    check('even strong media stops if minimized', stateApi.resolveState({ ...tab, domain: 'example.org',
+      isFocused: true, windowState: 'minimized', foregroundMediaActive: true }) !== 'ACTIVE');
+    check('checkpoint cannot repair minimized', !(await api.confirmForegroundPageCheckpoint(null)).ok);
+    check('idle recovery checks minimized', !(await api.readActiveTabSignal()).isFocused);
+    await withNow(base + 40000, () => api.checkOpenWindowMinimized());
+    await api.closeMinimizedWindow(1, base + 40001);
+    check('minimized once at first observation', settled.length === 1 && settled[0].endMs === base + 40000);
+    chrome.windows.get = async () => { throw Error('missing'); };
+    check('idle lookup failure is not focus', !(await api.readActiveTabSignal()).isFocused);
+    chrome.windows.get = async () => ({ focused: true, state: 'normal' });
+    await api.checkOpenWindowMinimized();
+    check('no synthetic reopen', (await sessionApi.getSession()).state !== 'ACTIVE');
+    await withNow(base + 120000, () => api.processForegroundSignal({
+      ...tab, domain: 'example.org', url: 'https://example.org', _reason: 'windowFocusChanged',
+      isFocused: true, windowState: 'normal',
+    }));
+    await api.closeMinimizedWindow(1, base + 121000, base);
+    await api.closeMinimizedWindow(1, base + 39999);
+    await withNow(base + 141089, () => api.processForegroundSignal({ isFocused: false, _reason: 'windowFocusLost' }));
+    check('141s contains exactly 61 whole foreground seconds', settled.length === 2 &&
+      settled[1].startMs === base + 120000 && settled[1].endMs === base + 141089);
+  } finally {
+    delete chrome.windows;
+    delete chrome.tabs;
+    delete chrome.idle;
+  }
+}
+
+async function testExemptNavigation() {
+  const base = 1778800000000;
+  const own = 'chrome-extension://our-id/';
+  const tab = { id: 9, windowId: 2, active: true };
+  chrome.runtime = { id: 'our-id' };
+  chrome.tabs = { query: async () => [tab] };
+  chrome.idle = { queryState: (_, cb) => cb('active') };
+  chrome.windows = { get: async () => ({ focused: true, state: 'normal' }) };
+  try {
+    for (const url of [own + 'reminder.html?return=1', own + 'admin/admin.html', own + 'popup/popup.html',
+        'chrome://extensions/?id=abc', 'chrome://settings/privacy']) {
+      resetAll();
+      const api = foregroundApi();
+      tab.url = url;
+      await seedActiveSession(base, 'before.example', { tabId: 9, windowId: 2 });
+      const event = { tabId: 9, windowId: 2, url, isFocused: true, _reason: 'tabUpdated' };
+      await withNow(base + 10000, () => api.processForegroundSignal(event));
+      await withNow(base + 26070, () => sessionApi.applyModeEffectiveBoundary(base + 26070,
+        'mode_effective_boundary', { toMode: 'rest', webScope: { tabId: 9, windowId: 2 } }));
+      await withNow(base + 27000, () => api.processForegroundSignal({ idleState: 'active', _reason: 'idleStateChanged' }));
+      check('exempt page cannot reopen on mode/idle', (await sessionApi.getSession()).state !== 'ACTIVE');
+      check('no exempt checkpoint', !(await api.confirmForegroundPageCheckpoint(null)).ok);
+      await withNow(base + 28136, () => api.processForegroundSignal({ ...event, url: 'https://after.example/' }));
+      await withNow(base + 87136, () => api.processForegroundSignal({ ...event, url: 'chrome://settings/' }));
+      check('navigation cuts old page and exempts both sides of mode switch', settled.length === 2 &&
+        settled[0].domain === 'before.example' && settled[0].endMs === base + 10000 &&
+        settled[1].domain === 'after.example' && settled[1].startMs === base + 28136 &&
+        settled[1].endMs === base + 87136, url);
+    }
+    for (const url of ['chrome-extension://another-id/admin/admin.html', 'file:///local.pdf',
+        'https://extensions/', 'https://settings/', 'chrome://history/']) {
+      resetAll();
+      await sessionApi.saveSession({ state: null });
+      await foregroundApi().processForegroundSignal({ url, tabId: 9, windowId: 2, isFocused: true, _reason: 'tabActivated' });
+      check('unrelated special page still counted', (await sessionApi.getSession()).state === 'ACTIVE', url);
+    }
+  } finally {
+    delete chrome.windows;
+    delete chrome.runtime;
+    delete chrome.idle;
+    delete chrome.tabs;
+  }
+}
+
 async function run() {
   const tests = [
     testOrdinaryPageActive180Settles,
@@ -757,7 +855,8 @@ async function run() {
     testActiveUnknownSettlementKeepsUnknownOnMismatch,
     testIdleInactiveCloseSettlesActiveSession,
     testIdleActiveReopenStartsNewActiveSession,
-    testSpecialPageCountsAsForeground,
+    testOtherSpecialPageCountsAsForeground,
+    testExemptNavigation,
     testSpecialPagesCreateContinuousForegroundSegments,
     testUiFlushDoesNotSettleForeground,
     testRepeatedUiReadsDoNotCreateDurableSegments,
@@ -767,6 +866,7 @@ async function run() {
     testRepeatedTransientFocusNoiseCreatesCompleteSegments,
     testShortDomainSwitchSettlesImmediately,
     testUnfocusClosesForegroundImmediately,
+    testMinimizedCloseOnly,
     testWindowFocusPolledCannotWriteForegroundLedger,
     testDomainBoundaryAppliesImmediately,
     testMediaReasonCannotDriveForegroundTransition,

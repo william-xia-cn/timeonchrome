@@ -3,6 +3,7 @@
 import { clearTemporaryCompositeDomains, getConfig, getSession } from '../infra/storage.js';
 import { recordQuotaDenial } from '../infra/diagnostic-evidence.js';
 import { recordAccessDiagnostic } from '../infra/access-diagnostics.js';
+import { recordCompositeRoute } from '../runtime/session.js';
 import { commitModeChange, normalizeMode } from './mode-service.js';
 import {
   applyModeTransitionSideEffects,
@@ -72,6 +73,8 @@ function compactModeEffectResult(result = {}) {
     ok: result.ok !== false,
     blocked: result.blocked === true,
     reminderSent: result.reminderSent === true,
+    confirmationStatus: result.confirmationStatus || null,
+    confirmationPending: result.confirmationPending === true,
     modeChange: compactModeChange(result.modeChange),
     noticeAttempted: result.noticeAttempted === true,
     noticeTargetTabId: Number.isInteger(result.noticeTargetTabId) ? result.noticeTargetTabId : null,
@@ -187,7 +190,8 @@ export async function executeModeDecision(decision = {}, context = {}) {
       quotaRead: decision.quotaEvidence?.bucketReadStatus,
       recoveryEligible: decision.quotaEvidence?.bucketReadStatus === 'ok' && decision.auxiliaryEvidence?.ok !== false,
       ok: result.ok && !diagnosticFailure && !result.noticeError && decision.accountingUnavailable !== true,
-      visible: result.noticeVisible, blocked: result.blocked, confirmationPending: result.confirmationPending,
+      visible: result.confirmationStatus ? result.confirmationStatus === 'visible' : result.noticeVisible,
+      blocked: result.blocked, confirmationPending: result.confirmationPending,
       reminderSent: result.reminderSent,
     });
     if (typeof recordAccessDiagnostic === 'function' && (decision.accountingEvidence || diagnosticFailure?.startsWith('forced_use_grant'))) {
@@ -242,9 +246,16 @@ export async function executeModeDecision(decision = {}, context = {}) {
       return await finalize();
     }
     result.blocked = true;
-    result.confirmationPending = delivery?.ok === true;
+    if (decision.forcedAdmission.sharedRuntimeV2 === true) {
+      result.confirmationStatus = delivery?.confirmationStatus || 'unconfirmed';
+      result.confirmationPending = delivery?.ok === true && !delivery.skipped
+        && ['offered', 'visible'].includes(result.confirmationStatus);
+      if (!result.confirmationPending) diagnosticFailure = 'shared_confirmation_' + result.confirmationStatus;
+    } else {
+      result.confirmationPending = delivery?.ok === true;
+    }
     if (delivery?.ok !== true) {
-      diagnosticFailure = delivery?.error || 'forced_use_delivery_failed';
+      diagnosticFailure = delivery?.error || delivery?.errorCode || 'forced_use_delivery_failed';
       await redirectToReminder(tabId, domain, 'forced_use_confirmation_blocked', config?.blockMessage,
         { confirmationFailure: delivery?.error || 'delivery_failed', targetUrl: reminderTargetUrlFromEvent(context.event) });
       result.reminderSent = true;
@@ -284,6 +295,14 @@ export async function executeModeDecision(decision = {}, context = {}) {
     }
   }
 
+  if (decision.access === 'allow' && decision.webScope && !decision.accountingUnavailable
+      && ['composite', 'pending_composite'].includes(decision.classification)
+      && context.event?.foreground !== false && typeof recordCompositeRoute === 'function') {
+    const borrowed = decision.notice?.kind === 'composite_exhausted_to_rest'
+      || decision.modeChange?.reason === 'composite_exhausted_to_rest';
+    recordCompositeRoute(decision.webScope, decision.observedAtMs, borrowed, !!decision.modeChange);
+  }
+
   if (decision.modeChange) {
     const change = await commitModeChange({
       toMode: decision.modeChange.toMode,
@@ -293,6 +312,7 @@ export async function executeModeDecision(decision = {}, context = {}) {
       persistConfigMode: decision.modeChange.persistConfigMode === true,
       setRestExitGrace: decision.modeChange.setRestExitGrace === true,
       clearRestExitGrace: decision.modeChange.clearRestExitGrace === true,
+      webScope: decision.webScope,
       auditId: decision.modeChange.auditId || context.event?.auditId || null,
       config,
       session,

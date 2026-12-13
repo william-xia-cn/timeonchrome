@@ -102,7 +102,7 @@ export function createSharedForcedUseCoordinatorV2({ enabled = false, readDecisi
       if (!enabled) return { ok: true, skipped: true };
       await activity.setLease(readLease());
       const result = await activity.tick();
-      if (!result.ok || !owned || !current) return result;
+      if (!result.ok || result.skipped || !owned || !current) return result;
       return bridge.poll(current.tab.id, current.admission.dateKey);
     },
     async request(input) {
@@ -110,7 +110,18 @@ export function createSharedForcedUseCoordinatorV2({ enabled = false, readDecisi
       const [tab] = await tabs.query({ active: true, lastFocusedWindow: true });
       if (tab?.id !== input.tabId) return { ok: false, error: 'shared_forced_use_target_changed' };
       const result = await this.tick();
-      return { ...result, prompted: result?.state?.status === 'visible' };
+      const state = result?.state;
+      const matches = result?.ok === true && !result.skipped && owned && activity.inspect().owned
+        && readLease() === activity.inspect().leaseId && current?.tab?.id === input.tabId
+        && grantKey(current.admission) === grantKey(input.admission)
+        && state?.presenter === 'browser' && input.admission.reasons.every(r => state.reasonCodes?.includes(r))
+        && state?.ruleScopeKey === input.admission.ruleKey
+        && state?.date === input.admission.dateKey
+        && state?.policyIdentity?.policyHash === input.admission.policyIdentity?.policyHash;
+      const status = !result?.ok ? 'failed' : result.skipped ? 'skipped'
+        : !state ? 'empty' : !matches ? 'stale'
+        : state.status === 'visible' && !bridge.inspect().displayed ? 'unconfirmed' : state.status;
+      return { ...result, confirmationStatus: status, prompted: status === 'visible' };
     },
     async clearHost(host) {
       if (current?.tab?.url && new URL(current.tab.url).hostname === host) current = null;

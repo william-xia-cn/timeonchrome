@@ -688,6 +688,7 @@ async function reevaluateActiveTabAfterModeSwitch(options = {}) {
     type: 'ACCESS_OBSERVED',
     source: options.source || 'mode_switch_recheck',
     tabId: tab.id,
+    windowId: tab.windowId,
     url: targetUrl,
     foreground: options.foreground === true,
     nowMs: options.nowMs,
@@ -775,6 +776,7 @@ async function handleModeChangeRequest(msg = {}) {
     nowMs: Date.now(),
     auditId,
     tabId: activeTab?.id ?? null,
+    windowId: activeTab?.windowId,
     fromReminderPage: isCurrentReminderPage(activeTab?.url),
     url: originalTarget.url || activeTab?.url || null,
     domain: originalTarget.domain || extractDomain(activeTab?.url || ''),
@@ -895,6 +897,10 @@ async function handleEvaluateQuotaState(msg = {}) {
     nowMs: Date.now(),
     auditId,
     activeUsageWindowMode: activeUsageWindowModeFromTimingSession(timingSession),
+    webScope: timingSession?.state === 'ACTIVE' ? {
+      tabId: timingSession.tabId, windowId: timingSession.windowId,
+      targetId: timingSession.managedTargetId || null, startTime: timingSession.startTime,
+    } : null,
   };
   const decision = await handleModeEvent(modeEvent);
   const activeTab = decision.notice ? await getActiveTabForModeNotice(null) : null;
