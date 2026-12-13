@@ -15,7 +15,7 @@ const sample={schemaVersion:2,durationUnit:'seconds',revision:'computer-v2:fixtu
   complete:false,sourceStatus:{web:'complete',application:'partial'},sourceVersions:{web:'w1',application:'a1'},
   totals:{computer:1200,web:600,application:700,specialIncluded:null},categories:{study:1200},
   sourceCategories:{web:{study:600},application:{study:600}},reasonCodes:['APPLICATION_STATISTICS_CHUNKS_MISSING']};
-function host(){return {innerHTML:'',classList:{add(){}},addEventListener(){}};}
+function host(){return {innerHTML:'',classList:{add(){}},addEventListener(){},querySelector(){return null;}};}
 test('same-scope refresh retains known subtotal; scope switch and auth failure never retain old view',async()=>{
   let scope='child-a|day',failure=null;
   const target=host(),reader=view.create(target,async()=>{if(failure)throw failure;return sample;},null,()=>scope);
