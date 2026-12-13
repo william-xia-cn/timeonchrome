@@ -9,7 +9,7 @@ import { projectCompositeDailyRows, readCompositeCorrections } from './composite
 import { applyCorrectionsToV1StatsRows, listUsageAccountingCorrections } from './usageAccountingCorrections';
 import { generateToken } from '../db/middleware';
 import { statsRouter } from '../routes/stats';
-import { readSharedAccessPolicyV2ForChild } from '../routes/profiles';
+import { readDailyRestReminderForChild, readSharedAccessPolicyV2ForChild } from '../routes/profiles';
 import { createSharedWebMachineScope, readSharedWebVerificationKey } from './sharedWebSourceBinding';
 import { validateQuotaBucketsQuery,validateQuotaBucketsSnapshot } from '@timeonchrome/app-runtime-contracts/source-statistics';
 import { readWebQuotaBuckets,readSourceStatisticsResponse } from './sourceStatistics';
@@ -246,7 +246,7 @@ export async function readComputerUsage(env:ComputerUsageEnv,accountId:string,ch
 export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
   async fetch(request:Request):Promise<Response> {
     const operation=new URL(request.url).pathname;
-    if(request.method!=='POST'||!['/verifyChildAccess','/readSharedAccessPolicy',
+    if(request.method!=='POST'||!['/verifyChildAccess','/readSharedAccessPolicy','/readDailyRestReminder',
       '/createSharedWebMachineScope','/readSharedWebVerificationKey','/readSourceStatistics'].includes(operation))
       return Response.json({code:'METHOD_NOT_ALLOWED'},{status:405});
     const reader=request.body?.getReader();
@@ -281,6 +281,14 @@ export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
       if(operation==='/createSharedWebMachineScope'){
         return Response.json(await createSharedWebMachineScope(this.env,input),{headers:{'cache-control':'no-store'}});
       }
+      if(operation==='/readDailyRestReminder'){
+        if(input.schemaVersion!==1 || Object.keys(input).length!==3)
+          return Response.json({code:'INVALID_SCOPE'},{status:400});
+        const reminder=await readDailyRestReminderForChild(this.env.DB,String(input.accountId),String(input.childId),
+          this.env.SHARED_ACCESS_EXECUTION_ENABLED === 'true');
+        return reminder ? Response.json({reminder},{headers:{'cache-control':'no-store'}})
+          :Response.json({code:'CHILD_NOT_FOUND'},{status:404});
+      }
       if(operation==='/readSharedAccessPolicy'){
         if(input.schemaVersion!==2)
           return Response.json({code:'INVALID_SHARED_ACCESS_QUERY'},{status:400});
@@ -301,6 +309,7 @@ export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
         return Response.json({code:bindingCode},{status});
       }
       const code=error instanceof Error&&error.message==='INVALID_DATE'?'INVALID_DATE'
+        :operation==='/readDailyRestReminder'?'DAILY_REST_REMINDER_UNAVAILABLE'
         :operation==='/readSharedAccessPolicy'?'SHARED_ACCESS_POLICY_UNAVAILABLE'
           :'APPLICATION_SCOPE_UNAVAILABLE';
       return Response.json({code},{status:code==='INVALID_DATE'?400:503});

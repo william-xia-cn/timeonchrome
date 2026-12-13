@@ -440,6 +440,35 @@ it('machine rejects retired web source queries before contacting Guardian',async
     .rejects.toMatchObject({status:400,code:'SOURCE_STATISTICS_INVALID'});
   expect(reads).toBe(0);
 });
+it('daily rest reminder checks current assignment and isolates the existing V2 payload',async()=>{
+  const f=await fixture();
+  const identity=await createSharedAccessPolicyIdentityV2(projectSharedAccessPolicyV2({},34,now));
+  const reminder=projectDailyRestReminderV1({dailyReminderEnabled:true,firstReminderMinutes:90,repeatReminderMinutes:30},identity);
+  let reads=0, malformed=false, rebind=false;
+  const guardian={fetch:async(request:Request)=>{
+    reads++;
+    expect(new URL(request.url).pathname).toBe('/readDailyRestReminder');
+    expect(await request.json()).toEqual({accountId:f.account,childId:f.child,schemaVersion:1});
+    if(rebind)await env.RUNTIME_DB.prepare(`INSERT INTO runtime_user_assignments_v2
+      (machine_id,local_user_id,assignment_version,child_id,protected,assignment_source,effective_at_ms,created_at_ms)
+      VALUES(?1,?2,2,'other-child',1,'override',?3,?3)`).bind(f.machine,user,now).run();
+    return Response.json({reminder:malformed?{...reminder,exit:true}:reminder});
+  }} as typeof env.GUARDIAN_COMPUTER_USAGE;
+  const read=(extra='',version=1,token:string=f.token)=>routeV2(new Request(
+    `https://runtime.test/v2/machines/daily-rest-reminder?localUserId=${user}&assignmentVersion=${version}&schemaVersion=1${extra}`,
+    {headers:{authorization:`Bearer ${token}`}}),{...env,GUARDIAN_COMPUTER_USAGE:guardian},now);
+  await expect(read('',1,'unregistered')).rejects.toMatchObject({status:401});
+  await expect(read('&childId=other')).rejects.toMatchObject({status:400});
+  await expect(read('',2)).rejects.toMatchObject({status:403});
+  expect(reads).toBe(0);
+  const response=await read();
+  expect(response?.headers.get('cache-control')).toBe('no-store');
+  expect(await response?.json()).toEqual({reminder});
+  malformed=true;
+  await expect(read()).rejects.toMatchObject({status:503,code:'DAILY_REST_REMINDER_UNAVAILABLE'});
+  malformed=false;rebind=true;
+  await expect(read()).rejects.toMatchObject({status:409,code:'SHARED_ACCESS_BINDING_CHANGED'});
+});
 it('machine negotiates the current policy explicitly without upgrading legacy callers',async()=>{
   const f=await fixture();
   let reads=0, malformed=false, rebind=false;
@@ -478,4 +507,5 @@ it('Runtime Service Binding verifies Guardian ownership and returns only persist
   expect((await exports.RuntimeComputerUsageService.fetch(request('foreign-account'))).status).toBe(404);
   expect((await exports.RuntimeComputerUsageService.fetch(new Request('https://runtime-capability/getApplicationSourceStatistics'))).status).toBe(405);
 });
-import {projectSharedAccessPolicyV2} from '../../contracts/shared-access';
+import {projectSharedAccessPolicyV2,createSharedAccessPolicyIdentityV2} from '../../contracts/shared-access';
+import {projectDailyRestReminderV1} from '../../contracts/daily-rest-reminder';

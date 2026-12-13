@@ -33,6 +33,7 @@ try {
         if (body.expectedVersion !== mockVersion) throw Object.assign(Error('conflict'), { status: 409, code: 'PROFILE_CONFIG_VERSION_CONFLICT' });
         mockSaved.push(structuredClone(body));
         mockServerConfig = { ...mockServerConfig, ...structuredClone(body.data) };
+        if (body.data.restConfig) mockServerConfig.restConfig = {...remoteConfig.restConfig,...body.data.restConfig};
         mockVersion++;
         if (window.mockSwitchProfileOnWrite) {
           currentProfileId = 'other-profile'; remoteConfig = { otherProfile: true }; remoteConfigVersion = 99;
@@ -46,7 +47,7 @@ try {
   const panel = page.locator('[data-rules-management-panel="autonomy"]');
   assert(!(await panel.innerText()).includes('软限额'));
   assert(!(await panel.innerText()).includes('软配额'));
-  assert.equal(await panel.locator('input[type="number"]').count(), 3);
+  assert.equal(await panel.locator('input[type="number"]').count(), 5);
   assert.equal(await panel.locator('[data-force-limit]').count(), 2);
   assert(await page.locator('[aria-label="每日休息超额无限制"]').isChecked());
   assert(await page.locator('#force-limit-dailyRest').isDisabled());
@@ -78,7 +79,7 @@ try {
   assert.equal(migrated.version, 2);
   assert((await page.locator('#autonomy-config-status').innerText()).includes('统一规则已保存'));
   assert.equal(await page.locator('#a-forced-use-interval').inputValue(), '45');
-  assert.equal(await panel.locator('.autonomy-setting').count(), 4);
+  assert.equal(await panel.locator('.autonomy-setting').count(), 5);
   assert.equal(migrated.saved.data.autonomyConfig.quotaOverrunConfirmationRequired, true);
   assert.equal(migrated.saved.data.forcedUsePolicyV1.advisoryWindowDailyMaxMinutes, null);
   await page.locator('#toast').waitFor({ state: 'hidden' });
@@ -145,6 +146,55 @@ try {
   await page.getByRole('button', { name: '停用时间', exact: true }).click();
   assert.equal(await page.locator('[data-rules-management-panel="downtime"] [data-force-minutes]').count(), 0);
   await page.getByRole('button', { name: '自主度配置', exact: true }).click();
+  const toggle = page.locator('#daily-rest-settings .toggle');
+  const defaults = await page.evaluate(()=>{
+    const original = remoteConfig;
+    try {
+      remoteConfig = {...original,restConfig:{}};
+      renderDailyReminder();
+      const exported = AccessConfigDomains.createFile('publicAccess',buildProfileConfigExportData([]));
+      const imported = normalizeProfileConfigImportData(AccessConfigDomains.readFile('publicAccess',exported).profileConfig);
+      return [document.getElementById('daily-rest-first').value,document.getElementById('daily-rest-repeat').value,
+        imported.restConfig];
+    } finally {remoteConfig=original;renderDailyReminder();}
+  });
+  assert.deepEqual(defaults,['90','30',{weeklyFirstReminderMinutes:840}]);
+  assert.equal(await page.isChecked('#daily-rest-enabled'),false);
+  assert.equal(await page.inputValue('#daily-rest-first'),'120');
+  assert.equal(await page.inputValue('#daily-rest-repeat'),'30');
+  await toggle.click();
+  const beforeDaily = await page.evaluate(()=>mockSaved.length);
+  for (const invalid of ['0','1441','1.5']) {
+    await page.fill('#daily-rest-first',invalid);
+    await page.click('#save-daily-rest');
+    assert.equal(await page.evaluate(()=>mockSaved.length),beforeDaily);
+  }
+  await page.fill('#daily-rest-first','90');
+  await page.click('#save-daily-rest');
+  const daily = {dailyReminderEnabled:true,firstReminderMinutes:90,repeatReminderMinutes:30};
+  assert.deepEqual(await page.evaluate(()=>mockSaved.at(-1).data),{restConfig:daily});
+  assert.deepEqual(await page.evaluate(()=>remoteConfig.restConfig),{...daily,weeklyFirstReminderMinutes:840});
+  assert.equal(await page.evaluate(()=>remoteConfig.forcedUsePolicyV1.reminderIntervalMinutes),45);
+  const imported = await page.evaluate(()=>{
+    const exported=AccessConfigDomains.createFile('publicAccess',buildProfileConfigExportData([]));
+    const normalized=normalizeProfileConfigImportData(AccessConfigDomains.readFile('publicAccess',exported).profileConfig);
+    const next={...normalized,restConfig:{...normalized.restConfig,repeatReminderMinutes:17}};
+    const diffs=buildProfileConfigImportDiffs(next).filter(d=>d.area==='rest-reminder'&&d.type==='modify');
+    return [normalized.restConfig,AccessConfigDomains.buildPatch('publicAccess',buildProfileConfigImportPayload(diffs),remoteConfig,diffs)];
+  });
+  assert.deepEqual(imported,[{...daily,weeklyFirstReminderMinutes:840},{restConfig:{repeatReminderMinutes:17}}]);
+  await page.locator('#toast').waitFor({ state: 'hidden' });
+  for(const width of [1440,390]){
+    await page.setViewportSize({width,height:width===390?844:1000});
+    const card=page.locator('#daily-rest-settings');
+    assert(await card.evaluate(e=>e.scrollWidth<=e.clientWidth));
+    await card.screenshot({path:resolve(output,`daily-rest-${width}.png`)});
+  }
+  await page.setViewportSize({width:1440,height:1000});
+  await toggle.click();
+  await page.click('#save-daily-rest');
+  assert.deepEqual(await page.evaluate(()=>mockSaved.at(-1).data),{restConfig:{dailyReminderEnabled:false}});
+  assert.equal(await page.evaluate(()=>remoteConfig.restConfig.firstReminderMinutes),90);
   await page.fill('#a-forced-use-interval', '50');
   await page.evaluate(() => { mockReadFailure = true; });
   await page.click('#save-autonomy-btn');

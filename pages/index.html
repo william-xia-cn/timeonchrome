@@ -1450,6 +1450,25 @@
           <p id="autonomy-config-status" class="weekly-rest-meta" role="status"></p>
         </div>
         <div class="save-bar"><button class="btn-save" id="save-autonomy-btn">保存自主度配置</button></div>
+        <section class="autonomy-setting" id="daily-rest-settings">
+          <div class="autonomy-control-row">
+            <div class="autonomy-control-copy">
+              <h3>当日累计休息提醒</h3>
+              <label for="daily-rest-enabled">按休息时间提醒</label>
+              <p>共享时合计网页和应用的休息用量，每天零点重新累计。此提醒只做提示，到限仍按原配置执行。</p>
+            </div>
+            <label class="toggle"><input type="checkbox" id="daily-rest-enabled" aria-label="当日累计休息提醒"><span class="toggle-track"></span></label>
+          </div>
+          <div class="rest-reminder-editor" style="margin-top:16px">
+            <div class="rest-reminder-fields">
+              <label class="rest-reminder-field"><span class="quota-control-label">首次累计达到</span>
+                <span class="rest-reminder-input"><input class="quota-input" type="number" min="1" max="1440" step="1" value="90" id="daily-rest-first" disabled><span class="quota-unit">分钟</span></span></label>
+              <label class="rest-reminder-field"><span class="quota-control-label">之后每新增</span>
+                <span class="rest-reminder-input"><input class="quota-input" type="number" min="1" max="1440" step="1" value="30" id="daily-rest-repeat" disabled><span class="quota-unit">分钟</span></span></label>
+            </div>
+          </div>
+          <div class="save-bar"><button type="button" class="btn-save" id="save-daily-rest">保存累计提醒</button></div>
+        </section>
       </section>
 
       <!-- 时间段管理 -->
@@ -4522,10 +4541,9 @@ function buildProfileConfigExportData(classificationRequests = [], notificationS
         weekly: { restMinutes: weeklyRestQuotaView(cfg).value },
       },
       restConfig: {
-        firstReminderMinutes: cfg.restConfig?.firstReminderMinutes === null
-          ? null
-          : quotaFiniteNumber(cfg.restConfig?.firstReminderMinutes) ?? 120,
-        repeatReminderMinutes: 60,
+        ...(typeof cfg.restConfig?.dailyReminderEnabled === 'boolean' ? {dailyReminderEnabled:cfg.restConfig.dailyReminderEnabled} : {}),
+        ...(cfg.restConfig?.firstReminderMinutes !== undefined ? { firstReminderMinutes: cfg.restConfig?.firstReminderMinutes } : {}),
+        ...(cfg.restConfig?.repeatReminderMinutes !== undefined ? { repeatReminderMinutes: cfg.restConfig?.repeatReminderMinutes } : {}),
         weeklyFirstReminderMinutes: cfg.restConfig?.weeklyFirstReminderMinutes === null ? null : quotaFiniteNumber(cfg.restConfig?.weeklyFirstReminderMinutes) ?? 840,
       },
       autonomyConfig: {
@@ -4912,14 +4930,19 @@ function normalizeProfileConfigImportData(data) {
   const weeklyRestMinutes = importedWeekly && Object.prototype.hasOwnProperty.call(importedWeekly, 'restMinutes')
     ? quotaFiniteNumber(importedWeekly.restMinutes)
     : legacyWeekly !== undefined && legacyWeekly !== null && legacyWeekly > 0 ? legacyWeekly : null;
-  const importedFirstReminder = data.quota?.restConfig && Object.prototype.hasOwnProperty.call(data.quota.restConfig, 'firstReminderMinutes')
-    ? data.quota.restConfig.firstReminderMinutes === null
-      ? null
-      : quotaFiniteNumber(data.quota.restConfig.firstReminderMinutes)
-    : 120;
-  const importedRepeatReminder = data.quota?.restConfig && Object.prototype.hasOwnProperty.call(data.quota.restConfig, 'repeatReminderMinutes')
-    ? quotaFiniteNumber(data.quota.restConfig.repeatReminderMinutes)
-    : 60;
+  const rawDaily = data.quota?.restConfig ?? {};
+  const dailyFields = {};
+  if (Object.hasOwn(rawDaily,'dailyReminderEnabled')) {
+    if (typeof rawDaily.dailyReminderEnabled !== 'boolean') throw new Error('累计提醒开关必须是布尔值');
+    dailyFields.dailyReminderEnabled = rawDaily.dailyReminderEnabled;
+  }
+  for (const key of ['firstReminderMinutes','repeatReminderMinutes']) {
+    if (!Object.hasOwn(rawDaily,key)) continue;
+    const value = rawDaily[key];
+    if (!(key === 'firstReminderMinutes' && value === null) &&
+        (!Number.isInteger(value) || value < 1 || value > 1440)) throw new Error('休息提醒分钟数必须为 1–1440 的整数');
+    dailyFields[key] = value;
+  }
   const importedWeeklyReminder = data.quota?.restConfig?.weeklyFirstReminderMinutes === null ? null
     : quotaFiniteNumber(data.quota?.restConfig?.weeklyFirstReminderMinutes) ?? 840;
   const importedAutonomy = data.quota?.autonomyConfig && typeof data.quota.autonomyConfig === 'object'
@@ -4958,8 +4981,7 @@ function normalizeProfileConfigImportData(data) {
       weekly: { restMinutes: weeklyRestMinutes === undefined ? null : weeklyRestMinutes },
     },
     restConfig: {
-      firstReminderMinutes: importedFirstReminder === undefined ? 120 : importedFirstReminder,
-      repeatReminderMinutes: 60,
+      ...dailyFields,
       weeklyFirstReminderMinutes: importedWeeklyReminder,
     },
     autonomyConfig: {
@@ -5094,16 +5116,15 @@ function buildProfileConfigImportDiffs(importedConfig) {
     addConfigImportDiff(diffs, { type: 'modify', area: 'weekly-quota', key: 'restMinutes', label: '每周休息上限', currentValue: configImportValueLabel(currentWeekly), importedValue: configImportValueLabel(importedWeekly), importedRawValue: importedWeekly });
   }
 
-  const currentFirstReminder = remoteConfig?.restConfig?.firstReminderMinutes === null
-    ? null
-    : quotaFiniteNumber(remoteConfig?.restConfig?.firstReminderMinutes) ?? 120;
-  const importedFirstReminder = importedConfig?.restConfig?.firstReminderMinutes === null
-    ? null
-    : quotaFiniteNumber(importedConfig?.restConfig?.firstReminderMinutes) ?? 120;
-  if (configImportJsonKey(currentFirstReminder) === configImportJsonKey(importedFirstReminder)) {
-    addConfigImportDiff(diffs, { type: 'same', area: 'rest-reminder', key: 'firstReminderMinutes', label: '今日休息软限额', currentValue: configImportValueLabel(currentFirstReminder), importedValue: configImportValueLabel(importedFirstReminder) });
-  } else {
-    addConfigImportDiff(diffs, { type: 'modify', area: 'rest-reminder', key: 'firstReminderMinutes', label: '今日休息软限额', currentValue: configImportValueLabel(currentFirstReminder), importedValue: configImportValueLabel(importedFirstReminder), importedRawValue: importedFirstReminder });
+  for (const [key,label] of [['dailyReminderEnabled','当日累计休息提醒'],['firstReminderMinutes','首次累计分钟数'],['repeatReminderMinutes','重复提醒间隔']]) {
+    if (!Object.hasOwn(importedConfig.restConfig || {},key)) continue;
+    const before = remoteConfig?.restConfig?.[key];
+    const after = importedConfig.restConfig[key];
+    const display = value => value === undefined ? '未设置'
+      : key === 'dailyReminderEnabled' ? (value ? '开启' : '关闭')
+      : value === null ? '关闭' : configImportValueLabel(value);
+    addConfigImportDiff(diffs, { type:before === after ? 'same' : 'modify', area:'rest-reminder', key, label,
+      currentValue:display(before), importedValue:display(after), importedRawValue:after });
   }
   const currentWeeklyReminder = remoteConfig?.restConfig?.weeklyFirstReminderMinutes === null ? null : quotaFiniteNumber(remoteConfig?.restConfig?.weeklyFirstReminderMinutes) ?? 840;
   const importedWeeklyReminder = importedConfig?.restConfig?.weeklyFirstReminderMinutes === null ? null : quotaFiniteNumber(importedConfig?.restConfig?.weeklyFirstReminderMinutes) ?? 840;
@@ -5227,10 +5248,6 @@ function buildProfileConfigImportPayload(selectedDiffs) {
     },
     restConfig: {
       ...(remoteConfig?.restConfig || {}),
-      firstReminderMinutes: remoteConfig?.restConfig?.firstReminderMinutes === null
-        ? null
-        : quotaFiniteNumber(remoteConfig?.restConfig?.firstReminderMinutes) ?? 120,
-      repeatReminderMinutes: 60,
       weeklyFirstReminderMinutes: remoteConfig?.restConfig?.weeklyFirstReminderMinutes === null ? null : quotaFiniteNumber(remoteConfig?.restConfig?.weeklyFirstReminderMinutes) ?? 840,
     },
     autonomyConfig: {
@@ -5976,9 +5993,9 @@ function autonomyConfigView(config = {}) {
     scheduleReminderIntervalMinutes: config?.autonomyConfig?.scheduleReminderIntervalMinutes ?? 30,
     restrictedEntryConfirmationRequired: config?.autonomyConfig?.restrictedEntryConfirmationRequired !== false,
     softReminderTimeoutAction: 'end_rest',
-    reminderEnabled: config?.restConfig?.firstReminderMinutes !== null,
-    firstReminderMinutes: quotaFiniteNumber(config?.restConfig?.firstReminderMinutes) ?? 120,
-    repeatReminderMinutes: 60,
+    reminderEnabled: config?.restConfig?.dailyReminderEnabled === true && config?.restConfig?.firstReminderMinutes != null,
+    firstReminderMinutes: quotaFiniteNumber(config?.restConfig?.firstReminderMinutes) ?? 90,
+    repeatReminderMinutes: config?.restConfig?.repeatReminderMinutes ?? 30,
     weeklyReminderEnabled: config?.restConfig?.weeklyFirstReminderMinutes !== null,
     weeklyFirstReminderMinutes: quotaFiniteNumber(config?.restConfig?.weeklyFirstReminderMinutes) ?? 840,
   };
@@ -6432,7 +6449,59 @@ async function saveDowntimeConfig() {
   }
 }
 
+function syncDailyReminderInputs() {
+  const on = document.getElementById('daily-rest-enabled').checked;
+  for (const id of ['daily-rest-first','daily-rest-repeat']) document.getElementById(id).disabled = !on;
+}
+
+function renderDailyReminder() {
+  const view = autonomyConfigView(remoteConfig || {});
+  document.getElementById('daily-rest-enabled').checked = view.reminderEnabled;
+  document.getElementById('daily-rest-first').value = view.firstReminderMinutes;
+  document.getElementById('daily-rest-repeat').value = view.repeatReminderMinutes;
+  syncDailyReminderInputs();
+}
+
+async function saveDailyReminder() {
+  const button = document.getElementById('save-daily-rest');
+  if (button.disabled || !currentProfileId || !remoteConfig) return;
+  const child = currentProfileId;
+  const enabled = document.getElementById('daily-rest-enabled').checked;
+  const patch = {dailyReminderEnabled:enabled};
+  if (enabled) {
+    const first = Number(document.getElementById('daily-rest-first').value);
+    const repeat = Number(document.getElementById('daily-rest-repeat').value);
+    if (!validRestReminderMinutes(first) || !validRestReminderMinutes(repeat)) {
+      toast('首次和重复间隔请输入 1–1440 的整数分钟',false);
+      return;
+    }
+    Object.assign(patch,{firstReminderMinutes:first,repeatReminderMinutes:repeat});
+  }
+  button.disabled = true;
+  let saved = false;
+  try {
+    const response = await saveProfileConfig({restConfig:patch},'daily_rest_reminder_save');
+    saved = true;
+    if (child !== currentProfileId || remoteConfigVersion !== Number(response.version)) return;
+    const result = await api('/profiles/' + child + '/config');
+    if (child !== currentProfileId || remoteConfigVersion !== Number(response.version)) return;
+    if (Number(result.version) !== remoteConfigVersion ||
+        Object.entries(patch).some(([key,value])=>result.data?.restConfig?.[key] !== value)) {
+      throw new Error('读回内容与本次保存不一致，请刷新核对');
+    }
+    applyProfileConfigResponse(result);
+    renderDailyReminder();
+    toast('累计提醒已保存并核对');
+  } catch (error) {
+    if (child === currentProfileId) toast((saved ? '已提交，核对失败。' : '保存失败。') + error.message,false);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function setupAutonomy() {
+  document.getElementById('daily-rest-enabled').addEventListener('change',syncDailyReminderInputs);
+  document.getElementById('save-daily-rest').addEventListener('click',saveDailyReminder);
   document.getElementById('forced-use-overrun-fields').addEventListener('input', event => {
     if (event.target.matches('[data-force-minutes]')) event.target.dataset.finiteValue = event.target.value;
   });
@@ -6451,6 +6520,7 @@ function setupAutonomy() {
 }
 
 function renderAutonomyPage() {
+  renderDailyReminder();
   const view = autonomyConfigView(remoteConfig || {});
   const forced = forcedUsePolicyView(remoteConfig || {});
   document.getElementById('a-forced-use-interval').value = String(forced.reminderIntervalMinutes);

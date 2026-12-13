@@ -9,6 +9,7 @@ import { routeApplicationAccounts } from './applicationAccounts';
 import {receiveProgramPolicyStatus,readProgramPolicyStatus} from './programPolicyStatus';
 import { registerProgramInstances, readProgramInstanceMappings, programInstanceStorageReady, PROGRAM_INSTANCE_REGISTRATION_CAPABILITY, matchRegisteredProgramInstances, readChildProgramIdentityProjection, readProgramInstanceProjectionContext } from './programInstances';
 import { computerUsageReadPage } from '@timeonchrome/app-runtime-contracts/computer-usage';
+import { validateDailyRestReminderV1 } from '@timeonchrome/app-runtime-contracts/daily-rest-reminder';
 import { canonicalSharedAccessPolicyV2 } from '@timeonchrome/app-runtime-contracts/shared-access';
 import { resolveRuntimeOsVersion } from '@timeonchrome/app-runtime-contracts';
 import { routeSharedWebSourceBinding } from './sharedWebSourceBinding';
@@ -78,6 +79,20 @@ import {
 } from './terminalLogging';
 
 const policyStates = new Set(['pending', 'cached', 'applied', 'failed', 'offline']);
+
+async function readDailyRestReminder(env: Env, accountId: string, childId: string) {
+  try {
+    const response = await env.GUARDIAN_COMPUTER_USAGE?.fetch(new Request('https://guardian-capability/readDailyRestReminder', {
+      method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({accountId,childId,schemaVersion:1}),
+    }));
+    if (!response?.ok) throw new Error();
+    const {reminder} = await response.json() as {reminder: unknown};
+    validateDailyRestReminderV1(reminder);
+    return {reminder};
+  } catch {
+    throw new HttpError(503, 'DAILY_REST_REMINDER_UNAVAILABLE', '当日累计提醒暂不可用。');
+  }
+}
 
 async function readSharedAccessPolicy(env: Env, accountId: string, childId: string, schemaVersion: 2 = 2): Promise<Record<string, unknown>> {
   if (!env.GUARDIAN_COMPUTER_USAGE) {
@@ -563,8 +578,9 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
   if (url.pathname.startsWith('/v2/machines/application-accounts/')) {
     return routeApplicationAccounts(request, env.RUNTIME_DB, await requireMachine(request, env.RUNTIME_DB, nowMs, false), nowMs);
   }
+  const dailyRestRequest = url.pathname === '/v2/machines/daily-rest-reminder';
   const machine = await requireMachine(request, env.RUNTIME_DB, nowMs,
-    url.pathname !== '/v2/machines/heartbeat'
+    !dailyRestRequest && url.pathname !== '/v2/machines/heartbeat'
       && url.pathname !== '/v2/machines/source-statistics'
       && !url.pathname.startsWith('/v2/machines/shared-web-source/'));
   if(url.pathname==='/v2/machines/source-statistics'){
@@ -608,10 +624,11 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
   if(url.pathname==='/v2/machines/shared-web-source/verification-key'
     ||url.pathname==='/v2/machines/shared-web-source/scope')
     return routeSharedWebSourceBinding(request,env,machine,nowMs);
-  if (url.pathname === '/v2/machines/shared-access-policy') {
+  if (dailyRestRequest || url.pathname === '/v2/machines/shared-access-policy') {
     if (request.method !== 'GET') return methodNotAllowed('GET');
     const schema = url.searchParams.get('schemaVersion');
-    if (schema !== '2')
+    if (dailyRestRequest ? schema !== '1' || url.searchParams.size !== 3
+        || !/^[1-9][0-9]*$/.test(url.searchParams.get('assignmentVersion') ?? '') : schema !== '2')
       throw new HttpError(400,'INVALID_REQUEST','Shared access schema is invalid.');
     const localUserId=url.searchParams.get('localUserId');
     const assignmentVersion=Number(url.searchParams.get('assignmentVersion'));
@@ -627,15 +644,15 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
       .bind(machine.machineId,localUserId,assignmentVersion);
     const assignment=await assignmentQuery.first<{child_id:string}>();
     if (!assignment) throw new HttpError(403,'SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE','Assignment is unavailable.');
-    const policy=await readSharedAccessPolicy(env, machine.accountId, assignment.child_id, 2);
-    if (schema === '2') {
-      const currentMachine=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
-      const currentAssignment=await assignmentQuery.first<{child_id:string}>();
-      if (currentMachine.machineId!==machine.machineId || currentMachine.accountId!==machine.accountId
-        || currentAssignment?.child_id!==assignment.child_id)
-        throw new HttpError(409,'SHARED_ACCESS_BINDING_CHANGED','Assignment changed while reading policy.');
-    }
-    return jsonResponse({ policy });
+    const result = dailyRestRequest
+      ? await readDailyRestReminder(env, machine.accountId, assignment.child_id)
+      : {policy: await readSharedAccessPolicy(env, machine.accountId, assignment.child_id, 2)};
+    const currentMachine=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
+    const currentAssignment=await assignmentQuery.first<{child_id:string}>();
+    if (currentMachine.machineId!==machine.machineId || currentMachine.accountId!==machine.accountId
+      || currentAssignment?.child_id!==assignment.child_id)
+      throw new HttpError(409,'SHARED_ACCESS_BINDING_CHANGED','Assignment changed while reading policy.');
+    return jsonResponse(result);
   }
   if (url.pathname === '/v2/machines/app-usage-corrections') {
     if (request.method !== 'GET') return methodNotAllowed('GET');

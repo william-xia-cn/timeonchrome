@@ -3,7 +3,12 @@
 ## 2026-12-13 当日累计休息提醒（源码与隔离验证）
 
 - architecture-integration + standard-cloud。先固定独立契约、Guardian 档案配置和 Runtime 设备读取，再由 extension-local、native-local 接入。最小验证覆盖契约、配置往返、授权及作用域、提醒跨端防重与零退出、页面目视、路径及差异。复用旧版验证，不安装、部署、改真实配置或原账。
+- 独立保存仅变更选定的累计提醒字段，沿用现有家长鉴权、版本条件及历史审计。隔离核对旧档案不随这次保存补齐无关默认值，旧明确数值保留。
 - 原 Mac 0.1.88 已正式启用共享到限执行（Issue #12 / 7660580670）。7661700372 的 82 项为旧行为证据，日配额 180 分钟时累计 90、120 不产生提前提醒。新功能、双机实测和生产状态独立登记。
+
+- 已固定 [契约 1.59.0](https://github.com/william-xia-cn/timeonchrome/commit/5c6bc289d4b73ef95ee151a56b2949a00779c978)，tgz SHA256 `3d507b2cc5c93e3ee3701e991190d874b318700802a875a8631272b8332de135`。独立 GET `/v2/machines/daily-rest-reminder?schemaVersion=1&localUserId=…&assignmentVersion=…`，原 V2 结构及哈希不变。Guardian 与 Runtime 类型检查、旧契约兼容、策略及固定向量、设备授权与换绑 2 项、档案 PUT 版本冲突与改动字段、旧值及空值往返通过。家长页 246、配置域 30、周提醒配置 23 项及原强制策略回归通过，1440/390 隔离目视通过。
+- 控件 `1ef4855` 的 7 项新场景、152 项原提醒及强制提示、共享启动、前台活动、Native 通信回归通过，720/390 目视核对。强制关闭时仅在 V3 租约、当前共享身份和 daily-rest-reminder-v1 能力均有效时上传无强制原因的活动事实。Windows 本地 `7005f6106a81c8bcdffd129c59f8c42f58f834da` 原会话回报 35 项隔离通过，未安装。
+- [原 Mac 实施交接](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7669727590) 已送达，待原 Mac 固定源码及隔离结果。尚无新版跨端实机证据。后续在授权交付后核对 90、120 分钟的提示可见、去重与跨端切换，到限仍按原规则。未改生产开关、真实档案、配额、统计或账本。
 
 ## 电脑使用与特殊应用内的网站（2026-12-13，本地通过）
 

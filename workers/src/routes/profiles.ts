@@ -4,6 +4,7 @@ import { validateQuotaAuditRequest } from '../../../extension/core/quota-audit.j
 import { applySystemAccessDefaultsToProfileConfig, getSystemAccessConfig, mergeWithDefaults, stripDerivedSiteAccessFields, systemAccessDefaultsResponse, type SystemAccessConfig } from '../config/system-access-config';
 import { normalizeSiteClassificationTarget, validateSiteAccessConfig } from '../../../extension/core/site-classification.js';
 import { buildEffectiveTimeQuota } from '../../../extension/core/quota-config.js';
+import { projectDailyRestReminderV1 } from '@timeonchrome/app-runtime-contracts/daily-rest-reminder';
 import { projectSharedAccessPolicyV2, createSharedAccessPolicyIdentityV2, type UnifiedChildAccessPolicyV2 } from '@timeonchrome/app-runtime-contracts/shared-access';
 import { nativeChildDeletedOutboxStatement } from '../services/nativeAppIdentityBridge';
 import { appRuntimeChildDeletedOutboxStatement } from '../services/appRuntimeIdentityBridge';
@@ -332,6 +333,19 @@ export async function readSharedAccessPolicyV2ForChild(db: D1Database, accountId
   childId: string, executionEnabled = false): Promise<UnifiedChildAccessPolicyV2 | null> {
   const source = await readSharedAccessConfiguration(db, accountId, childId);
   if (!source) return null;
+  return projectAccessSnapshot(source, executionEnabled);
+}
+
+export async function readDailyRestReminderForChild(db: D1Database, accountId: string,
+  childId: string, executionEnabled = false) {
+  const source = await readSharedAccessConfiguration(db, accountId, childId);
+  if (!source) return null;
+  const identity = await createSharedAccessPolicyIdentityV2(projectAccessSnapshot(source, executionEnabled));
+  return projectDailyRestReminderV1(source.config.restConfig, identity);
+}
+
+function projectAccessSnapshot(source: NonNullable<Awaited<ReturnType<typeof readSharedAccessConfiguration>>>,
+  executionEnabled: boolean): UnifiedChildAccessPolicyV2 {
   const policy = projectSharedAccessPolicyV2({...source.config,
     downtimeConfig: normalizeDowntimeConfig(source.config.downtimeConfig)}, source.version, source.updatedAt);
   const rollout = normalizeSharedAccessRolloutV1(source.config.sharedAccessRolloutV1);
@@ -420,6 +434,9 @@ function validateRestConfig(config: Record<string, unknown>): string | null {
   const restConfig = config.restConfig as any;
   if (restConfig === undefined) return null;
   if (!restConfig || typeof restConfig !== 'object' || Array.isArray(restConfig)) return 'restConfig 必须是对象';
+  if (Object.hasOwn(restConfig, 'dailyReminderEnabled') && typeof restConfig.dailyReminderEnabled !== 'boolean') {
+    return 'restConfig.dailyReminderEnabled 必须是布尔值';
+  }
   if (Object.prototype.hasOwnProperty.call(restConfig, 'firstReminderMinutes')) {
     const value = restConfig.firstReminderMinutes;
     if (value !== null && (!Number.isInteger(value) || value < 1 || value > 1440)) {
@@ -916,7 +933,15 @@ export const profilesRouter = {
         //    确保推荐网站名单不会在 merge 中被反复注入
         const siteAccessDefaults = await getSystemAccessConfig(env);
         const compositeSystemDefaults = mergeWithDefaults(siteAccessDefaults.defaultUserCompositeSites || [], siteAccessDefaults.defaultCompositeSites);
-        const mergedConfig: Record<string, unknown> = { ...buildSchemaDefaults(), ...existingConfig };
+        const incomingConfig = data as Record<string, unknown>;
+        // 仅调整累计提醒时不把旧档案的默认值、派生网站清单或时段归一化写回。
+        const restPatch = incomingConfig.restConfig as Record<string, unknown> | undefined;
+        const reminderOnly = Object.keys(incomingConfig).length === 1 && restPatch
+          && Object.keys(restPatch).length > 0 && Object.keys(restPatch).every(key =>
+            ['dailyReminderEnabled', 'firstReminderMinutes', 'repeatReminderMinutes'].includes(key));
+        const mergedConfig: Record<string, unknown> = reminderOnly
+          ? structuredClone(existingConfig)
+          : { ...buildSchemaDefaults(), ...existingConfig };
 
         // 白名单字段：只允许前端修改以下字段
         const ALLOWED_KEYS = new Set([
@@ -932,7 +957,6 @@ export const profilesRouter = {
           'timeQuota', 'timeWindows', 'sharedAccessRolloutV1',
         ]);
 
-        const incomingConfig = data as Record<string, unknown>;
         if (Object.hasOwn(incomingConfig, 'downtimeConfig')) {
           const error = validateDowntimeConfig(incomingConfig.downtimeConfig);
           if (error) return json({ error, code: 'INVALID_DOWNTIME_CONFIG' }, 400);
@@ -1019,6 +1043,13 @@ export const profilesRouter = {
           }
         }
 
+        if (Object.hasOwn(incomingConfig, 'restConfig')) {
+          const rule = mergedConfig.restConfig as Record<string, unknown>;
+          if (rule.dailyReminderEnabled === true && rule.firstReminderMinutes !== null &&
+              (rule.firstReminderMinutes === undefined || rule.repeatReminderMinutes === undefined || validateRestConfig(mergedConfig))) {
+            return json({ error: '请同时提供有效的首次和重复提醒分钟数' }, 400);
+          }
+        }
         const forcedUseExecutionError = validateForcedUseExecutionConfig(mergedConfig, incomingConfig);
         if (forcedUseExecutionError) {
           return json({ error: forcedUseExecutionError, code: 'FORCED_USE_REQUIRES_V2_ACCOUNTING' }, 400);
@@ -1123,7 +1154,10 @@ export const profilesRouter = {
           }
         }
 
-        const configStr = JSON.stringify(stripDerivedSiteAccessFields(mergedConfig));
+        const persisted = reminderOnly
+          ? { ...existingConfig, restConfig: mergedConfig.restConfig }
+          : stripDerivedSiteAccessFields(mergedConfig);
+        const configStr = JSON.stringify(persisted);
 
         if (configStr === existing.config) {
           return json({ success: true, noChange: true, version: currentVersion, updated_at: existing.updated_at || 0 });
