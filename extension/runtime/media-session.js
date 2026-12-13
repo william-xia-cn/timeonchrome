@@ -1,6 +1,6 @@
 // runtime/media-session.js — independent multi-tab media timing ledger
 
-import { getCachedEffectiveMode, resolveSettlementIdentity, predatesBindingCutover } from './session.js';
+import { getCachedEffectiveMode, readPersistedEffectiveMode, resolveSettlementIdentity, predatesBindingCutover } from './session.js';
 import { logFallbackEventBestEffort } from '../infra/client-logs.js';
 import { sanitizeIncognitoForPersistence } from '../core/incognito-persistence.js';
 import { normalizeUploadErrorCode } from '../core/usage-segments.js';
@@ -1092,7 +1092,17 @@ function estimatedMediaCheckpointCloseAt(session, now, lastConfirmedAt) {
   return Math.max(start, Math.min(Number(now), Math.floor(end)));
 }
 
-function openSessionFromFact(fact, classification, reason, atMs) {
+async function resolveMediaOpeningMode() {
+  const cachedMode = getCachedEffectiveMode();
+  if (cachedMode && cachedMode !== 'unknown') return cachedMode;
+
+  const persistedMode = normalizeModeValue(await readPersistedEffectiveMode());
+  const latestMode = getCachedEffectiveMode();
+  if (latestMode && latestMode !== 'unknown') return latestMode;
+  return ['study', 'composite', 'rest', 'locked', 'paused'].includes(persistedMode) ? persistedMode : 'unknown';
+}
+
+async function openSessionFromFact(fact, classification, reason, atMs) {
   return {
     tabId: fact.tabId,
     windowId: fact.windowId,
@@ -1106,7 +1116,7 @@ function openSessionFromFact(fact, classification, reason, atMs) {
     startReason: reason || fact.reason || 'media_boundary',
     startOperationSource: 'media',
     startAtMs: atMs,
-    mode: getCachedEffectiveMode() || 'unknown',
+    mode: await resolveMediaOpeningMode(),
     incognito: fact.incognito === true,
   };
 }
@@ -1164,7 +1174,7 @@ export async function closeForbiddenPiPSessionsForTab(tabId, reason = PIP_FORBID
       facts[normalizedTabId] = tabFact;
       const key = sessionKey(tabFact.tabId, classification.mediaClass);
       if (!sessions[key]) {
-        sessions[key] = openSessionFromFact(
+        sessions[key] = await openSessionFromFact(
           tabFact,
           classification,
           `${reason}_reclassify`,
@@ -1195,6 +1205,14 @@ export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = 
     const facts = await readFacts();
     const frameFacts = await readFrameFacts();
     const sessions = await readSessions();
+    if (reason === 'media_checkpoint_discovery') {
+      // 等待各帧回复期间若已有暂停或窗口切换，不能用旧时刻倒写整个标签。
+      const tabId = normalizeTabId(factsList[0]?.tabId);
+      if (factsForTab(frameFacts, tabId).some(f => f.lastObservedAt >= atMs) ||
+          Object.values(sessions).some(s => s.tabId === tabId && (s.startTime > atMs || s.lastObservedAt > atMs))) {
+        return { ok: true, skipped: 'stale_media_checkpoint' };
+      }
+    }
     const results = [];
     let opened = 0;
     let closed = 0;
@@ -1238,7 +1256,18 @@ export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = 
         });
         continue;
       }
-      frameFacts[frameFactKey(fact.tabId, fact.frameId)] = fact;
+      const key = frameFactKey(fact.tabId, fact.frameId);
+      if (fact.evidenceTier === 'content' && /^\d+$/.test(fact.frameId)) {
+        // 旧版合并快照没有真实帧身份，不能与新帧并存并在暂停后继续计时。
+        delete frameFacts[frameFactKey(fact.tabId, 'checkpoint')];
+        const prior = frameFacts[key];
+        if (reason === 'media_checkpoint_discovery' && prior?.evidenceTier === 'content') {
+          // 快照只知道标签页 URL，保留原子帧的文档和归属。
+          fact.domain = prior.domain;
+          fact.documentId = prior.documentId;
+        }
+      }
+      frameFacts[key] = fact;
       changedTabs.set(fact.tabId, { fact, fallbackFact: fact });
     }
 
@@ -1280,7 +1309,7 @@ export async function applyMediaFacts(factsInput, reason = 'media_fact', atMs = 
       const closeResult = await closeSessionsForTabInMap(sessions, tabFact.tabId, reason, atMs, key);
       closed += closeResult.closed;
       appended += closeResult.appended;
-      sessions[key] = openSessionFromFact(tabFact, classification, reason, atMs);
+      sessions[key] = await openSessionFromFact(tabFact, classification, reason, atMs);
       opened++;
       results.push({ ok: true, tabId: tabFact.tabId, mediaClass: classification.mediaClass, changed: true, frameId: fact.frameId });
     }

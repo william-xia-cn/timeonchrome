@@ -196,7 +196,9 @@ export async function dispatchTimingSignal(rawEvent, options = {}) {
     });
   }
   if (signalClass.mediaOnly) {
-    const foreground = rawEvent?._reason === 'mediaState'
+    // A visibility reaffirmation updates the playing frame without continuing the web ledger.
+    const foreground = rawEvent?._reason === 'mediaState' &&
+      rawEvent.mediaFactSource !== 'dom_media_visibility'
       ? await processForegroundMediaContinuationSignal(auditedEvent, {
           scheduleBadgeUpdate: options.scheduleBadgeUpdate,
           mediaObservation,

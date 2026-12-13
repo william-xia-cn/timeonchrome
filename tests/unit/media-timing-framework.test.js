@@ -857,9 +857,121 @@ async function testLifecycleRecoveryCapsStaleEvidenceAndClearsSessions() {
   const freshSegments = Object.values((await chrome.storage.local.get('media_segments_v1')).media_segments_v1 || {});
   check('fresh lifecycle session settles to current time', freshResult.stale === 0 && freshSegments[0].endMs === now, JSON.stringify(freshSegments[0]));
 }
+async function testColdMediaOpeningMode() {
+  resetAll();
+  let reads = 0;
+  let cache = 'unknown';
+  let stored = 'composite';
+  let changedWhileReading = false;
+  const api = loadProdModule('runtime/media-session.js', [
+    'applyMediaFacts', 'getMediaSessions', 'getMediaSegments',
+  ], {
+    getCachedEffectiveMode: () => cache,
+    readPersistedEffectiveMode: async () => {
+      reads++;
+      if (changedWhileReading) cache = 'rest';
+      return stored;
+    },
+    resolveSettlementIdentity: async () => ({ profileId: 'media-profile-1', deviceId: 'media-device-1' }),
+  });
+  const at = 1797185740370;
+  const open = (id, time) => api.applyMediaFacts(audioFact(id, 'page.test', { frameId: 0, evidenceTier: 'content' }), 'mediaState', time);
+  await open(31, at);
+  check('first background media segment uses saved composite', (await api.getMediaSessions())['31::backgroundAudio']?.mode === 'composite');
+  await open(31, at + 1000);
+  check('same segment does not read or relabel', reads === 1);
+
+  stored = 'invalid';
+  await open(32, at + 1500);
+  check('invalid saved mode stays unknown', (await api.getMediaSessions())['32::backgroundAudio']?.mode === 'unknown');
+  stored = 'study';
+  changedWhileReading = true;
+  await open(33, at + 2000);
+  check('mode confirmed while reading wins over the old snapshot', (await api.getMediaSessions())['33::backgroundAudio']?.mode === 'rest');
+  await open(34, at + 2500);
+  check('known in-memory mode needs no read', reads === 3);
+  resetAll();
+}
+
+// 跨检查点暂停：真实帧与其快照只能有一个播放来源。
+async function testPauseAfterFrameCheckpoint() {
+  const timing = loadProdModule('core/media-timing.js', ['discoverCheckpointMediaFacts'], {
+    ...mediaApi, extractDomain: url => new URL(url).hostname,
+  });
+  const original = { tabs: chrome.tabs, windows: chrome.windows, webNavigation: chrome.webNavigation };
+  const base = 1797185740370;
+  const tab = { id: 41, windowId: 10, active: true, audible: false, url: 'https://page.test/' };
+  const audio = frameId => ({
+    ...audioFact(41, frameId ? 'player.test' : 'page.test', { frameId, evidenceTier: 'content', isActiveTab: true }),
+    documentId: 'doc' + frameId,
+  });
+  const pause = frameId => stoppedFact(41, frameId ? 'player.test' : 'page.test', { frameId });
+  const response = { ok: true, playing: true, mediaKind: 'audio', audible: true, documentVisible: true };
+  let ids = [0];
+  try {
+    chrome.tabs = {
+      query: async q => q.active ? [tab] : [],
+      sendMessage: async () => response,
+    };
+    chrome.webNavigation = { getAllFrames: async () => ids.map(frameId => ({ frameId })) };
+    chrome.windows = { get: async () => ({ state: 'normal', focused: true }) };
+    resetAll();
+    await mediaApi.applyMediaFacts(audio(0), 'mediaState', base);
+    await timing.discoverCheckpointMediaFacts(base + 3000);
+    const frames = await mediaApi.getMediaFrameFacts();
+    check('checkpoint refreshes the real frame once', Object.keys(frames).join() === '41::0' &&
+      frames['41::0'].lastObservedAt === base + 3000 && frames['41::0'].audible);
+    await mediaApi.applyMediaFacts(pause(0), 'mediaState', base + 4000);
+    check('pause closes immediately after snapshot', !Object.keys(await mediaApi.getMediaSessions()).length);
+    await mediaApi.closeMediaForTab(41, 'tab_close', { now: base + 11977 });
+    const rows = await segments();
+    check('no seven extra seconds to tab close', rows.length === 1 && rows[0].durationSeconds === 4 &&
+      rows[0].endMs === base + 4000 && rows[0].settlementReason === 'mediaState');
+
+    resetAll();
+    ids = [0, 7];
+    await mediaApi.applyMediaFacts([audio(0), audio(7)], 'mediaState', base);
+    await timing.discoverCheckpointMediaFacts(base + 2000);
+    await mediaApi.applyMediaFacts(pause(0), 'mediaState', base + 4000);
+    const [other] = Object.values(await mediaApi.getMediaSessions());
+    check('sibling keeps original source', other?.domain === 'player.test' &&
+      (await mediaApi.getMediaFrameFacts())['41::7'].documentId === 'doc7');
+    await mediaApi.applyMediaFacts(pause(7), 'mediaState', base + 8000);
+    check('no duplicate sibling time', !Object.keys(await mediaApi.getMediaSessions()).length &&
+      (await segments()).reduce((sum, row) => sum + row.durationSeconds, 0) === 8);
+
+    resetAll();
+    ids = [0];
+    await mediaApi.applyMediaFacts(audio(0), 'mediaState', base);
+    chrome.tabs.sendMessage = async () => {
+      await mediaApi.applyMediaFacts(pause(0), 'mediaState', base + 4100);
+      return response;
+    };
+    await timing.discoverCheckpointMediaFacts(base + 4000);
+    check('late positive snapshot cannot revive paused frame',
+      !Object.keys(await mediaApi.getMediaSessions()).length && !(await mediaApi.getMediaFrameFacts())['41::0'].playing);
+
+    resetAll();
+    await mediaApi.applyMediaFacts([audio(0), audio(7), audio('checkpoint')], 'mediaState', base);
+    check('legacy merged evidence exists before the real pause',
+      (await mediaApi.getMediaFrameFacts())['41::checkpoint']?.playing === true);
+    await mediaApi.applyMediaFacts(pause(0), 'mediaState', base + 3000);
+    const legacy = await mediaApi.getMediaFrameFacts();
+    check('old merged evidence is retired without clearing another frame',
+      !legacy['41::checkpoint'] && legacy['41::7'].playing && Object.keys(await mediaApi.getMediaSessions()).length === 1);
+    await mediaApi.applyMediaFacts(pause(7), 'mediaState', base + 5000);
+    check('last real pause retires legacy session', !Object.keys(await mediaApi.getMediaSessions()).length);
+  } finally {
+    Object.assign(chrome, original);
+    resetAll();
+  }
+}
+
 async function run() {
   const tests = [
     testClassifierRules,
+    testColdMediaOpeningMode,
+    testPauseAfterFrameCheckpoint,
     testTwoTabsCountConcurrently,
     testVideoTakesPrecedenceWithinTab,
     testRepeatedSameMediaFactDoesNotWriteSegment,

@@ -140,7 +140,7 @@
     pipActive = snapshot.isPiP;
   }
 
-  function updateMediaState(force = false, source = 'dom_media_event') {
+  function updateMediaState(force = false, source = 'dom_media_event', reaffirmSource = source) {
     const snapshot = readMediaSnapshot();
     const newState = snapshot.playing;
     const newKind = snapshot.kind;
@@ -149,7 +149,7 @@
       rememberMediaSnapshot(snapshot);
       return sendMediaState(mediaPlaying, pipActive, mediaKind, source, snapshot);
     } else if (force && (newState || newPiP)) {
-      return sendMediaState(newState, newPiP, newKind, source, snapshot);
+      return sendMediaState(newState, newPiP, newKind, reaffirmSource, snapshot);
     }
     return false;
   }
@@ -674,6 +674,7 @@
   window.addEventListener('pageshow', () => notifyContentScriptReady('pageshow'));
   window.addEventListener('focus', () => notifyContentScriptReady('window_focus'));
   document.addEventListener('visibilitychange', () => {
+    if (mediaPlaying || pipActive) updateMediaState(true, 'dom_media_event', 'dom_media_visibility');
     if (document.visibilityState === 'visible') notifyContentScriptReady('visibilitychange');
     else clearSharedReminder(true);
   });

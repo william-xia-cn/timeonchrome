@@ -606,7 +606,7 @@ async function requestContentMediaSnapshot(tabId, reason) {
         source: reason,
       }, { frameId });
       if (response?.ok === true) {
-        responses.push(response);
+        responses.push({ ...normalizedMediaSnapshot(response), frameId });
       } else {
         failures.push({ frameId, reason: response?.reason || 'content_snapshot_failed' });
       }
@@ -626,6 +626,7 @@ async function requestContentMediaSnapshot(tabId, reason) {
   return {
     ok: true,
     snapshot: aggregateContentMediaSnapshots(responses),
+    frames: responses,
     frameCount: frameIds.length,
     responses: responses.length,
     failures: failures.length,
@@ -762,20 +763,23 @@ async function discoverCheckpointMediaFacts(now = Date.now()) {
     const fact = await queryTabMediaFact(candidate.tabId, {
       tabSnapshot: tab,
       isAudible: hasAudibleEvidence,
-      ...(hasSnapshotEvidence ? {
-        mediaFrameId: 'checkpoint',
-        evidenceTier: 'content',
-        playing: snapshot.playing === true || snapshot.isPiP === true,
-        isPiP: snapshot.isPiP === true,
-        mediaKind: snapshot.mediaKind || (snapshot.isPiP ? 'video' : null),
-        audible: snapshot.audible === true,
-        visibleMediaCount: Number(snapshot.visibleMediaCount) || 0,
-        documentVisible: snapshot.documentVisible === true,
-      } : {}),
+      mediaFrameId: 'tab',
+      evidenceTier: 'audible_fallback',
       mediaFactSource: candidate.sources?.join('+') || candidate.source || 'media_checkpoint_discovery',
     });
+    // 合并快照供网页查询。媒体账按真实帧补证，一次提交，避免产生独立的播放源。
+    const evidence = hasSnapshotEvidence
+      ? snapshotResult.frames.filter(isPositiveMediaSnapshot).map(frame => ({
+        ...fact,
+        ...frame,
+        evidenceTier: 'content',
+        playing: frame.playing || frame.isPiP,
+        mediaKind: frame.mediaKind || (frame.isPiP ? 'video' : null),
+      }))
+      : [fact];
     summary.factsObserved++;
-    const applied = await applyMediaFacts(fact, 'media_checkpoint_discovery', now);
+    const applied = await applyMediaFacts(evidence.length === 1 ? evidence[0] : evidence, 'media_checkpoint_discovery', now);
+    if (applied?.skipped) continue;
     summary.factsApplied++;
     if (applied?.opened === true || applied?.sessionOpened === true || applied?.created === true) {
       summary.sessionsOpened++;

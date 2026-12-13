@@ -883,18 +883,22 @@ export async function runSessionCommit(task, { bindingTransition = false } = {})
 
 // ── Mode context cache ──────────────────────────────────────────────────────────
 
+export async function readPersistedEffectiveMode() {
+  try {
+    const storage = await chrome.storage.local.get(GUARDIAN_SESSION_KEY);
+    const gs = storage[GUARDIAN_SESSION_KEY];
+    return gs?.currentMode || 'unknown';
+  } catch (_) {
+    return 'unknown';
+  }
+}
+
 /**
  * 刷新缓存的模式上下文。
  * 在 segment 打开时调用，以便 segment 记录其打开时的模式，而不是关闭时的模式。
  */
 async function refreshCachedMode() {
-  try {
-    const storage = await chrome.storage.local.get(GUARDIAN_SESSION_KEY);
-    const gs = storage[GUARDIAN_SESSION_KEY];
-    cachedEffectiveMode = gs?.currentMode || 'unknown';
-  } catch (_) {
-    cachedEffectiveMode = 'unknown';
-  }
+  cachedEffectiveMode = await readPersistedEffectiveMode();
 }
 
 /**
