@@ -1,0 +1,24 @@
+name: Fast-forward approved media fixes without Pages deployment
+on:
+  push:
+    branches: [codex/media-no-deploy-operation-20261214]
+permissions:
+  contents: write
+jobs:
+  merge-approved:
+    if: github.ref == 'refs/heads/codex/media-no-deploy-operation-20261214'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify the approved commit and fast-forward master
+        run: |
+          set -euo pipefail
+          base=23b99d4b3eaa4461e3e8266cda9008d7592280f5
+          approved=27b69d1c61ca1143894344496130ea4068e33f26
+          git fetch --no-tags origin refs/heads/master refs/heads/codex/media-visibility-main-20261214
+          test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$base"
+          test "$(git ls-remote origin refs/heads/codex/media-visibility-main-20261214 | cut -f1)" = "$approved"
+          test "$(git rev-parse "$approved^")" = "$base"
+          git push origin "$approved:refs/heads/master"
