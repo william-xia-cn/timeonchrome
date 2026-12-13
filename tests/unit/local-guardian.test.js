@@ -1367,6 +1367,45 @@ async function run() {
     { date: '2026-10-16' })).ok, false, 'V1 request cannot use V2 capability as a fallback');
   assert.deepEqual(v2Messages.find(message => message.messageType === 'getSharedReminderState').payload,
     { schemaVersion: 2, date: '2026-10-16' });
+  // Daily-only health negotiation cannot enable forced reminders or browser execution.
+  const dailyFact = { ...v2Activity, reasonCodes: [], independentRoundId: null, quotaBucket: 'rest',
+    ruleScopeKey: v2PolicyIdentity.policyHash };
+  assert.equal(v2Host.module.getDailyRestActivityLease(), null);
+  assert.equal((await v2Host.module.reportSharedBrowserActivity(dailyFact, { restOnly: true })).ok, false);
+  const dailyMessages = [];
+  const dailyHost = await loadGuardian({
+    storage: { cloud_profile_id: 'daily-child', cloud_device_id: 'daily-device' }, policy,
+    connectNative: () => createPort((payload, onMessage) => {
+      const response = { ok: true, requestId: payload.requestId, receivedAt: Date.now(), supportedProtocols: [3],
+        capabilities: ['health', 'daily-rest-reminder-v1'], browserActivityLeaseId: 'v2-lease' };
+      if (payload.messageType === 'reportBrowserActivity') {
+        dailyMessages.push(payload);
+        response.browserActivityAck = { schemaVersion: 2, leaseId: payload.payload.leaseId,
+          acceptedSequence: payload.payload.sequence, duplicate: false, stale: false,
+          ownership: 'accepted', retiredIndependentRoundId: null };
+      }
+      queueMicrotask(() => onMessage.listeners.forEach(listener => listener(response)));
+    }),
+  });
+  const client = dailyHost.module;
+  assert.equal(client.getDailyRestActivityLease(), null);
+  await waitFor(() => client.readNativeHostDiagnosticState().capabilities?.includes('daily-rest-reminder-v1'));
+  client.configureSharedQuotaNativeBridge({ enabled: true });
+  assert.equal(client.getDailyRestActivityLease(), 'v2-lease');
+  assert.equal(client.getSharedBrowserActivityLease(), null);
+  assert.equal(client.hasSharedForcedUseRuntimeV2Capability(), false);
+  assert.equal((await client.requestSharedReminderLifecycle('getSharedReminderState',
+    { schemaVersion: 2, date: '2026-12-13' })).ok, false);
+  assert.equal((await client.reportSharedBrowserActivity(dailyFact)).ok, false);
+  for (const fields of [{reasonCodes:['timeWindow']}, {independentRoundId:'round'},
+    {presentationEligible:false}, {quotaBucket:'study'}, {leaseId:'wrong-lease'}]) {
+    assert.equal((await client.reportSharedBrowserActivity({ ...dailyFact, ...fields }, { restOnly: true })).ok, false);
+  }
+  assert.equal((await client.reportSharedBrowserActivity(dailyFact, { restOnly: true })).ok, true);
+  assert.equal(dailyMessages.length, 1);
+  assert.deepEqual(dailyMessages[0].payload, dailyFact);
+  client.configureSharedQuotaNativeBridge({ enabled: false });
+  assert.equal(client.getDailyRestActivityLease(), null);
   if (process.env.TOC_NATIVE_V2_WIRE_SEQUENCE) {
     const wire = JSON.parse(fs.readFileSync(process.env.TOC_NATIVE_V2_WIRE_SEQUENCE, 'utf8'));
     const health = wire.find(row => row.response?.browserActivityLeaseId);

@@ -13,6 +13,7 @@
     }
   })();
 
+  let dailyNotice = null;
   let warningShown = false;
   let warningTimer = null;
   let overlayEl = null;
@@ -486,12 +487,26 @@
   // ── 接收来自 background 的指令 ────────────────────────────────────────────
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'SHOW_DAILY_REST_NOTICE' || msg?.type === 'DISMISS_DAILY_REST_NOTICE') {
+      if (_sender?.id !== chrome.runtime.id || !canRenderTopFrameUi || !msg.token) {
+        sendResponse?.({ ok: false, visible: false });
+        return;
+      }
+      if (msg.type === 'DISMISS_DAILY_REST_NOTICE') {
+        dismissDailyRestNotice(msg.token);
+        sendResponse?.({ ok: true, visible: false });
+        return;
+      }
+      showDailyRestNotice(msg).then(sendResponse, () => sendResponse?.({ ok: false, visible: false }));
+      return true;
+    }
     if (['SHOW_SHARED_REMINDER', 'ACTIVATE_SHARED_REMINDER', 'DISMISS_SHARED_REMINDER'].includes(msg?.type)) {
       if (_sender?.id !== chrome.runtime.id || !canRenderTopFrameUi) {
         sendResponse?.({ ok: false, visible: false });
         return;
       }
       if (msg.type === 'SHOW_SHARED_REMINDER') {
+        dismissDailyRestNotice();
         showSharedReminder(msg.state, msg.presentationId, msg.forcedUsePresentation).then(sendResponse, () => sendResponse?.({ ok: false, visible: false }));
         return true;
       }
@@ -525,8 +540,10 @@
       return;
     }
     if (msg.type === 'SHOW_WARNING') {
+      dismissDailyRestNotice();
       showTimeWarning(msg.minutesLeft, msg.domain);
     } else if (msg.type === 'SHOW_OVERLAY') {
+      dismissDailyRestNotice();
       showFullOverlay(msg.message, msg.reason);
     } else if (msg.type === 'REMOVE_OVERLAY') {
       removeOverlay();
@@ -590,6 +607,7 @@
         }));
       return true;
     } else if (msg.type === 'SHOW_REST_USAGE_REMINDER') {
+      dismissDailyRestNotice();
       clearSharedReminder(true);
       if (!canRenderTopFrameUi) {
         sendResponse?.({ ok: false, handled: true, visible: false, reason: 'not_top_frame' });
@@ -815,6 +833,50 @@
   }
 
   // ── 时间警告（弹出角标提示，不影响使用）────────────────────────────────────
+
+  function dismissDailyRestNotice(token = dailyNotice?.token) {
+    if (!dailyNotice || dailyNotice.token !== token) return;
+    dailyNotice.toast.remove();
+    dailyNotice = null;
+  }
+
+  async function showDailyRestNotice({ token, minutes }) {
+    const unavailable = { ok: false, visible: false };
+    if (!Number.isSafeInteger(minutes) || minutes < 1 || !document.body || document.visibilityState !== 'visible'
+        || overlayEl || restReminderHost || sharedReminderView || document.getElementById('__guardian_toast__')) return unavailable;
+    const toast = document.createElement('div');
+    toast.id = '__guardian_toast__';
+    toast.setAttribute('role', 'status');
+    const body = document.createElement('div');
+    body.className = 'g-toast-body';
+    body.textContent = `今天已累计休息 ${minutes} 分钟，起来活动一下吧。`;
+    const close = document.createElement('button');
+    close.className = 'g-toast-close';
+    close.type = 'button';
+    close.setAttribute('aria-label', '关闭提示');
+    close.textContent = '×';
+    close.addEventListener('click', () => dismissDailyRestNotice(token));
+    toast.append(body, close);
+    dailyNotice = { toast, token };
+    document.body.appendChild(toast);
+    setTimeout(() => dismissDailyRestNotice(token), 10000);
+    // Wait for the existing slide-in animation before acknowledging a visible surface.
+    await new Promise(resolve => setTimeout(resolve, 310));
+    const painted = await waitForNextFrame();
+    const rect = toast.getBoundingClientRect();
+    const style = getComputedStyle(toast);
+    if (!painted || !toast.isConnected || document.visibilityState !== 'visible'
+        || rect.width <= 0 || rect.height <= 0 || rect.left >= innerWidth || rect.top >= innerHeight
+        || rect.bottom <= 0 || rect.right <= 0 || style.visibility !== 'visible' || Number(style.opacity) <= 0) {
+      dismissDailyRestNotice(token);
+      return unavailable;
+    }
+    return { ok: true, visible: true, token };
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') dismissDailyRestNotice();
+  });
 
   function showTimeWarning(minutesLeft, domain) {
     if (warningShown) return;

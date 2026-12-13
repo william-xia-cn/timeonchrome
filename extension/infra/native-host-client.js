@@ -893,18 +893,22 @@ async function performSend(options) {
     }
   }
   if (options.type === 'browserActivity') {
-    if (!hasSharedForcedUseRuntimeV2Capability()) return { ok: false, errorCode: 'shared_forced_use_v2_unsupported' };
+    const readLease = options.restOnly ? getDailyRestActivityLease : getSharedBrowserActivityLease;
+    if (!readLease()) return { ok: false, errorCode: 'shared_forced_use_v2_unsupported' };
     if ((await readSourceStatisticsNativeContext()).contextId !== options.expectedContextId) {
       return { ok: false, errorCode: 'shared_reminder_context_changed' };
     }
-    if (getSharedBrowserActivityLease() !== options.payload.leaseId) return { ok: false, errorCode: 'SHARED_BROWSER_ACTIVITY_LEASE_CHANGED' };
+    if (readLease() !== options.payload.leaseId) return { ok: false, errorCode: 'SHARED_BROWSER_ACTIVITY_LEASE_CHANGED' };
     try {
       const payload = { protocolVersion: 3, channel: 'sharedQuota', requestId: createUuid(),
         messageType: 'reportBrowserActivity', extensionId: chrome.runtime.id,
         profileId: await getOrCreateProfileUuid(), sentAtMs: safeNow(), payload: options.payload };
+      if (options.restOnly && options.current && !options.current()) {
+        return { ok: false, errorCode: 'shared_reminder_context_changed' };
+      }
       const ack = await postToNativeHost(payload);
       const receipt = ack.browserActivityAck;
-      if (!hasSharedForcedUseRuntimeV2Capability() || getSharedBrowserActivityLease() !== options.payload.leaseId
+      if (readLease() !== options.payload.leaseId
         || ack.requestId !== payload.requestId
         || (await readSourceStatisticsNativeContext()).contextId !== options.expectedContextId) {
         return { ok: false, errorCode: 'shared_reminder_context_changed' };
@@ -1021,7 +1025,8 @@ async function performSend(options) {
       sharedNativeV3 = ack.supportedProtocols?.includes(3) === true;
       sharedNativeCapabilities = new Set(ack.capabilities || []);
       browserActivityLeaseId = sharedNativeV3 && (sharedNativeCapabilities.has('shared-browser-activity-v1')
-        || sharedNativeCapabilities.has('shared-forced-use-runtime-v2'))
+        || sharedNativeCapabilities.has('shared-forced-use-runtime-v2')
+        || sharedNativeCapabilities.has('daily-rest-reminder-v1'))
         && typeof ack.browserActivityLeaseId === 'string' && ack.browserActivityLeaseId.trim()
         && ack.browserActivityLeaseId.length <= 128 ? ack.browserActivityLeaseId : null;
       notifyBrowserActivityLease();
@@ -1375,6 +1380,11 @@ export function configureSharedQuotaNativeBridge({ enabled = false } = {}) {
   return { ok: true };
 }
 
+export function getDailyRestActivityLease() {
+  return sharedBridgeConfig.enabled && nativePort !== null && sharedNativeV3
+    && sharedNativeCapabilities.has('daily-rest-reminder-v1') ? browserActivityLeaseId : null;
+}
+
 export function getSharedBrowserActivityLease() {
   return hasSharedForcedUseRuntimeV2Capability() ? browserActivityLeaseId : null;
 }
@@ -1387,7 +1397,7 @@ export function readNativeHostDiagnosticState() {
   const connected = nativePort !== null;
   const known = connected && sharedNativeV3;
   const allowed = ['application-usage-seconds-read-v1', 'shared-web-source-reusable-v2', 'quota-buckets-read-v1',
-    'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2'];
+    'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2', 'daily-rest-reminder-v1'];
   return { connected, protocolVersion: known ? 3 : null,
     connectionGeneration: connected ? applicationConnectionGeneration : null,
     sourceStatisticsAttempt: lastSourceStatisticsAttempt ? { ...lastSourceStatisticsAttempt } : null,
@@ -1410,14 +1420,21 @@ export function observeSharedAccessPolicyCapability(observer) {
   try { Promise.resolve(observer(hasSharedAccessPolicyCapability())).catch(() => {}); } catch (_) {}
   return () => sharedPolicyObservers.delete(observer);
 }
-export async function reportSharedBrowserActivity(value) {
+export async function reportSharedBrowserActivity(value, { restOnly = false, current } = {}) {
   const checked = checkSharedActivityV2(value);
   if (!checked.ok) return Promise.resolve(checked);
-  if (getSharedBrowserActivityLease() !== checked.payload.leaseId) {
+  const fact = checked.payload;
+  if (restOnly && (fact.policyIdentity.stage !== 'shared' || fact.reasonCodes.length || fact.independentRoundId !== null
+      || fact.status !== 'inactive' && (fact.status !== 'active' || fact.quotaBucket !== 'rest' || !fact.presentationEligible))) {
+    return { ok: false, errorCode: 'INVALID_SHARED_BROWSER_ACTIVITY_V2' };
+  }
+  if ((restOnly ? getDailyRestActivityLease() : getSharedBrowserActivityLease()) !== fact.leaseId) {
     return Promise.resolve({ ok: false, errorCode: 'SHARED_BROWSER_ACTIVITY_LEASE_CHANGED' });
   }
-  const options = { type: 'browserActivity', payload: checked.payload,
-    expectedContextId: (await readSourceStatisticsNativeContext()).contextId };
+  const context = await readSourceStatisticsNativeContext();
+  if (!context.ok) return { ok: false, errorCode: 'shared_reminder_context_changed' };
+  const options = { type: 'browserActivity', restOnly, current, payload: checked.payload,
+    expectedContextId: context.contextId };
   if (!activeSendPromise) return startSend(options);
   if (queuedBrowserActivity) queuedBrowserActivity.resolve({ ok: true, skipped: true, reason: 'activity_superseded' });
   return new Promise(resolve => { queuedBrowserActivity = { options, resolve }; });

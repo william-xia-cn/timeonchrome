@@ -19,7 +19,7 @@ import { getCappedElapsedMs } from './runtime/time-boundary.js';
 import { drainUsageSettlementJournal, reconcileUsageLedger } from './core/usage-segments.js';
 import { getConfig, saveConfig, resetDailyLockedDomains, cleanOldStats, cleanOldSessions, DEFAULT_CONFIG, CONFIG_KEY, VISIT_SESSIONS_KEY, MIN_SESSION_DURATION, SESSION_KEY, LAST_RESET_DATE_KEY, SITE_CLASSIFICATION_REQUESTS_KEY, getDateKey, formatDate, extractDomain, getStatsRange, clearTemporaryCompositeDomainByTab, clearTemporaryCompositeDomainByTabDomainMismatch } from './infra/storage.js';
 import { runV1StorageMaintenance } from './infra/storage-maintenance.js';
-import { registerStoragePressureHandler } from './infra/storage-budget.js';
+import { budgetedLocalSet, registerStoragePressureHandler } from './infra/storage-budget.js';
 import { budgetedSessionSet, runSessionStorageMaintenance } from './infra/session-storage-budget.js';
 import { recordStreamGameProbe } from './infra/stream-game-probe.js';
 import { configureLocalGuardianStateProvider, notifyLocalGuardianBootstrapResult } from './infra/native-host-client.js';
@@ -51,7 +51,13 @@ import { readForcedUsePolicy } from './core/forced-use-policy.js';
 import { isSharedAccessRuntimeEnabled, isSharedAccessRuntimeV2Enabled, readSharedAccessRuntime } from './product/shared-access-runtime.js';
 import { requestSharedForcedUseConfirmation, ensureSharedForcedUseConfirmation, clearSharedForcedUseContext,
   configureSharedForcedUseCoordinatorV2, pollSharedForcedUseV2 } from './product/shared-forced-use-v2.js';
-import { hasSharedForcedUseRuntimeV2Capability } from './infra/native-host-client.js';
+import { hasSharedForcedUseRuntimeV2Capability, readNativeHostDiagnosticState, getDailyRestActivityLease,
+  reportSharedBrowserActivity } from './infra/native-host-client.js';
+import { createDailyRestReminder } from './product/daily-rest-reminder.js';
+import { nextBrowserActivitySequence, readBrowserRestActivity } from './product/shared-browser-activity.js';
+import { readNativeHostDeploymentMarker } from './core/deployment-mode.js';
+import { readQuotaReadModelV2 } from './core/quota-read-model-v2.js';
+import { createSharedAccessPolicyIdentityV2 } from './core/shared-contracts/1.58.0/shared-access.js';
 import { readSharedAccessPolicyV2Lkg } from './infra/shared-access-policy-reader.js';
 import { pollSharedAccessIntegration, initSharedAccessIntegration } from './product/shared-access-integration.js';
 import { registerSharedSyncDiagnosticsReader } from './infra/shared-sync-diagnostics.js';
@@ -106,7 +112,20 @@ const recordFallbackLog = typeof logFallbackEventBestEffort === 'function'
   ? logFallbackEventBestEffort
   : () => {};
 
+const dailyRest = createDailyRestReminder({
+  read: keys => chrome.storage.local.get(keys),
+  write: items => budgetedLocalSet(items, { source: 'daily_rest_notice', priority: 'derived' }),
+  monitor: isMonitoringEnabled, nativeMarker: readNativeHostDeploymentMarker,
+  nativeConnected: () => readNativeHostDiagnosticState().connected, shared: isSharedAccessRuntimeEnabled,
+  readUsage: readQuotaReadModelV2, sample: readBrowserRestActivity, readRound: () => forcedUsePrompt.readIndependentRound(),
+  send: (id, payload) => chrome.tabs.sendMessage(id, payload, { frameId: 0 }),
+  readPolicy: readSharedAccessPolicyV2Lkg, policyIdentity: createSharedAccessPolicyIdentityV2,
+  dailyLease: getDailyRestActivityLease, report: reportSharedBrowserActivity, nextSequence: nextBrowserActivitySequence,
+});
+chrome.storage.onChanged.addListener(dailyRest.onChanged);
+
 const forcedUsePrompt = createForcedUsePromptRuntime({
+  onVisible: dailyRest.onVisible,
   api: chrome,
   diagnostic: recordAccessDiagnostic,
   storage: { get: key => chrome.storage.session.get(key),
@@ -297,6 +316,7 @@ async function bootstrapServiceWorker(reason) {
     downtimeEnforcement.start().catch(() => {});
     initSharedAccessIntegration({ onExecutionChanged: suspendLegacyRestUsageReminder,
       v2: { available: hasSharedForcedUseRuntimeV2Capability, policy: readSharedAccessPolicyV2Lkg,
+        pollDailyActivity: dailyRest.pollActivity,
         configure: options => configureSharedForcedUseCoordinatorV2({ ...options,
           readRound: forcedUsePrompt.readIndependentRound, retireRound: forcedUsePrompt.retireIndependentRound,
           resumeIndependent: forcedUsePrompt.resumeIndependent, readModel: readSharedAccessRuntime,
@@ -1323,6 +1343,7 @@ async function reevaluateTabById(tabId, options = {}) {
   if (!result.blocked && targetUrl !== tab.url) {
     await chrome.tabs.update(tabId, { url: targetUrl }).catch(() => {});
   }
+  return result;
 }
 
 async function reevaluateFocusedWindowActiveTab(windowId) {
@@ -1466,7 +1487,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (result?.modeChange?.changed) {
       scheduleModeBoundaryDrain('quotaCheckModeSwitch');
     }
-    await evaluateRestUsageReminder({ reason: 'quota_check' }).catch((err) => {
+    const priorReminder = await evaluateRestUsageReminder({ reason: 'quota_check' }).catch((err) => {
       recordFallbackLog({
         level: 'warning',
         category: 'access',
@@ -1492,11 +1513,16 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
           return [];
         });
         if (tabs?.[0]?.id != null) {
-          await reevaluateTabById(tabs[0].id, { source: 'forced_use_periodic_review', auditId: reviewAuditId })
+          const review = await reevaluateTabById(tabs[0].id, { source: 'forced_use_periodic_review', auditId: reviewAuditId })
             .catch(() => reviewLog('review_failed', { tabId: tabs[0].id, ok: false }));
+          if (review?.ok === true && !review.blocked) await dailyRest.tick();
         } else if (!queryFailed) reviewLog('no_active_tab');
       } else if (!queryFailed) reviewLog('no_focused_window', { foreground: false });
-    } else reviewLog(isSharedAccessRuntimeEnabled() ? 'shared_runtime_owner' : 'legacy_policy');
+    } else {
+      reviewLog(isSharedAccessRuntimeEnabled() ? 'shared_runtime_owner' : 'legacy_policy');
+      if (!isSharedAccessRuntimeEnabled() && priorReminder?.ok && !priorReminder.pending && !priorReminder.prompted
+          && !priorReminder.deliveryPending) await dailyRest.tick();
+    }
     } catch (error) {
       reviewLog('quota_check_failed', { ok: false });
       throw error;

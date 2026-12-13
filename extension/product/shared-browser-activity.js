@@ -46,10 +46,14 @@ export function readBrowserActiveActivity(options = {}) {
   return readBrowserRestActivity({ ...options, quotaBuckets: ['study', 'composite', 'rest', 'other'] });
 }
 
+// One sequence across policy changes and both producers on this Native connection.
+let activitySequence = 0;
+export function nextBrowserActivitySequence() { return ++activitySequence; }
+
 export function createSharedBrowserActivityV2({ enabled = false, sample = readBrowserActiveActivity,
   readContext, readRound, retireRound, resumeIndependent, send = reportSharedBrowserActivity,
   onOwnershipChanged = async () => {}, uuid = () => crypto.randomUUID(), now = () => performance.now() } = {}) {
-  let leaseId = null, sequence = 0, activityId = null, key = null;
+  let leaseId = null, activityId = null, key = null;
   let generation = 0, busy = false, owned = false;
   let acknowledgedAt = null;
   async function release() {
@@ -78,7 +82,7 @@ export function createSharedBrowserActivityV2({ enabled = false, sample = readBr
       }
       const pending = context.pendingEntry === true;
       const active = fact.active === true && !pending;
-      const payload = { schemaVersion: 2, leaseId: lease, activityId, sequence: ++sequence,
+      const payload = { schemaVersion: 2, leaseId: lease, activityId, sequence: nextBrowserActivitySequence(),
         status: pending ? 'pending-entry' : active ? 'active' : 'inactive',
         quotaBucket: pending ? context.quotaBucket : active ? fact.quotaBucket : null,
         presentationEligible: pending ? context.presentationEligible === true : active && fact.presentationEligible === true,
@@ -103,7 +107,7 @@ export function createSharedBrowserActivityV2({ enabled = false, sample = readBr
     async setLease(value) {
       const next = typeof value === 'string' && value ? value : null;
       if (next === leaseId) return;
-      generation++; leaseId = next; sequence = 0; activityId = null; key = null;
+      generation++; leaseId = next; activityId = null; key = null;
       await release();
     },
     async invalidate() { generation++; await release(); },
