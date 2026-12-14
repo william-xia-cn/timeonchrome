@@ -190,3 +190,68 @@ it('旧投影接收退出但当前扫描身份和配置仍独立可用',async()=
  const empty=await readApplicationIdentityUsage(env.RUNTIME_DB,f.machine.accountId,f.childId,start,now);
  expect(empty.applications).toEqual([]);expect(empty.instances).toEqual([]);
 });
+
+async function exactBlockFixture() {
+ const f=await fixture('macos'),db=env.RUNTIME_DB;
+ const {accountId,machineId}=f.machine;
+ const token=randomToken('');
+ await db.prepare(`INSERT INTO runtime_browser_sessions_v1
+  (token_hash,account_id,children_json,created_at_ms,expires_at_ms,revoked_at_ms,last_used_at_ms)
+  VALUES(?1,?2,?3,0,?4,NULL,0)`).bind(await sha256Hex(token),accountId,JSON.stringify([{id:f.childId,name:'child'}]),now+60000).run();
+ await db.prepare(`INSERT INTO runtime_machine_users_v2
+  (machine_id,local_user_id,display_name,first_seen_at_ms,last_seen_at_ms) VALUES(?1,?2,'user',0,0)`).bind(machineId,f.localUserId).run();
+ const old=await getAppPolicy(db,accountId,f.childId);
+ const previous={platform:'windows',runtimeIdentity:'prior',displayName:'prior',classification:'study'};
+ const current={classifications:[previous],quotas:old.quotas,
+  timeWindows:Object.fromEntries(Object.entries(old.timeWindows).reverse()),
+  resolvedApplications:[{...previous,runtimeIdentity:'component',classification:'composite'}],
+  weekReclassification:{fromMs:0,toMs:604800000,applications:[previous]},
+  applicationKnowledge:{schemaVersion:2,version:9,products:[],rules:[],bindings:[]},
+  nativeApplications:[{target:{machineId,nativeId:'existing'},classification:'blocked',specialApplication:false,dailyQuotaMinutes:30}]};
+ const payload=JSON.stringify(current);
+ await db.prepare(`INSERT INTO runtime_child_app_policy_versions_v1
+  (account_id,child_id,version,payload_json,payload_hash,effective_at_ms,created_at_ms)
+  VALUES(?1,?2,1,?3,?4,0,0)`).bind(accountId,f.childId,payload,await sha256Hex(payload)).run();
+ const entries=['a','b','c'].map(d=>({platform:'macos',runtimeIdentity:'macos:'+d.repeat(64),displayName:'Same',classification:'blocked'}));
+ for(const [i,entry] of entries.entries()){
+  const binaryHash=(i===2?'e':'d').repeat(64);
+  const evidence={...entry,values:{binaryHash},verifiedFields:['binaryHash'],discovery:{role:'application'}};
+  await db.prepare(`INSERT INTO runtime_application_inventory_v1
+   (machine_id,local_user_id,platform,runtime_identity,display_name,evidence_json,status,first_seen_at_ms,last_seen_at_ms)
+   VALUES(?1,?2,'macos',?3,'Same',?4,'runtimeObserved',0,0)`).bind(machineId,f.localUserId,entry.runtimeIdentity,JSON.stringify(evidence)).run();
+  if(i===1)continue;
+  await db.prepare(`INSERT INTO runtime_program_instances_v1(machine_id,instance_id,descriptor_json,evidence_revision,evidence_json,evidence_hash,updated_at_ms)
+   VALUES(?1,?2,'{}',1,?3,'hash',0)`).bind(machineId,binaryHash,JSON.stringify({verified:{binaryHash}})).run();
+  await db.prepare('INSERT INTO runtime_program_instance_scopes_v1 VALUES(?1,?2,?3,?4,1)')
+   .bind(f.childId,machineId,binaryHash,f.localUserId).run();
+ }
+ const body={classifications:[previous,...entries.slice(0,2)],quotas:old.quotas,timeWindows:old.timeWindows};
+ const put=(value:unknown=body,child=f.childId)=>routeV2(new Request('https://runtime.test/v2/module/app-policy?childId='+child,
+  {method:'PUT',headers:{authorization:'RuntimeSession '+token,'content-type':'application/json','If-Match':appPolicyEtag(1)},body:JSON.stringify(value)}),env,now);
+ return {f,db,entries,current,body,put,accountId,machineId};
+}
+it('精确黑名单只追加已核验的同一文件身份，保留非目标字段并通过机器策略下发',async()=>{
+ const {put,db,f,accountId,current,body}=await exactBlockFixture();
+ const response=await put();
+ expect(response?.status).toBe(200);
+ expect(response?.headers.get('etag')).toBe(appPolicyEtag(2));
+ const saved=await getAppPolicy(db,accountId,f.childId);
+ expect(saved).toEqual({...current,version:2,effectiveAtMs:now,classifications:body.classifications});
+ expect(JSON.stringify(saved.timeWindows)).toBe(JSON.stringify(current.timeWindows));
+ const machine=await f.api('/v2/machines/policy');
+ expect(await machine!.json()).toMatchObject({appPolicies:[{childId:f.childId,policy:{version:2,classifications:body.classifications}}]});
+ await expect(put()).rejects.toMatchObject({code:'APP_POLICY_CONFLICT'});
+});
+it('同名异文件、其他孩子、时段与配额变更、过期分配均不能提交局部规则',async()=>{
+ const {put,db,body,entries,accountId,machineId,f}=await exactBlockFixture();
+ await expect(put({...body,classifications:[...body.classifications,entries[2]]})).rejects.toMatchObject({code:'APP_POLICY_BLOCK_SCOPE_CONFLICT'});
+ await expect(put(body,crypto.randomUUID())).rejects.toMatchObject({code:'CHILD_NOT_FOUND'});
+ const changed=structuredClone(body);
+ changed.timeWindows.monday.study=[{start:'08:00',end:'09:00'}];
+ await expect(put(changed)).rejects.toMatchObject({code:'SHARED_ACCESS_CONFIG_OWNED_BY_GUARDIAN'});
+ await expect(put({...body,quotas:{...body.quotas,weeklyRestrictedEntertainmentMinutes:23}}))
+  .rejects.toMatchObject({code:'SHARED_ACCESS_CONFIG_OWNED_BY_GUARDIAN'});
+ await db.prepare(`INSERT INTO runtime_user_assignments_v2 VALUES(?1,?2,2,?3,1,'override',0,0)`).bind(machineId,f.localUserId,'another').run();
+ await expect(put()).rejects.toMatchObject({code:'APP_POLICY_BLOCK_SCOPE_CONFLICT'});
+ expect((await getAppPolicy(db,accountId,f.childId)).version).toBe(1);
+});

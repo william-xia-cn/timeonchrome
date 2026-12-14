@@ -426,6 +426,55 @@ export async function putNativeApplicationChanges(
   }, nowMs, quotaOnly);
 }
 
+// A pure addition of exact Mac blocks is not a request to rebuild product
+// associations, default classifications or earlier weekly corrections.
+function exactMacBlockAdditions(current: AppPolicyDocument, update: AppPolicyUpdate) {
+  if (update.nativeApplications !== undefined || update.classifications.length <= current.classifications.length
+    || canonicalUsageAccountJson(update.quotas) !== canonicalUsageAccountJson(current.quotas)) return [];
+  const key = (entry: AppPolicyClassification) => entry.platform + '\n' + entry.runtimeIdentity;
+  const incoming = new Map(update.classifications.map(entry => [key(entry), entry]));
+  for (const entry of current.classifications) {
+    const next = incoming.get(key(entry));
+    if (!next || next.classification !== entry.classification || next.displayName !== entry.displayName) return [];
+    incoming.delete(key(entry));
+  }
+  const additions = [...incoming.values()];
+  return additions.every(item => item.platform === 'macos' && item.classification === 'blocked'
+    && /^macos:[0-9a-f]{64}$/.test(item.runtimeIdentity)) ? additions : [];
+}
+
+async function verifyObservedMacBlocks(database: D1Database, accountId: string, childId: string,
+  additions: AppPolicyClassification[]) {
+  // The submitted identity must be observed under the current protected assignment.
+  // Match verified file evidence, never display names or an entire product.
+  const rows = await database.prepare(`
+    SELECT DISTINCT i.runtime_identity, t.machine_id, t.instance_id,
+      json_extract(t.evidence_json,'$.verified.binaryHash') AS file_hash
+    FROM runtime_application_inventory_v1 i
+    JOIN runtime_machines_v2 m ON m.id=i.machine_id
+    JOIN runtime_user_assignments_v2 a ON a.machine_id=i.machine_id AND a.local_user_id=i.local_user_id
+    JOIN runtime_program_instance_scopes_v1 s ON s.child_id=a.child_id AND s.machine_id=a.machine_id
+      AND s.local_user_id=a.local_user_id AND s.assignment_version=a.assignment_version
+    JOIN runtime_program_instances_v1 t ON t.machine_id=s.machine_id AND t.instance_id=s.instance_id
+    WHERE m.account_id=?1 AND a.child_id=?2 AND a.protected=1 AND m.revoked_at_ms IS NULL
+      AND a.assignment_version=(SELECT MAX(b.assignment_version) FROM runtime_user_assignments_v2 b
+        WHERE b.machine_id=a.machine_id AND b.local_user_id=a.local_user_id)
+      AND m.platform='macos' AND i.platform='macos' AND i.status='runtimeObserved'
+      AND i.runtime_identity IN (SELECT value FROM json_each(?3))
+      AND json_extract(i.evidence_json,'$.discovery.role')='application'
+      AND EXISTS(SELECT 1 FROM json_each(i.evidence_json,'$.verifiedFields') WHERE value='binaryHash')
+      AND json_extract(i.evidence_json,'$.values.binaryHash')=json_extract(t.evidence_json,'$.verified.binaryHash')
+    LIMIT 5001`).bind(accountId, childId, JSON.stringify(additions.map(item => item.runtimeIdentity)))
+    .all<{runtime_identity:string; machine_id:string; instance_id:string; file_hash:string}>();
+  const first = rows.results[0];
+  if (!first || !/^[a-f0-9]{64}$/i.test(first.file_hash) || rows.results.length !== additions.length
+    || new Set(rows.results.map(row => row.runtime_identity)).size !== additions.length
+    || rows.results.some(row => row.machine_id !== first.machine_id || row.instance_id !== first.instance_id
+      || row.file_hash !== first.file_hash)) {
+    throw new HttpError(409, 'APP_POLICY_BLOCK_SCOPE_CONFLICT', '无法确认同一文件的当前受保护运行身份。');
+  }
+}
+
 export async function putAppPolicy(
   database: D1Database,
   accountId: string,
@@ -462,9 +511,11 @@ export async function putAppPolicy(
     if(update.nativeApplications.some(entry=>!known.has(JSON.stringify([entry.target.machineId,entry.target.nativeId]))))
       throw new HttpError(403,'NATIVE_APPLICATION_TARGET_NOT_FOUND','应用不属于当前孩子。');
   }
+  const additions = exactMacBlockAdditions(current, update);
+  const windowsDiffer = update.timeWindows !== undefined && JSON.stringify(update.timeWindows) !== JSON.stringify(current.timeWindows);
   if (quotaCategories.some((category) => update.quotas.dailyCategoryMinutes[category] !== current.quotas.dailyCategoryMinutes[category])
     || update.quotas.weeklyRestrictedEntertainmentMinutes !== current.quotas.weeklyRestrictedEntertainmentMinutes
-    || (update.timeWindows !== undefined && JSON.stringify(update.timeWindows) !== JSON.stringify(current.timeWindows))) {
+    || (windowsDiffer && (!additions.length || canonicalUsageAccountJson(update.timeWindows) !== canonicalUsageAccountJson(current.timeWindows)))) {
     throw new HttpError(409, 'SHARED_ACCESS_CONFIG_OWNED_BY_GUARDIAN',
       '公共时间配额和时间段由主控制台统一管理，请从访问管理修改。');
   }
@@ -474,7 +525,13 @@ export async function putAppPolicy(
     &&canonicalUsageAccountJson(update.quotas)===canonicalUsageAccountJson(current.quotas)
     &&(update.timeWindows===undefined||canonicalUsageAccountJson(update.timeWindows)===canonicalUsageAccountJson(current.timeWindows));
   let completeUpdate:Omit<AppPolicyDocument,'version'|'effectiveAtMs'>;
-  if(nativeOnly)completeUpdate=normalizeStoredPolicy({...current,nativeApplications:update.nativeApplications});
+  if (additions.length) {
+    if (current.programInstanceExecutionPolicy) {
+      throw new HttpError(409, 'APP_POLICY_EXECUTION_CONFLICT', '当前孩子使用程序实例执行策略，不能用旧运行身份覆盖。');
+    }
+    await verifyObservedMacBlocks(database, accountId, childId, additions);
+    completeUpdate = normalizeStoredPolicy({ ...current, classifications: [...current.classifications, ...additions] });
+  } else if(nativeOnly)completeUpdate=normalizeStoredPolicy({...current,nativeApplications:update.nativeApplications});
   else {
   const inventory = await listApplicationInventory(database, accountId);
   const knowledge = effectiveApplicationKnowledge(current.applicationKnowledge ?? {
