@@ -12,15 +12,17 @@
     return placeholder + Object.entries(labels).filter(([key])=>key!=='unclassified')
       .map(([key,label])=>`<option value="${key}"${classification===key?' selected':''}>${label}</option>`).join('');
   }
-  function nativeApplicationsHTML(items,configurations=[]){
+  function nativeApplicationsHTML(items,configurations=[],readControl){
     const cards=items.map((item,index)=>{
       const selected=configurations.find(c=>c.target.machineId===item.target.machineId&&c.target.nativeId===item.target.nativeId)
         ||{classification:'',specialApplication:false,dailyQuotaMinutes:null};
       const name=item.presentations[0]?.name||item.target.nativeId;
+      const status=readControl?.(item,selected);
+      const control=status?`<div class="native-control"><b>${escapeHtml(status.heading)}</b>${status.accounts>1?`<span>${status.accounts} 个受保护账户</span>`:''}${status.items.map(s=>`<span class="native-control-result" data-tone="${escapeHtml(s.tone)}">${escapeHtml(s.label)}</span>`).join('')}</div>`:'';
       const sources=[...new Set(item.presentations.map(p=>p.origin==='scan'?'安装扫描':p.status==='identified'?'运行识别':'运行动态识别'))].join(' / ');
-      return `<article class="record-card product-record" data-native-object="${index}"><div><strong>${escapeHtml(name)}</strong><p>${escapeHtml(sources)} · ${escapeHtml(item.target.machineId.slice(0,12))}</p><small>${escapeHtml(item.target.nativeId)}</small><p>本机应用身份；信息来源不影响分类配置。实际限制能力以终端状态为准。</p></div><div class="record-actions"><label>分类<select data-native-class="${index}">${explicitClassificationOptions(selected.classification)}</select></label><label><input type="checkbox" data-native-special="${index}"${selected.specialApplication?' checked':''}>特殊应用容器</label><button type="button" data-native-save="${index}">保存应用配置</button></div></article>`;
+      return `<article class="record-card product-record" data-native-object="${index}"><div><strong>${escapeHtml(name)}</strong><p>${escapeHtml(sources)} · ${escapeHtml(item.target.machineId.slice(0,12))}</p><small>${escapeHtml(item.target.nativeId)}</small>${control||'<p>本机应用身份；信息来源不影响分类配置。实际限制能力以终端状态为准。</p>'}</div><div class="record-actions"><label>分类<select data-native-class="${index}">${explicitClassificationOptions(selected.classification)}</select></label><label><input type="checkbox" data-native-special="${index}"${selected.specialApplication?' checked':''}>特殊应用容器</label><button type="button" data-native-save="${index}">保存应用配置</button></div></article>`;
     }).join('')||'<p class="empty">当前栏目没有本机应用对象。</p>';
-    return '<p>本批分类与特殊容器设置用于统计；新身份的黑名单和单应用日限目前仅保存，尚未接入限制执行。既有封锁保持。</p>'+cards;
+    return '<p>黑名单按应用身份关联。保存后请查看各账户的终端报告，原有封锁保持。</p>'+cards;
   }
   function nativeIdentificationHTML(value){
     const esc=escapeHtml;

@@ -6,6 +6,8 @@ import {receiveProgramInstallationLinks,programInstallationStorageReady} from '.
 import {PROGRAM_INSTALLATION_LINK_CAPABILITY} from '@timeonchrome/app-runtime-contracts/classification';
 import { listChildProgramInstances, readProgramInstanceCatalog, previewProgramInstanceCatalog, saveProgramInstanceCatalog,readChildProgramDirectory } from './programInstances';
 import { routeApplicationAccounts } from './applicationAccounts';
+import {receiveBlockStatus,readBlockStatus,validateBlockStatus} from './applicationBlockStatus';
+import {APPLICATION_BLOCK_CONTROL_CAPABILITY} from '@timeonchrome/app-runtime-contracts';
 import {receiveProgramPolicyStatus,readProgramPolicyStatus} from './programPolicyStatus';
 import { registerProgramInstances, readProgramInstanceMappings, programInstanceStorageReady, PROGRAM_INSTANCE_REGISTRATION_CAPABILITY, matchRegisteredProgramInstances, readChildProgramIdentityProjection, readProgramInstanceProjectionContext } from './programInstances';
 import { computerUsageReadPage } from '@timeonchrome/app-runtime-contracts/computer-usage';
@@ -269,7 +271,7 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
     }
     if(url.pathname==='/v2/module/applications') {
       if(request.method!=='GET')return methodNotAllowed('GET');
-      return jsonResponse(await readNativeApplicationObjects(env.RUNTIME_DB,claims.account_id,requireChild(),Number(url.searchParams.get('offset')||0)));
+      return jsonResponse(await readNativeApplicationObjects(env.RUNTIME_DB,claims.account_id,requireChild(),Number(url.searchParams.get('offset')||0),nowMs));
     }
     if (url.pathname === '/v2/module/app-policy') {
       const childId = requireChild();
@@ -516,7 +518,12 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
       if(result){
         const reports=await readProgramPolicyStatus(env.RUNTIME_DB,claims.account_id,decodeURIComponent(usersMatch[1]!),nowMs)
           .catch(()=>{console.warn('PROGRAM_POLICY_STATUS_READ_UNAVAILABLE');return [];});
+        const machineId=decodeURIComponent(usersMatch[1]!);
+        const control=await readBlockStatus(env.RUNTIME_DB,claims.account_id,[machineId],nowMs)
+          .then(values=>values.get(machineId)).catch(()=>{console.warn('APPLICATION_CONTROL_UNAVAILABLE');return undefined;});
         result.users=result.users.map(user=>isRecord(user)?{...user,
+          nativeApplicationControl:user.protected===true&&control?.get(String(user.localUserId))?.assignmentVersion===user.assignmentVersion
+            ?control?.get(String(user.localUserId))??null:null,
           programInstancePolicy:reports.find(report=>report.localUserId===user.localUserId)??null}:user);
       }
       return result ? jsonResponse(result) : errorResponse(404, 'MACHINE_NOT_FOUND', 'Machine was not found.');
@@ -750,8 +757,11 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
   }
   if (url.pathname === '/v2/machines/heartbeat') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
-    const body = await readJsonBody(request, 16_384);
+    const body = await readJsonBody(request, 1_048_576);
     if (!isRecord(body)) throw new HttpError(400, 'INVALID_REQUEST', 'Heartbeat is invalid.');
+    const {nativeApplicationControl,...baseHeartbeat}=body;
+    if(new TextEncoder().encode(JSON.stringify(baseHeartbeat)).length>16_384)
+      throw new HttpError(413,'BODY_TOO_LARGE','Heartbeat base is too large.');
     for (const field of ['serviceVersion', 'architecture'] as const) {
       if (typeof body[field] !== 'string' || body[field].length < 1 || body[field].length > 128) {
         throw new HttpError(400, 'INVALID_REQUEST', `${field} is invalid.`);
@@ -768,14 +778,30 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
         || item.length < 1 || item.length > 64))) {
       throw new HttpError(400, 'INVALID_REQUEST', 'Heartbeat capabilities are invalid.');
     }
+    const snapshot=nativeApplicationControl===undefined?undefined:validateBlockStatus(nativeApplicationControl);
+    if(snapshot&&(!Array.isArray(body.capabilities)||!body.capabilities.includes(APPLICATION_BLOCK_CONTROL_CAPABILITY)))
+      throw new HttpError(400,'APPLICATION_CONTROL_NOT_NEGOTIATED','Missing capability.');
     if(body.programInstancePolicy!==undefined)await receiveProgramPolicyStatus(env.RUNTIME_DB,machine,body.programInstancePolicy,nowMs);
+    let blockReceipt: {nativeApplicationControlAccepted?:boolean;nativeApplicationControlError?:string}={};
+    if(snapshot) {
+      try {
+        await receiveBlockStatus(env.RUNTIME_DB,machine,snapshot,nowMs);
+        blockReceipt={nativeApplicationControlAccepted:true};
+      } catch(error) {
+        // 策略刚保存时终端可能仍持有上版。丢弃过时报告，保留心跳和后续策略轮询。
+        if(error instanceof HttpError&&error.status!==409&&error.status!==503)throw error;
+        blockReceipt={nativeApplicationControlAccepted:false,
+          nativeApplicationControlError:error instanceof HttpError?error.code:'APPLICATION_BLOCK_STATUS_UNAVAILABLE'};
+        if(!(error instanceof HttpError))console.warn('APPLICATION_BLOCK_STATUS_UNAVAILABLE');
+      }
+    }
     await recordMachineHeartbeat(env.RUNTIME_DB, machine, {
       serviceVersion: String(body.serviceVersion), osVersion: version.osVersion,
       architecture: String(body.architecture), tamperCount: Number(body.tamperCount),
       policyState: body.policyState as 'pending' | 'cached' | 'applied' | 'failed' | 'offline',
       capabilities: Array.isArray(body.capabilities) ? body.capabilities as string[] : [],
     }, nowMs);
-    return jsonResponse({ success: true, nextHeartbeatSeconds: 300, policyPollSeconds: 60 });
+    return jsonResponse({ success: true, nextHeartbeatSeconds: 300, policyPollSeconds: 60,...blockReceipt });
   }
   if (url.pathname === '/v2/segments:upload') {
     if (request.method !== 'POST') return methodNotAllowed('POST');

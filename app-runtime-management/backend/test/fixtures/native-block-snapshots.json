@@ -1,0 +1,75 @@
+[
+  {
+    "serviceVersion": "1.0.0.0",
+    "windowsVersion": "Microsoft Windows NT 10.0.26300.0",
+    "architecture": "x64",
+    "tamperCount": 0,
+    "policyState": "applied",
+    "capabilities": [
+      "shared-access-policy-v2",
+      "native-application-control-status-v1",
+      "native-application-control-v2",
+      "quota-buckets-read-v1",
+      "application-other-v1"
+    ],
+    "nativeApplicationControl": {
+      "schemaVersion": 3,
+      "sequence": 3,
+      "users": [
+        {
+          "localUserId": "windows-user-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "assignmentVersion": 1,
+          "configurationVersion": 1,
+          "items": [
+            {
+              "nativeId": "native-app",
+              "state": "terminated",
+              "resultId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }
+          ]
+        },
+        {
+          "localUserId": "windows-user-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "assignmentVersion": 2,
+          "configurationVersion": 0,
+          "items": []
+        }
+      ]
+    }
+  },
+  {
+    "serviceVersion": "1.0.0.0",
+    "osVersion": "Microsoft Windows NT 10.0.26300.0",
+    "architecture": "x64",
+    "tamperCount": 0,
+    "policyState": "pending",
+    "capabilities": [
+      "native-application-control-v2",
+      "shared-access-policy-v2"
+    ],
+    "nativeApplicationControl": {
+      "schemaVersion": 3,
+      "sequence": 1,
+      "users": [
+        {
+          "localUserId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "assignmentVersion": 1,
+          "configurationVersion": 1,
+          "items": [
+            {
+              "nativeId": "macos:5029fdf4f28f2dd0fc0aedb37a786c7745521a952b3d4ca4060146bb552ec3cb",
+              "state": "unlinked",
+              "resultId": null
+            }
+          ]
+        },
+        {
+          "localUserId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "assignmentVersion": 2,
+          "configurationVersion": 0,
+          "items": []
+        }
+      ]
+    }
+  }
+]

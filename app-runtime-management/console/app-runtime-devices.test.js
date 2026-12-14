@@ -46,6 +46,35 @@ async function main() {
       latestResult:{outcome,configurationVersion:6}}},1001),new RegExp(label+'.*动作配置 v6'));
   assert.match(devices.programPolicyStatus({...native,programInstancePolicy:{...native.programInstancePolicy,currentState:'pending'}},1001),/未确认/);
   assert.match(source,/AppRuntimeDevices\.programPolicyStatus\(user\)/);
+  // 黑名单与机器同步、旧目录动作分开；终端报告按当前分配和配置核对。
+  const now=700000, report={assignmentVersion:3,configurationVersion:8,receivedAtMs:now,currentState:'reported'};
+  const item={state:'terminated',nativeId:'editor',resultId:'1'.repeat(32)};
+  const target={...adoption,childId:'sample',nativeApplicationControl:{...report,items:[item]}};
+  const texts=(user,minimum)=>devices.nativeControlDetails(user,minimum,now).map(line=>line.label).join(' ');
+  assert.match(texts(target,8),/应用黑名单 v8.*editor · 已确认关闭/);
+  assert.match(texts(target,9),/待采用/);
+  assert.match(texts({...target,assignmentVersion:5}),/报告已过期/);
+  assert.equal(texts({...target,protected:false}),'');
+  assert.doesNotMatch(texts({...target,nativeApplicationControl:{...report,items:[{...item,resultId:null}]}}),/已确认关闭/);
+  assert.match(texts({...target,nativeApplicationControl:null,policyState:'applied'}),/未报告/);
+  const summary=(users,classification='blocked',policyVersion=8,removed=false)=>
+    devices.nativeControlSummary({control:{users,policyVersion}},{classification},8,now,removed);
+  const result=(state,change={})=>({...report,state,...change});
+  for(const [state,label] of Object.entries({unlinked:'尚未关联',conflict:'关联冲突',ready:'等待运行',
+    failed:'关闭失败',exit_unconfirmed:'退出未确认',terminated:'已确认关闭'}))
+    assert.match(summary([result(state)]).items[0].label,new RegExp(label));
+  const mixed=summary([result('terminated'),result(null,{receivedAtMs:null,currentState:'unknown'}),result('ready')]);
+  assert.equal(mixed.accounts,3);
+  assert.deepEqual(mixed.items.map(i=>i.label),['已确认关闭 × 1','未报告 × 1','已关联，等待运行 × 1']);
+  assert.match(summary([result('terminated',{receivedAtMs:now-600001})]).items[0].label,/过期/);
+  assert.match(summary([result('terminated',{receivedAtMs:now+1})]).items[0].label,/过期/);
+  for(const change of [{configurationVersion:7},{currentState:'unknown'},{currentState:'pending'},{assignmentVersion:0}])
+    assert.doesNotMatch(summary([result('terminated',change)]).items[0].label,/已确认关闭/);
+  assert.match(summary([result('terminated')],'blocked',7).items[0].label,/待采用/);
+  assert.match(summary([]).items[0].label,/暂无/);
+  assert.match(summary([result('revoked')],'other').items[0].label,/已撤销/);
+  assert.doesNotMatch(summary([result('revoked')]).items[0].label,/已撤销/);
+  assert.doesNotMatch(summary([result('terminated')],'other',8,true).items[0].label,/已确认关闭/);
   assert.equal(devices.releasePath('macos'), null);
   assert.throws(() => devices.pairingName('linux'));
   const calls = [];

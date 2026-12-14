@@ -6,6 +6,25 @@
   const ownerDocument=root.ownerDocument||document;
   let disposed=false;
   let registrationGeneration=0;
+  const savedVersions=new Map(),removedBlocks=new Set();
+  let nativeGeneration=0,loadGeneration=0;
+  const contextChanged=()=>Object.assign(new Error('组件上下文已变化'),{code:'COMPONENT_CONTEXT_CHANGED'});
+  async function reloadAssignment(machineId) {
+    const generation=registrationGeneration;
+    // 保存成功后立即丢弃分配前的回执；即便刷新失败，也不能拿旧账户的结果解释新分配。
+    state.users.delete(machineId);
+    state.machineUserErrors.set(machineId,'MACHINE_USERS_UNAVAILABLE');
+    await load();
+    if(live()&&generation===registrationGeneration&&state.view==='devices')openDrawer(machineId);
+  }
+  const blockKey=(target,childId=state.childId)=>JSON.stringify([childId,target.machineId,target.nativeId]);
+  function readNativeControl(item,selected){
+    return AppRuntimeDevices.nativeControlSummary(item,selected,state.policy.version,Date.now(),removedBlocks.has(blockKey(item.target)));
+  }
+  function accountControl(user) {
+    const lines=AppRuntimeDevices.nativeControlDetails(user,savedVersions.get(user.childId));
+    return lines.length?`<span class="native-control">${lines.map(line=>`<span class="native-control-result" data-tone="${line.tone}">${escape(line.label)}</span>`).join('')}</span>`:'';
+  }
   const pendingRegistrations=new Set();
   const listeners=[];
   const listen=(target,type,handler)=>{target.addEventListener(type,handler);listeners.push([target,type,handler]);};
@@ -377,7 +396,7 @@
       $('#app-directory-title').textContent=choices.find(([key])=>key===state.appCategory)?.[1]||'应用管理';
       $('#app-directory-subtitle').textContent='本机应用身份就是管理对象；与应用统计采用相同身份，不等待旧产品目录确认。';
       $('#inventory-status').textContent='扫描与运行发现统一登记。分类保存不代表终端已执行；原有产品与Firefox配置保持。';
-      $('#managed-app-list').innerHTML=AppRuntimeKnowledge.nativeApplicationsHTML(state.nativeVisible,state.policy.nativeApplications||[]);
+      $('#managed-app-list').innerHTML=AppRuntimeKnowledge.nativeApplicationsHTML(state.nativeVisible,state.policy.nativeApplications||[],readNativeControl);
       $('#game-app-list').textContent='应用类型未由本机声明，不按名称猜分组。';
       $('#ordinary-app-count').textContent=`${state.nativeVisible.length} 个`;
       $('#game-app-count').textContent='未区分';$('#system-tool-count').textContent='未区分';
@@ -519,15 +538,39 @@
     }).join('')||'<p class="empty">当前范围没有可显示的应用身份。</p>';
   }
   async function saveNativeChange(change) {
+    const childId=state.childId,view=state.view,generation=++nativeGeneration;
+    const key=blockKey(change.target,childId);
+    const success=()=>showSuccess(change.classification==='blocked'?'黑名单已保存，关闭结果以终端报告为准。':
+      !change.classification?'单应用日限额已保存；不代表终端已执行。':
+      removedBlocks.has(key)?'移出黑名单的设置已保存，撤销结果以终端报告为准。':'应用分类和特殊应用设置已保存，终端状态请查看应用报告。');
+    const current=()=>live()&&generation===nativeGeneration&&childId===state.childId&&view===state.view;
     if(mock){
       const entries=state.policy.nativeApplications||[];
       const same=c=>c.target.machineId===change.target.machineId&&c.target.nativeId===change.target.nativeId;
       state.policy.nativeApplications=[...entries.filter(c=>!same(c)),{classification:'unclassified',specialApplication:false,dailyQuotaMinutes:null,...entries.find(same),...change}];
-      renderAll();return;
+      renderAll();success();return;
     }
-    await runtime(`/v2/module/app-policy?childId=${encodeURIComponent(state.childId)}`,{method:'PUT',headers:{'If-Match':state.policyEtag},
-      body:JSON.stringify({nativeApplicationChanges:[change]})});
-    await load();
+    const prior=state.policy.nativeApplications?.find(entry=>blockKey(entry.target,childId)===key);
+    const previousVersion=state.policy.version;
+    let saved;
+    try{
+      saved=await runtime(`/v2/module/app-policy?childId=${encodeURIComponent(childId)}`,{method:'PUT',headers:{'If-Match':state.policyEtag},
+        body:JSON.stringify({nativeApplicationChanges:[change]})});
+    }catch(error){if(!current())return false;throw error;}
+    if(!current())return false;
+    if(!Number.isSafeInteger(saved?.version)||saved.version<=previousVersion)throw Error('应用配置保存版本未确认，请刷新核对。');
+    if(saved.version<state.policy.version||saved.version<(savedVersions.get(childId)||0))return false;
+    savedVersions.set(childId,saved.version);
+    if(change.classification==='blocked')removedBlocks.delete(key);
+    else if(prior?.classification==='blocked'&&change.classification)removedBlocks.add(key);
+    state.policy=AppRuntimePolicy.normalize(saved);
+    state.policyEtag=`"app-policy-v${saved.version}"`;
+    // 清除所有旧版逐应用报告，再读取当前版本。保存回包不能替代终端结果。
+    if(state.nativeDirectory)state.nativeDirectory=state.nativeDirectory.map(item=>({...item,control:null}));
+    renderAll();
+    const readback=loadGeneration+1;
+    const loaded=await load();
+    if(loaded===true&&current()&&readback===loadGeneration&&state.policy.version===saved.version)success();
   }
   function renderSchedule() {
     const dayLabels = { monday: '周一', tuesday: '周二', wednesday: '周三', thursday: '周四', friday: '周五', saturday: '周六', sunday: '周日' };
@@ -551,7 +594,7 @@
       return `<article class="technical-record"><div><strong>${escape(item.displayName || '未知技术进程')}</strong><p><span class="platform-chip ${escape(item.platform)}">${item.platform === 'macos' ? 'macOS' : 'Windows'}</span> · ${item.lastSeenAtMs ? `最近使用 ${time(item.lastSeenAtMs)}` : '最近 30 天无使用'}</p></div><div><strong>${duration(item.mainDurationMs || 0)}</strong><p>${escape(reason)}</p></div><span class="badge offline">只读</span></article>`;
     }).join('') : '<p>暂无技术进程记录</p>';
   }
-  function openDrawer(machineId) { registrationGeneration++; const machine = state.machines.find((item) => item.id === machineId); if (!machine) return; const users = state.users.get(machine.id) || []; $('#drawer-content').innerHTML = `<h2>${escape(machine.displayName || '电脑')}</h2><p>${escape(AppRuntimeDevices.osLabel(machine))} · ${escape(machine.architecture || '—')}</p><div class="drawer-section"><h3>运行状态</h3><p>Service ${escape(machine.serviceVersion || '未报告')}</p><p>最近在线：${time(machine.lastSeenAtMs)}<br>最近同步：${time(AppRuntimeDevices.syncAt(machine))}<br>策略：${machine.appliedPolicyVersion || 0}/${machine.desiredPolicyVersion || 0} · ${policyLabel(machine.policyState)}<br>${escape(AppRuntimeDevices.productBlockStatus(machine))}<br>Tamper：${machine.tamperCount || 0} 次</p></div><div class="drawer-section"><h3>账户分配</h3><label>新用户默认关联<select data-default="${escape(machine.id)}">${state.children.map((item,index) => `<option value="${index}"${item.id === machine.defaultChildId ? ' selected' : ''}>${escape(item.name)}</option>`).join('')}</select></label>${users.map((user) => `<label>${escape(user.displayName)}<select data-machine="${escape(machine.id)}" data-user="${escape(user.localUserId)}">${assignmentOptions(user.childId, user.protected)}</select><small>${AppRuntimeDevices.accountStatus(user)} · ${policyLabel(user.policyState)}</small><small>${escape(AppRuntimeDevices.programPolicyStatus(user))}</small>${Number.isSafeInteger(user.programInstancePolicy?.receivedAtMs) ? `<small>报告接收：${time(user.programInstancePolicy.receivedAtMs)}</small>` : ''}</label>`).join('') || (state.machineUserErrors.has(machine.id)?'<p>账户列表暂不可用，请刷新重试；未判定为没有账户。</p>':'<p>已配对；等待本机服务首次上报账户。</p>')}</div>${AppRuntimeDevices.userRegistrationForm(machine,state.children)}<div class="drawer-section drawer-actions"><button data-uninstall="${escape(machine.id)}">生成卸载码</button>${machine.status !== 'revoked' ? `<button class="danger" data-revoke="${escape(machine.id)}">吊销机器</button>` : ''}</div>`; $('#device-drawer').classList.add('open'); $('#device-drawer').setAttribute('aria-hidden', 'false'); $('#mobile-backdrop').hidden = false; }
+  function openDrawer(machineId) { registrationGeneration++; const machine = state.machines.find((item) => item.id === machineId); if (!machine) return; const users = state.users.get(machine.id) || []; $('#drawer-content').innerHTML = `<h2>${escape(machine.displayName || '电脑')}</h2><p>${escape(AppRuntimeDevices.osLabel(machine))} · ${escape(machine.architecture || '—')}</p><div class="drawer-section"><h3>运行状态</h3><p>Service ${escape(machine.serviceVersion || '未报告')}</p><p>最近在线：${time(machine.lastSeenAtMs)}<br>最近同步：${time(AppRuntimeDevices.syncAt(machine))}<br>策略：${machine.appliedPolicyVersion || 0}/${machine.desiredPolicyVersion || 0} · ${policyLabel(machine.policyState)}<br>${escape(AppRuntimeDevices.productBlockStatus(machine))}<br>Tamper：${machine.tamperCount || 0} 次</p></div><div class="drawer-section"><h3>账户分配</h3><label>新用户默认关联<select data-default="${escape(machine.id)}">${state.children.map((item,index) => `<option value="${index}"${item.id === machine.defaultChildId ? ' selected' : ''}>${escape(item.name)}</option>`).join('')}</select></label>${users.map((user) => `<label>${escape(user.displayName)}<select data-machine="${escape(machine.id)}" data-user="${escape(user.localUserId)}">${assignmentOptions(user.childId, user.protected)}</select><small>${AppRuntimeDevices.accountStatus(user)} · ${policyLabel(user.policyState)}</small><small>${escape(AppRuntimeDevices.programPolicyStatus(user))}</small>${Number.isSafeInteger(user.programInstancePolicy?.receivedAtMs) ? `<small>报告接收：${time(user.programInstancePolicy.receivedAtMs)}</small>` : ''}${accountControl(user)}</label>`).join('') || (state.machineUserErrors.has(machine.id)?'<p>账户列表暂不可用，请刷新重试；未判定为没有账户。</p>':'<p>已配对；等待本机服务首次上报账户。</p>')}</div>${AppRuntimeDevices.userRegistrationForm(machine,state.children)}<div class="drawer-section drawer-actions"><button data-uninstall="${escape(machine.id)}">生成卸载码</button>${machine.status !== 'revoked' ? `<button class="danger" data-revoke="${escape(machine.id)}">吊销机器</button>` : ''}</div>`; $('#device-drawer').classList.add('open'); $('#device-drawer').setAttribute('aria-hidden', 'false'); $('#mobile-backdrop').hidden = false; }
   function closeDrawer() { registrationGeneration++; $('#device-drawer').classList.remove('open'); $('#device-drawer').setAttribute('aria-hidden', 'true'); $('#mobile-backdrop').hidden = true; }
   function openUsageDetail(kind, value) { const item = kind === 'app' ? state.usage.applications?.[Number(value)] : state.usage.categories?.find((entry) => entry.classification === value); if (!item) return; const title = kind === 'app' ? item.displayName || '未知应用' : categoryLabels[item.classification]||'历史分类未知';
     if(state.usage.durationUnit==='seconds'){
@@ -590,18 +633,20 @@
       state.identityDirectory=value;
     }catch(error){if(error?.code==='COMPONENT_CONTEXT_CHANGED')throw error;}
   }
-  async function loadSharedAccessState(childId) {
+  async function loadSharedAccessState(childId,assertRead) {
     try {
       const result = await runtime(`/v2/module/shared-access-policy?childId=${childId}`);
+      assertRead();
       state.sharedAccess = result.policy || null;
       state.sharedAccessError = null;
     } catch (error) {
       if(error?.code==='COMPONENT_CONTEXT_CHANGED')throw error;
+      assertRead();
       state.sharedAccess = null;
       state.sharedAccessError = error?.code || 'SHARED_ACCESS_POLICY_UNAVAILABLE';
     }
   }
-  async function loadManagementState() {
+  async function loadManagementState(assertRead) {
     const selectedChild=state.childId,childId = encodeURIComponent(selectedChild);
     state.nativeDirectory=null;
     // 新目录独立读取，不被旧catalog/分类处理记录阻断。
@@ -609,35 +654,43 @@
     let nativePage=null;
     try{nativePage=await runtime(`/v2/module/applications?childId=${childId}`);}catch(error){if(error?.code==='COMPONENT_CONTEXT_CHANGED')throw error;}
     const policyResult=await nativePolicyRead,nativePolicy=policyResult.value;
-    if(selectedChild!==state.childId)throw Object.assign(new Error('孩子已切换'),{code:'COMPONENT_CONTEXT_CHANGED'});
+    assertRead();
+    if(selectedChild!==state.childId)throw contextChanged();
+    if(nativePolicy && nativePolicy.version<(savedVersions.get(selectedChild)||0))throw new Error('APPLICATION_DIRECTORY_CHANGED');
     if(nativePage?.state==='available'){
       if(policyResult.error)throw policyResult.error;
       const items=[...nativePage.items];let next=nativePage.nextOffset;
       while(next!==null){
         const page=await runtime(`/v2/module/applications?childId=${childId}&offset=${next}`);
+        assertRead();
         if(page.childId!==state.childId||page.policyVersion!==nativePage.policyVersion||page.state!=='available'||items.length>=5000)throw new Error('APPLICATION_DIRECTORY_CHANGED');
         items.push(...page.items);next=page.nextOffset;
       }
       if(nativePage.childId!==state.childId||nativePage.policyVersion!==nativePolicy.version)throw new Error('APPLICATION_DIRECTORY_CHANGED');
       state.nativeDirectory=[...new Map(items.map(item=>[JSON.stringify([item.target.machineId,item.target.nativeId]),item])).values()];state.policy=AppRuntimePolicy.normalize(nativePolicy);state.policyEtag=`"app-policy-v${state.policy.version}"`;
-      if(state.view==='access')await loadSharedAccessState(childId);
+      if(state.view==='access')await loadSharedAccessState(childId,assertRead);
+      assertRead();
       state.managementError=null;state.managementLoaded=true;return;
     }
     state.identityCatalog=null;state.identityDirectory=null;
     const policyPromise = policyResult.error?Promise.reject(policyResult.error):Promise.resolve(nativePolicy);
     const catalogPromise = runtime(`/v2/module/app-catalog?childId=${childId}`);
-    const sharedAccessPromise = loadSharedAccessState(childId);
+    const sharedAccessPromise = loadSharedAccessState(childId,assertRead);
     const recordsPromise = catalogPromise.then((catalog) => AppRuntimeNetwork.catalogClassificationRecords(catalog, () => runtime(`/v2/module/app-classification-records?childId=${childId}`)));
     let results;
     try{results=await Promise.all([policyPromise, catalogPromise, recordsPromise, sharedAccessPromise]);}
     catch(error){
+      assertRead();
       if(state.view!=='apps'||error?.code!=='APPLICATION_KNOWLEDGE_READER_NOT_ADAPTED')throw error;
       const result=await runtime('/v2/module/program-instance-catalog');
+      assertRead();
       if(result.state!=='available'||result.catalog?.schemaVersion!==4||result.catalog.version!==result.version)throw error;
       state.identityCatalog=result.catalog;state.catalog={items:[],technicalItems:[]};state.records={pending:[],processed:[],technical:[]};
       await loadIdentityDirectory(result.catalog);
+      assertRead();
       state.managementError=null;state.managementLoaded=true;state.appCategory='unclassified';return;
     }
+    assertRead();
     const [policy, catalog, records] = results;
     state.policy = AppRuntimePolicy.normalize(policy);
     state.policyEtag = `"app-policy-v${state.policy.version}"`;
@@ -648,6 +701,9 @@
   }
   async function load({ freshToken = false } = {}) {
     const requestedView = state.view;
+    const generation=++loadGeneration;
+    const current=()=>live()&&generation===loadGeneration&&state.view===requestedView;
+    const assertRead=()=>{if(!current())throw contextChanged();};
     setLoading(true);
     try {
       if (freshToken) {
@@ -660,6 +716,7 @@
       }
       if (mock) { mockData(); renderAll(); markLoaded(); if(state.view==='usage')await loadUsage(); return; }
       await moduleToken(false);
+      assertRead();
       if (requestedView === 'configuration') {
         const policy = await runtime(`/v2/module/app-policy?childId=${encodeURIComponent(state.childId)}`);
         state.policy = AppRuntimePolicy.normalize(policy); state.policyEtag = `"app-policy-v${state.policy.version}"`;
@@ -682,13 +739,16 @@
       } else {
         if(requestedView==='limits'||requestedView==='access'){
           const machines=await runtime('/v2/module/machines');
+          assertRead();
           state.machines=machines.machines||[];
         }
-        await loadManagementState();
-        renderAll(); markLoaded(); if (state.view === requestedView) clearError();
+        await loadManagementState(assertRead);
+        assertRead();
+        renderAll(); markLoaded(); clearError();
+        return true;
       }
     } catch (error) {
-      if(!live()||error?.code==='COMPONENT_CONTEXT_CHANGED')return;
+      if(!current()||error?.code==='COMPONENT_CONTEXT_CHANGED')return;
       if(state.view===requestedView&&requestedView==='apps'&&error?.code!=='AUTH_RECOVERY_FAILED'){
         state.identityCatalog=null;state.managementError=error?.code||'APPLICATION_DIRECTORY_UNAVAILABLE';
         state.managementLoaded=false;
@@ -698,7 +758,7 @@
       }
       if (state.view === requestedView) showError(error);
     }
-    finally { setLoading(false); }
+    finally { if(generation===loadGeneration)setLoading(false); }
   }
   let usageRequestVersion = 0;
   async function loadUsage({refresh=false}={}) {
@@ -871,7 +931,7 @@
     state.runtimeLogs.nextCursor = result.nextCursor || null; state.runtimeLogs.summary = result.summary || null;
     renderRuntimeLogs();
   }
-  function switchView(view) { state.view = view; $$('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.view === view)); $$('.view').forEach((panel) => panel.classList.toggle('active', panel.dataset.viewPanel === view)); [$('#page-title').textContent, $('#page-subtitle').textContent] = viewText[view]; renderAll(); clearError(); if (!mock && (view === 'access' || ['apps', 'system'].includes(view) && !state.managementLoaded)) void load(); $('#sidebar').classList.remove('open'); $('#mobile-backdrop').hidden = true; }
+  function switchView(view) { if(view!==state.view){nativeGeneration++;loadGeneration++;setLoading(false);} state.view = view; $$('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.view === view)); $$('.view').forEach((panel) => panel.classList.toggle('active', panel.dataset.viewPanel === view)); [$('#page-title').textContent, $('#page-subtitle').textContent] = viewText[view]; renderAll(); clearError(); if (!mock && (view === 'access' || view === 'devices' || ['apps', 'system'].includes(view) && !state.managementLoaded)) void load(); $('#sidebar').classList.remove('open'); $('#mobile-backdrop').hidden = true; }
   function switchTab(type, name) { $$(`[data-${type}-tab]`).forEach((button) => button.classList.toggle('active', button.dataset[`${type}Tab`] === name)); $$(`[data-${type}-panel]`).forEach((panel) => { panel.hidden = panel.dataset[`${type}Panel`] !== name; }); }
   async function loadLedger(kind) { const period = range(); const result = mock ? { items: kind === 'usage' ? [{ startAtMs: Date.now() - 60000, displayName: 'Visual Studio Code', durationMs: 60000, applicationClassification: 'study', estimated: false }] : [{ startAtMs: Date.now() - 120000, displayName: 'Microsoft Edge', durationMs: 120000, mediaKind: 'video', presentation: 'background', estimated: false }] } : await runtime(`/v2/module/segment-diagnostics?kind=${kind}&childId=${encodeURIComponent(state.childId)}&fromMs=${period.from}&toMs=${period.to}&limit=50`); const target = kind === 'usage' ? $('#ledger-list') : $('#media-list'); target.className = 'table-list'; target.innerHTML = result.items.length ? result.items.map((item) => `<div class="table-row"><time>${time(item.startAtMs)}</time><strong>${escape(item.displayName || '未知应用')}</strong><span>${duration(item.durationMs)}</span><span>${kind === 'usage' ? categoryLabels[item.applicationClassification] || '未归类' : `${item.mediaKind}/${item.presentation}`}</span></div>`).join('') : '<p>暂无明细</p>'; if(result.hasMore)target.insertAdjacentHTML('beforeend','<p>仅显示最近50条诊断记录；该明细不代表范围总用量。</p>'); }
   function exportConfig() { const blob = new Blob([JSON.stringify(AppRuntimePolicy.exportPayload(state.policy), null, 2)], { type: 'application/json' }); const link = ownerDocument.createElement('a'); link.href = URL.createObjectURL(blob); link.download = 'timeonchrome-app-runtime-config.json'; link.click(); URL.revokeObjectURL(link.href); }
@@ -927,15 +987,15 @@
       if(!$(`[data-native-class="${index}"]`).value)throw new Error('请选择应用分类；未分配分类的应用属于未归类');
       const next={target:{...item.target},classification:$(`[data-native-class="${index}"]`).value,
         specialApplication:$(`[data-native-special="${index}"]`).checked};
-      await saveNativeChange(next);showSuccess('应用分类和特殊应用设置已保存；不代表终端已执行。');return;
+      await saveNativeChange(next);
+      return;
     }
     if(button.dataset.nativeLimitSave!==undefined){
       const index=Number(button.dataset.nativeLimitSave),item=state.limitVisible?.[index];
       if(!item)throw new Error('APPLICATION_DIRECTORY_CHANGED');
       const value=$(`[data-native-limit="${index}"]`).value,minutes=value===''?null:Number(value);
       if(minutes!==null&&(!Number.isSafeInteger(minutes)||minutes<0||minutes>1440))throw new Error('单应用日限必须为0至1440整数分钟');
-      await saveNativeChange({target:{...item.target},dailyQuotaMinutes:minutes});
-      showSuccess('单应用日限额已保存；不代表终端已执行。');return;
+      await saveNativeChange({target:{...item.target},dailyQuotaMinutes:minutes});return;
     }
     if (button.dataset.classifyIndex != null && button.dataset.classification) { const app = state.actionApps[Number(button.dataset.classifyIndex)]; if (app) { if(app.manageability!=='actionable')throw new Error('技术进程记录不能直接归类，请先确认产品身份');if(app.productId) await knowledgeManager.classify(app.productId,button.dataset.classification); else {const implementations=app.runtimeImplementations?.length?app.runtimeImplementations:[app];let next=state.policy;for(const implementation of implementations){if(!implementation.runtimeIdentity)throw new Error('此应用缺少可靠身份，请先在确定性应用列表确认');next=AppRuntimePolicy.classify(next,{...app,...implementation},button.dataset.classification);}await savePolicy(next);} showSuccess(`${app.displayName || '应用'} 分类已保存，等待设备实际应用`); } }
     if (button.dataset.manageVariants !== undefined) await knowledgeManager.open('product');
@@ -990,13 +1050,17 @@
   listen(root,'change', async (event) => { if(!live())return;const control = event.target; try {
     if (['pair-platform','pair-default-child'].includes(control.id)) { resetPairing(); return; }
     if (control.id==='management-platform') { renderAppDirectory(); return; }
-    if (control.id === 'child-select') { if(embedded)return;const selected = childFromIndex(control.value); if (selected) { usageRequestVersion++;computerReader.invalidate();independentReader.invalidate();state.usage={};renderUsage();state.childId = selected.id; mountKnowledgeManager(); state.managementLoaded = false; state.session.selectedChildId = selected.id; AppRuntimeSession.save(sessionStorage, state.session); await load(); } }
+    if (control.id === 'child-select') { if(embedded)return;const selected = childFromIndex(control.value); if (selected) { usageRequestVersion++;computerReader.invalidate();independentReader.invalidate();state.usage={};renderUsage();
+      nativeGeneration++;
+      state.nativeDirectory=null;state.nativeVisible=[];state.limitVisible=[];
+      $('#managed-app-list').innerHTML='';$('#app-quota-list').innerHTML='';
+      state.childId = selected.id; mountKnowledgeManager(); state.managementLoaded = false; state.session.selectedChildId = selected.id; AppRuntimeSession.save(sessionStorage, state.session); await load(); } }
     else if (control.id === 'machine-filter') { renderFilters(); if (!mock) await loadUsage(); renderUsage(); }
     else if (['user-filter','platform-filter'].includes(control.id)) { if (!mock) await loadUsage(); renderUsage(); }
     else if (control.id === 'media-toggle') renderUsage();
     else if (control.id === 'logging-machine') { state.loggingPolicy = null; state.loggingPolicyEtag = null; await loadLoggingPolicy(); }
-    else if (control.dataset.default) { const selected = childFromIndex(control.value); if (!mock && selected) { await runtime(`/v2/module/machines/${encodeURIComponent(control.dataset.default)}/default-assignment`, { method: 'PATCH', body: JSON.stringify({ childId: selected.id }) }); await load(); } }
-    else if (control.dataset.user) { const selected = control.value === 'u' ? null : childFromIndex(control.value); if (!mock) { await runtime(`/v2/module/machines/${encodeURIComponent(control.dataset.machine)}/users/${encodeURIComponent(control.dataset.user)}`, { method: 'PATCH', body: JSON.stringify({ protected: Boolean(selected), childId: selected?.id || null }) }); await load(); } }
+    else if (control.dataset.default) { const selected = childFromIndex(control.value); if (!mock && selected) { await runtime(`/v2/module/machines/${encodeURIComponent(control.dataset.default)}/default-assignment`, { method: 'PATCH', body: JSON.stringify({ childId: selected.id }) }); await reloadAssignment(control.dataset.default); } }
+    else if (control.dataset.user) { const selected = control.value === 'u' ? null : childFromIndex(control.value); if (!mock) { await runtime(`/v2/module/machines/${encodeURIComponent(control.dataset.machine)}/users/${encodeURIComponent(control.dataset.user)}`, { method: 'PATCH', body: JSON.stringify({ protected: Boolean(selected), childId: selected?.id || null }) }); await reloadAssignment(control.dataset.machine); } }
     else if (control.id === 'import-config' && control.files[0]) await reviewImport(control.files[0]);
   } catch (error) { showError(error); } });
   listen(root,'input', (event) => { if(!live())return;if(event.target.id==='usage-app-search')renderUsage();if(event.target.id==='native-limit-search')renderNativeLimits();if (event.target.id === 'app-search') { clearTimeout(state.searchTimer); state.searchTimer = setTimeout(()=>{if(live())renderAppDirectory();}, 120); } });

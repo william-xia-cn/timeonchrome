@@ -1,5 +1,71 @@
 (function (root) {
+  const statuses = {
+    unlinked: '尚未关联', conflict: '关联冲突', ready: '已关联，等待运行', revoked: '已撤销',
+    terminated: '已确认关闭', failed: '关闭失败', exit_unconfirmed: '退出未确认',
+    pending: '待采用', stale: '报告已过期', unknown: '尚未确认', absent: '未报告',
+  };
+  const version = value => Number.isSafeInteger(value) && value >= 0;
+  function reportIssue(report, now, expectedVersion) {
+    if (!report) return 'absent';
+    if (!version(report.assignmentVersion) || !report.assignmentVersion) return 'unknown';
+    if (report.configurationVersion != null && (!version(report.configurationVersion)
+      || (expectedVersion != null && report.configurationVersion !== expectedVersion))) return 'pending';
+    if (report.receivedAtMs != null && (!version(report.receivedAtMs)
+      || report.receivedAtMs > now || now - report.receivedAtMs > 600000)) return 'stale';
+    if (report.currentState === 'pending') return 'pending';
+    if (report.currentState !== 'reported' || !version(report.configurationVersion)
+      || !version(report.receivedAtMs)) return report.receivedAtMs == null ? 'absent' : 'unknown';
+    return null;
+  }
+  function itemState(state) {
+    return typeof state === 'string' && Object.hasOwn(statuses, state) ? state : 'unknown';
+  }
+  function tone(state) {
+    return ['conflict','failed','exit_unconfirmed'].includes(state) ? 'risk'
+      : ['terminated','revoked'].includes(state) ? 'confirmed' : 'neutral';
+  }
+  function nativeControlSummary(item, selected, policyVersion, now = Date.now(), removed = false) {
+    const control = item.control;
+    const blocked = selected.classification === 'blocked';
+    const users = Array.isArray(control?.users) ? control.users : [];
+    if (!blocked && !removed && !users.some(u => u?.state === 'revoked')) return null;
+    const current = version(policyVersion) && control?.policyVersion === policyVersion;
+    const heading = (blocked ? '黑名单已保存' : removed ? '移出黑名单已保存' : '当前不在黑名单') + (version(policyVersion) ? ' · v' + policyVersion : '');
+    const counts = new Map();
+    for (const user of users) {
+      let state = !current ? 'pending' : reportIssue(user, now, policyVersion);
+      if (!state) {
+        const consistent = blocked ? user.state !== 'revoked' : user.state === 'revoked';
+        state = consistent ? itemState(user.state) : 'unknown';
+      }
+      counts.set(state, (counts.get(state) || 0) + 1);
+    }
+    const items = [...counts].map(([key,count]) => ({tone:tone(key),label:statuses[key]+(users.length>1?' × '+count:'')}));
+    if (!items.length) items.push({tone:'neutral',label:current?'暂无受保护账户报告':'终端未报告'});
+    return {heading,items,accounts:users.length};
+  }
+  function nativeControlDetails(user, minVersion, now = Date.now()) {
+    if (user.protected !== true || !user.childId) return [];
+    const report = user.nativeApplicationControl;
+    const issue = report && report.assignmentVersion !== user.assignmentVersion ? 'stale'
+      : report && version(minVersion) && report.configurationVersion < minVersion ? 'pending'
+      : reportIssue(report, now);
+    const heading = '应用黑名单' + (version(report?.configurationVersion) ? ' v'+report.configurationVersion : '');
+    if (issue) return [{tone:'neutral',label:heading+' · '+statuses[issue]}];
+    const received = new Date(report.receivedAtMs).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'});
+    const lines = [{tone:'neutral',label:heading+' · 报告于 '+received}];
+    if (!Array.isArray(report.items) || !report.items.length) return [...lines,{tone:'neutral',label:'无应用状态报告'}];
+    for (const item of report.items) {
+      const id = typeof item?.nativeId === 'string' && item.nativeId.trim() ? item.nativeId : null;
+      let state = id ? itemState(item.state) : 'unknown';
+      if (['terminated','failed','exit_unconfirmed'].includes(state)
+        && (typeof item.resultId !== 'string' || !/^[a-f0-9]{32}$/.test(item.resultId))) state='unknown';
+      lines.push({tone:tone(state),label:(id || '身份未知')+' · '+statuses[state]});
+    }
+    return lines;
+  }
   const api = {
+    nativeControlSummary, nativeControlDetails,
     userRegistrationPayload(values, children) {
       const localUserId=String(values.localUserId||'').trim(),displayName=String(values.displayName||'').trim();
       const selected=String(values.childIndex??'');
@@ -28,6 +94,8 @@
         const result = report.latestResult;
         if (!result) return `应用配置 v${report.configurationVersion}：已报告；实际动作未报告`;
         const outcomes = {terminated:'已确认结束',failed:'执行失败',exit_unconfirmed:'结束未确认'};
+        if (result.configurationVersion !== report.configurationVersion)
+          return `应用配置 v${report.configurationVersion}：当前动作未确认。历史动作${outcomes[result.outcome] || '结果未知'}（动作配置 v${result.configurationVersion}）`;
         return `应用配置 v${report.configurationVersion}：最近动作${outcomes[result.outcome] || '结果未知'}（动作配置 v${result.configurationVersion}）`;
       }
       const labels = { noSession: '无活动会话', unsupported: '当前会话未支持', pending: '等待接纳当前目录',
