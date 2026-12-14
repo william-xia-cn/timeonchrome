@@ -82,8 +82,9 @@ assert(workflow.indexOf('D-114 source proof preflight') < workflow.indexOf('- na
 assert(workflow.includes('--var SHARED_WEB_CONTRIBUTIONS_ENABLED:true --var SHARED_ACCESS_EXECUTION_ENABLED:false'));
 assert(!workflow.includes('--var SHARED_ACCESS_EXECUTION_ENABLED:true'));
 assert(workflow.includes("[ \"$actual\" != '033_shared_web_contributions_v1.sql' ]"));
-assert(workflow.includes('APPLIED_GUARDIAN_MIGRATIONS: ${{ steps.shared_web_storage.outputs.applied }}'));
-const derivedStorageCode = workflow.match(/node - <<'NODE_SHARED_STORAGE'\n([\s\S]*?)\n\s*NODE_SHARED_STORAGE/)[1];
+assert(workflow.includes('APPLIED_GUARDIAN_MIGRATIONS: ${{ steps.effective_web_storage.outputs.applied || steps.blacklist_rest_storage.outputs.applied || steps.shared_web_storage.outputs.applied }}'));
+const sharedStorageStep = workflow.slice(workflow.indexOf('id: shared_web_storage'));
+const derivedStorageCode = sharedStorageStep.match(/node - <<'NODE_SHARED_STORAGE'\n([\s\S]*?)\n\s*NODE_SHARED_STORAGE/)[1];
 const writes = new Map(), copies = [];
 const runStorage = toml => vm.runInNewContext(derivedStorageCode, {
   require: name => name === 'fs' ? { readFileSync: () => toml, mkdirSync() {},

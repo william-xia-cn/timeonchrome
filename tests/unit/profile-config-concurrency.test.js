@@ -141,6 +141,10 @@ vm.runInNewContext(ts.transpileModule(profiles, {
       json: (body, status = 200) => Response.json(body, { status }),
       verifyAccountToken: async request => request.headers.get('x-test-account'),
     };
+    if (name === '../services/effectiveWebUsage') return {
+      configuredBlockedHosts: () => [],
+      webDecisionChanges: () => [],
+    };
     if (name.endsWith('/site-classification.js')) return siteCore;
     if (name.endsWith('/downtime-config.js')) return loadCore(path.join(root, 'pages/downtime-config.js'));
     if (name.endsWith('/system-access-config')) return {

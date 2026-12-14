@@ -83,7 +83,10 @@ function fixture({hold=false,invalid=false,holdStyles=false}={}){
   // 后续主站明确归类解除旧host用途覆盖；不清具体页面、其他域或历史。
   const identityCode=html.slice(html.indexOf('function canonicalSiteIdentityHost('),html.indexOf('function getSiteAccessListsForValidation('));
   const payloadCode=html.slice(html.indexOf('function buildCustomSiteAccessPayload('),html.indexOf('function isYouTubeRootDomain('));
-  const moveCode=html.slice(html.indexOf('function moveCustomSiteToPolicy('),html.indexOf('window.deleteRulesCustomSite'));
+  const moveStart=html.indexOf('function moveCustomSiteToPolicy(');
+  const moveEnd=html.indexOf('window.deleteRulesCustomSite =',moveStart);
+  assert.ok(moveStart>=0&&moveEnd>moveStart,'site move handler exists');
+  const moveCode=html.slice(moveStart,moveEnd);
   const customListCode=html.slice(html.indexOf('function getPolicyCustomList('),html.indexOf('function getRulesPolicyModel('));
   const hostRuleCode=html.slice(html.indexOf('function isHostSiteClassificationRule('),html.indexOf('function moveCustomSiteToPolicy('));
   const originalConfig={customStudyList:[],customCompositeList:['example.test'],timeQuota:{unchanged:true},siteUsageClassificationRulesV1:[

@@ -367,7 +367,7 @@ jobs:
           RELEASE_STEPS: ${{ toJSON(steps) }}
           RELEASE_JOB_STATUS: ${{ job.status }}
           APPLIED_RUNTIME_MIGRATIONS: ${{ steps.migrations.outputs.applied }}
-          APPLIED_GUARDIAN_MIGRATIONS: ${{ steps.effective_web_storage.outputs.applied || steps.shared_web_storage.outputs.applied }}
+          APPLIED_GUARDIAN_MIGRATIONS: ${{ steps.effective_web_storage.outputs.applied || steps.blacklist_rest_storage.outputs.applied || steps.shared_web_storage.outputs.applied }}
           PREPARE_SHARED_ACCESS_SHADOW: ${{ inputs.prepare_shared_access_shadow }}
           DEPLOY_RUNTIME_WORKER: ${{ inputs.deploy_runtime_worker }}
           DEPLOY_RUNTIME_PAGES: ${{ inputs.deploy_runtime_pages }}

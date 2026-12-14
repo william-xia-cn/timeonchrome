@@ -242,7 +242,9 @@ const secondsFailureReader=view.create(secondsHost,async()=>{secondsFailureCalls
 await secondsFailureReader.load();await secondsFailureReader.load();
 assert.equal(secondsFailureCalls,2,'seconds source failures are not cached as a current success');
 // 主站与独立 Runtime 均消费对象小时拆分，保留管理标签、主量及网页框。
-for(const renderer of [view,require('../../pages/computer-usage-view.js')]){
+// The source parity assertion above also covers the main console renderer.
+{
+  const renderer=view;
   const date=computerSeconds.fromDate,start=Date.parse(date+'T00:00:00+08:00');
   const row=(id,duration,rest,other,specialSeconds=0)=>({kind:'subject',hour:1,
     subjectKey:id,target:target(id),displayName:id,classifications:['blocked'],duration,
