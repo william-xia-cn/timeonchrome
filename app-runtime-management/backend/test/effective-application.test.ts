@@ -1,0 +1,515 @@
+import {env} from 'cloudflare:workers';
+import {expect,it} from 'vitest';
+import {createUsageAccountV2,APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,type UsageAccountRowV2 as Row} from '@timeonchrome/app-runtime-contracts/usage-account';
+import {validateEffectiveUsageWeek,type ApplicationEvidence,type EvidenceGroup} from '@timeonchrome/app-runtime-contracts/effective-usage';
+import {prepareApplicationWeek,readPreparedWeek} from '../src/effectiveApplicationHistory';
+import {beijingWeek} from '../src/effectiveGate';
+import {appPolicyEtag,putNativeApplicationChanges} from '../src/appPolicy';
+import {receiveNativeApplicationObjects} from '../src/nativeApplicationObjects';
+import {routeV2} from '../src/v2Routes';
+import {sha256Hex} from '../src/crypto';
+import {effectiveApplicationDay,projectApplication} from '../src/effectiveApplication';
+import {readApplicationQuotaBuckets,readApplicationQuotaBucketsSources} from '../src/sourceStatistics';
+import {readApplicationIdentityUsage} from '../src/applicationProductProjections';
+
+const db=env.RUNTIME_DB,week='2026-12-14',date='2026-12-15',start=Date.parse(date+'T00:00:00+08:00'),now=start+3600000;
+const local='u'.repeat(40),peer='v'.repeat(40),query={schemaVersion:2 as const,source:'application' as const,
+  scope:'all' as const,fromDate:week,toDate:date};
+const dayStart=(d:string)=>Date.parse(d+'T00:00:00+08:00');
+const group=(members:number[],seconds:number,window=0,confirmedTails:number[]=[]):EvidenceGroup=>
+  ({hour:0,window,members,seconds,confirmedTails});
+const mixed=[group([1,2,3],30),group([1],30),group([3],20)];
+
+async function basis(child:string,d=date,revision=1,combined=true,classification='unclassified',policyVersions=[1],pairOnly=false){
+  const total=combined?80:60;
+  const rows:Row[]=[];
+  function pair(kind:'subject'|'category'|'total',key:string,duration:number,label?:string){
+    for(const hour of [null,0])rows.push({kind,hour,duration,category:kind==='category'?key:null,
+      subjectKey:kind==='subject'?key:null,displayName:kind==='subject'?key:null,
+      ...(kind==='subject'?{classifications:label?[label]:[]}:{} )});
+  }
+  pair('total','',total);
+  for(let h=1;h<24;h++)rows.push({kind:'total',duration:0,hour:h,category:null,subjectKey:null,displayName:null});
+  pair('subject','app-a',pairOnly?30:60,classification);
+  if(pairOnly)pair('subject','app-b',30,classification);
+  pair('category',classification,60);
+  if(combined){
+    pair('subject','app-0',0);
+    pair('subject','app-b',30,classification);
+    pair('subject','app-c',50,'other');
+    pair('category','other',50);
+  }
+  return createUsageAccountV2({schemaVersion:2,sourceKind:'application',timezone:'Asia/Shanghai',date:d,revision,
+    childId:child,generatedAtMs:dayStart(d)+3600000,settledThroughMs:dayStart(d)+3600000,
+    algorithmVersion:APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,policyVersions,associationVersion:null,
+    correctionVersion:0,rawFactCount:combined?3:pairOnly?2:1,rawFactHash:await sha256Hex(d+revision),complete:true,reasonCodes:[],
+    durationUnit:'seconds',applicationUsage:{nonSpecialTotal:60,nonSpecialCategories:{[classification]:60},
+      specialTotal:combined?20:0,complete:true,reasonCodes:[]}},rows);
+}
+
+async function fixture(activeWeek=true){
+  const machineId=crypto.randomUUID(),accountId=crypto.randomUUID(),child=crypto.randomUUID(),token=crypto.randomUUID();
+  const scope={machineId,localUserId:local,assignmentVersion:1};
+  await db.prepare(`INSERT INTO runtime_machines_v2(id,account_id,platform,token_hash,last_seen_at_ms,created_at_ms,updated_at_ms)
+    VALUES(?1,?2,'windows',?3,0,0,0)`).bind(machineId,accountId,await sha256Hex(token)).run();
+  for(const user of [local,peer])await db.prepare(`INSERT INTO runtime_user_assignments_v2
+    VALUES(?1,?2,1,?3,1,'override',0,0)`).bind(machineId,user,child).run();
+  const observed=dayStart(week)-3600000;
+  await receiveNativeApplicationObjects(db,{machineId,accountId,platform:'windows',displayName:null,defaultChildId:null,
+    desiredPolicyVersion:1,appliedPolicyVersion:0,policyState:'pending',revoked:false},{
+    schemaVersion:1,childId:child,localUserId:local,assignmentVersion:1,
+    items:['app-a','app-b','app-c'].map(nativeId=>({nativeId,revision:1,observedAtMs:observed,
+      presentations:[{name:nativeId,origin:'scan',status:null,evidence:[]}]}))},observed);
+  const save=(version:number,nativeId:string,classification:string,at=now,specialApplication=false)=>
+    putNativeApplicationChanges(db,accountId,child,appPolicyEtag(version),{
+      nativeApplicationChanges:[{target:{machineId,nativeId},classification,specialApplication}]},at,{
+        RUNTIME_DB:db, GUARDIAN_COMPUTER_USAGE:{fetch:async()=>Response.json({
+          active:true,ready:true,week:beijingWeek(at)})}
+      } as unknown as Env);
+  await save(0,'app-c','other',observed,true);
+  // 已启用周的投影用例，首次安全保存不再负责查询周标记。
+  if(activeWeek)await db.prepare('INSERT OR IGNORE INTO effective_app_week_v1 VALUES(?,?,?)').bind(accountId,child,week).run();
+  async function publish(d=date,rev=1,combined=true,user=local,versions=[1],pairOnly=false){
+    const snapshot=await basis(child,d,rev,combined,'unclassified',versions,pairOnly);
+    const id=crypto.randomUUID(),hash=snapshot.manifest.manifestHash;
+    await db.prepare(`INSERT INTO runtime_application_account_manifests_v1
+      (id,machine_id,local_user_id,assignment_version,account_id,child_id,date,revision,manifest_hash,manifest_json,state,created_at_ms,received_at_ms)
+      VALUES(?1,?2,?3,1,?4,?5,?6,?7,?8,?9,'received',?10,?10)`)
+      .bind(id,machineId,user,accountId,child,d,rev,hash,JSON.stringify(snapshot.manifest),now).run();
+    for(const c of snapshot.chunks)await db.prepare(`INSERT INTO runtime_application_account_chunks_v1
+      (manifest_id,chunk_index,chunk_hash,rows_json) VALUES(?,?,?,?)`).bind(id,c.chunkIndex,c.chunkHash,JSON.stringify(c.rows)).run();
+    await db.prepare(`INSERT INTO runtime_application_account_publications_v1
+      (machine_id,local_user_id,assignment_version,account_id,child_id,date,revision,manifest_id,source_revision,published_at_ms)
+      VALUES(?1,?2,1,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(machine_id,local_user_id,assignment_version,date)
+      DO UPDATE SET revision=excluded.revision,manifest_id=excluded.manifest_id,source_revision=excluded.source_revision`)
+      .bind(machineId,user,accountId,child,d,rev,id,hash,now).run();
+    return {id,snapshot};
+  }
+  const request=(body?:unknown,version=1,suffix='')=>routeV2(new Request('https://test/v2/machines/effective-usage'+
+    (body?'-evidence':'')+'/v1?localUserId='+local+'&assignmentVersion='+version+(body?'':'&weekStart='+week)+suffix,{
+    method:body?'POST':'GET',headers:{authorization:'Bearer '+token,'content-type':'application/json'},
+    body:body?JSON.stringify(body):undefined}),env,now);
+  const get=async()=>validateEffectiveUsageWeek(await(await request())!.json(),{
+    source:'application',sourceId:machineId,localUserId:local,assignmentVersion:1,childId:child,weekStart:week});
+  const read=()=>readApplicationQuotaBuckets(db,accountId,child,query,undefined,now);
+  return {get,request,save,publish,read,scope,accountId,child,token};
+}
+
+it('拉黑时间落在小时内，全部时长归休息且不要求退出回执',async()=>{
+  const {manifest,rows}=await basis('synthetic',date,1,false,'blocked');
+  const original=structuredClone({manifest,rows});
+  const result=projectApplication(manifest,rows,[{native_id:'app-a',classification:'blocked',version:2,at_ms:start+30000}])!;
+  expect(result.request).toBeUndefined();
+  expect(result.day).toMatchObject({complete:true,totalSeconds:60,buckets:{rest:60,other:0},
+    applicationHours:[{hour:0,categories:{blocked:60}}],
+    changes:[{fromBucket:'other',toBucket:'rest',seconds:60}]});
+  expect({manifest,rows}).toEqual(original);
+});
+
+it('同一逻辑桶并发只计一次，保留管理标签并集，原贡献不一致拒绝发布',async()=>{
+  const {manifest,rows}=await basis('synthetic',date,1,true,'study');
+  const special=new Set(['app-c']);
+  const rules=['composite','unclassified'].map((classification,i)=>({
+    native_id:i?'app-b':'app-a',classification,at_ms:now,version:i+1}));
+  const request=projectApplication(manifest,rows,rules,undefined,special)!.request!;
+  const evidence:ApplicationEvidence={...request,schemaVersion:1,complete:true,reasonCodes:[],groups:mixed};
+  const p=projectApplication(manifest,rows,rules,evidence,special)!;
+  expect(p.day).toMatchObject({buckets:{composite:60},specialSeconds:20,totalSeconds:80,
+    applicationHours:[{categories:{composite:60,unclassified:30,other:50}}]});
+  expect(projectApplication(manifest,rows,rules,evidence,new Set(['app-b']))!.day)
+    .toMatchObject({complete:false,reasonCodes:['ORIGINAL_UNION_MISMATCH']});
+  expect(projectApplication(manifest,rows,rules,{...evidence,groups:[group([1,2],30),group([1],30),group([3],20)]},special)!.day)
+    .toMatchObject({complete:false,reasonCodes:['EVIDENCE_DIMENSION_MISMATCH']});
+});
+
+it('按发生周决定，主动取消分类与恢复原分类均发出更新版本，零变更同样下发小时',async()=>{
+  const f=await fixture();
+  await f.publish(week,1,false);
+  expect((await f.get()).days).toEqual([]);
+  await f.save(1,'app-a','study');
+  const classified=await f.get();
+  expect(classified.days[0]).toMatchObject({changes:[{fromBucket:'composite',toBucket:'study',seconds:60}]});
+  await f.save(2,'app-a','blocked');
+  const blocked=await f.get();
+  expect(blocked.days[0]).toMatchObject({buckets:{rest:60},applicationHours:[{categories:{blocked:60}}]});
+  await f.save(3,'app-a','restrictedEntertainment');
+  const restored=await f.get();
+  expect(restored.days[0]).toMatchObject({buckets:{rest:60},applicationHours:[{categories:{restrictedEntertainment:60}}]});
+  await f.save(4,'app-a','unclassified');
+  const cleared=await f.get();
+  expect(cleared.days[0]).toMatchObject({changes:[],buckets:{composite:60},applicationHours:[{categories:{unclassified:60}}]});
+  expect(cleared.revision).toBeGreaterThan(restored.revision);
+  await expect(f.save(5,'app-a','unclassified')).rejects.toMatchObject({code:'INVALID_NATIVE_APPLICATION_CONFIGURATION'});
+  expect(await f.get()).toEqual(cleared);
+  await f.publish('2026-12-13',1,false);
+  const previous=await readApplicationIdentityUsage(db,f.accountId,f.child,dayStart(week)-86400000,dayStart(week));
+  expect(previous.categories).toEqual([{classification:'unclassified',duration:60}]);
+});
+
+it('真实路由绑定原发布及对象，整周待核验，部分证据升级、重放、换版和排除来源',async()=>{
+  const f=await fixture();
+  await f.publish(week,1,false);
+  const {id}=await f.publish();
+  await f.publish(date,1,false,peer);
+  const original=()=>db.prepare('SELECT manifest_json FROM runtime_application_account_manifests_v1 WHERE id=?').bind(id).first();
+  const before=await original();
+  await f.save(1,'app-a','blocked');
+  const pending=await f.get(),request=pending.evidenceRequests![0];
+  expect(request.objects).toEqual(['app-0','app-a','app-b','app-c']);
+  expect(pending.days.map(d=>[d.complete,d.changes])).toEqual([[false,[]],[false,[]]]);
+  expect((await f.read()).days.every(d=>!d.complete&&d.reasonCodes.includes('EFFECTIVE_USAGE_INCOMPLETE'))).toBe(true);
+  const evidence:ApplicationEvidence={...request,schemaVersion:1,complete:true,reasonCodes:[],groups:mixed};
+  await expect(f.request({...evidence,objects:evidence.objects.slice(1)})).rejects.toMatchObject({code:'INVALID_EVIDENCE'});
+  await expect(f.request({...evidence,groups:[group([1],60)]})).rejects.toMatchObject({code:'EVIDENCE_MISMATCH'});
+  await expect(f.request(evidence,2)).rejects.toMatchObject({status:403});
+  await expect(f.request(undefined,1,'&childId=other')).rejects.toMatchObject({status:400});
+  const partial={...evidence,complete:false,reasonCodes:['INCOMPLETE'],groups:[]};
+  expect((await f.request(partial))!.status).toBe(200);
+  expect((await f.get()).days[1].complete).toBe(false);
+  expect(await(await f.request(evidence))!.json()).toEqual({ok:true});
+  const weekReady=await f.get();
+  expect(weekReady.revision).toBeGreaterThan(pending.revision);
+  expect(weekReady.days.map(d=>d.complete)).toEqual([true,true]);
+  expect(weekReady.days[1]).toMatchObject({specialSeconds:20,totalSeconds:80,buckets:{rest:60,composite:30},
+    applicationHours:[{hour:0,categories:{blocked:60,other:50,unclassified:30},
+      subjects:[{objectKey:'app-a',classifications:['blocked']},{objectKey:'app-b',classifications:['unclassified']},
+        {objectKey:'app-c',classifications:['other']}]}]});
+  expect((await f.request(evidence))!.status).toBe(200);
+  expect(await f.get()).toEqual(weekReady);
+  await expect(f.request(partial)).rejects.toMatchObject({status:409});
+  const combined=await f.read();
+  expect(combined.days.map(d=>d.bucketsSeconds.rest)).toEqual([60,120]);
+  const split=await readApplicationQuotaBucketsSources(db,f.accountId,f.child,query,f.scope,now);
+  expect(split.local!.days[1].bucketsSeconds).toEqual({study:0,composite:30,rest:60});
+  expect(split.other!.days[1].bucketsSeconds).toEqual({study:0,composite:0,rest:60});
+  const page=await readApplicationIdentityUsage(db,f.accountId,f.child,dayStart(week),start+86400000);
+  expect(page).toMatchObject({complete:true,totalDuration:200,applicationUsage:{nonSpecialTotal:180,
+    nonSpecialCategories:{restrictedEntertainment:180,composite:30},specialTotal:20}});
+  expect(page.applications.find(a=>a.target?.nativeId==='app-a')!.classifications).toEqual(['blocked']);
+  expect(page.days[1].hours.find(r=>r.target?.nativeId==='app-a')!.effectiveUsage).toEqual(splitUsage(120,0));
+  expect(await original()).toEqual(before);
+  await f.publish(date,2);
+  await expect(f.request(evidence)).rejects.toMatchObject({code:'INVALID_EVIDENCE'});
+  expect((await f.get()).days.every(d=>!d.complete)).toBe(true);
+});
+
+it('缺原版本或原策略身份模糊时不以最新配置补齐，原总量仍可核对',async()=>{
+  const f=await fixture();
+  await f.publish(date,1,false,local,[1,999]);
+  await f.save(1,'app-a','study');
+  const unknown=await f.get();
+  expect(unknown.days[0]).toMatchObject({complete:false,totalSeconds:60,reasonCodes:['SPECIAL_MEMBERSHIP_UNKNOWN']});
+  expect(unknown.evidenceRequests).toEqual([]);
+  const stale=await readApplicationIdentityUsage(db,f.accountId,f.child,start,start+86400000);
+  expect(stale).toMatchObject({complete:false,totalDuration:null,availableTotalDuration:60});
+  expect(stale.days[0].reasonCodes).toContain('EFFECTIVE_USAGE_INCOMPLETE');
+  await f.publish(date,2,false);
+  expect((await f.get()).days[0]).toMatchObject({complete:true,buckets:{study:60}});
+});
+
+const splitUsage=(rest:number,other:number,specialSeconds=0)=>({buckets:{study:0,composite:0,rest,other},specialSeconds});
+
+it('并发取证只按原始成员秒数，旧尾段字段的增减不会推进修订',async()=>{
+  const f=await fixture();
+  await f.publish();
+  await f.save(1,'app-a','blocked',start+30000);
+  const initial=await f.get(),request=initial.evidenceRequests![0];
+  expect(request.boundariesMs).toEqual([]);
+  const send=(groups:EvidenceGroup[])=>f.request({...request,schemaVersion:1,complete:true,reasonCodes:[],groups});
+  expect((await send(mixed))!.status).toBe(200);
+  const ready=await f.get();
+  expect(ready.days[0]).toMatchObject({complete:true,buckets:{rest:60,other:0},totalSeconds:80,specialSeconds:20});
+  expect((await send([group([1,2,3],30,0,[1]),...mixed.slice(1)]))!.status).toBe(200);
+  expect(await f.get()).toEqual(ready);
+  expect((await f.read()).days[1].bucketsSeconds.rest).toBe(60);
+  await expect(send([group([1,2,3],29),group([1],31),group([3],20)])).rejects.toMatchObject({code:'EVIDENCE_MISMATCH'});
+});
+
+it('并发成员保持去重，旧尾段证明可合并为相同事实',async()=>{
+  const f=await fixture();await f.publish();
+  await f.save(1,'app-a','blocked',start-1000);await f.save(2,'app-b','blocked',start-1000);
+  const req=(await f.get()).evidenceRequests![0];
+  const pair=(n:number,tails:number[])=>group([1,2,3],n,0,tails);
+  const send=(...groups:EvidenceGroup[])=>f.request({...req,schemaVersion:1,complete:true,reasonCodes:[],
+    groups:[...groups,group([1],30,0,[1]),group([3],20)]});
+  expect((await send(pair(10,[1]),pair(10,[2]),pair(10,[])))!.status).toBe(200);
+  expect((await send(pair(10,[1,2]),pair(20,[])))!.status).toBe(200);
+  expect((await send(pair(10,[1,2]),pair(20,[1])))!.status).toBe(200);
+  expect((await send(pair(30,[1])))!.status).toBe(200);
+  expect((await send(pair(30,[1,2])))!.status).toBe(200);
+  const page=await readApplicationIdentityUsage(db,f.accountId,f.child,start,start+86400000);
+  expect(page).toMatchObject({complete:true,totalDuration:80,applicationUsage:{nonSpecialTotal:60,specialTotal:20}});
+  const rows=page.days[0].hours;
+  const item=(id:string)=>rows.find(r=>r.target?.nativeId===id)!;
+  expect(item('app-a').effectiveUsage).toEqual(splitUsage(60,0));
+  expect(item('app-b').effectiveUsage).toEqual(splitUsage(30,0));
+  expect(item('app-c').effectiveUsage).toEqual(splitUsage(0,0,50));
+  expect(item('app-0').effectiveUsage).toEqual(splitUsage(0,0));
+  expect(rows.filter(row=>row.kind!=='subject').every(row=>!('effectiveUsage' in row))).toBe(true);
+  expect(page.applications.every(row=>!('effectiveUsage' in row))).toBe(true);
+});
+
+it('两个黑名单对象同一小时分别入休息，管理标签及发布修订保留',async()=>{
+  const f=await fixture();
+  await f.save(1,'app-a','blocked',start+30000);
+  await f.save(2,'app-b','blocked',start+60000);
+  const pages=[];
+  for(const i of [0,1]){
+    await f.publish(date,i+1,false,local,[1],true);
+    const req=(await f.get()).evidenceRequests![0];
+    expect(req.objects).toEqual(['app-a','app-b']);
+    const evidence={...req,schemaVersion:1,complete:true,reasonCodes:[],groups:[group([i],30),group([1-i],30,0,[1-i])]};
+    expect((await f.request(evidence))!.status).toBe(200);
+    const page=await readApplicationIdentityUsage(db,f.accountId,f.child,start,start+86400000);
+    expect(page).toMatchObject({complete:true,totalDuration:60,applicationUsage:{nonSpecialCategories:{restrictedEntertainment:60,other:0}}});
+    const hours=page.days[0].hours;
+    for(const index of [0,1])expect(hours.find(r=>r.target?.nativeId===req.objects[index]))
+      .toMatchObject({duration:30,classifications:['blocked'],effectiveUsage:splitUsage(30,0)});
+    pages.push(page);
+  }
+  expect(pages[0].applications).toEqual(pages[1].applications);
+  expect(pages[0].revision).not.toBe(pages[1].revision);
+});
+
+it('真实 D1 条件写拒绝并发覆盖、撤销和旧分配，同目标混合未核来源不能借用已知拆分',async()=>{
+  const f=await fixture(),{id,snapshot}=await f.publish(date,1,true);
+  await f.save(1,'app-a','blocked',start+30000);
+  const req=(await f.get()).evidenceRequests![0];
+  const body=(tails:number[]):ApplicationEvidence=>({...req,schemaVersion:1,complete:true,reasonCodes:[],
+    groups:[group([1,2,3],30,0,tails),...mixed.slice(1)]});
+  // 暂停在预读之后、真实条件写之前，确定性地交错另一次同来源提交。
+  const competing={prepare(sql:string){
+    const statement=db.prepare(sql);
+    if(!sql.startsWith('INSERT INTO effective_app_evidence_v1'))return statement;
+    return {bind(...args:unknown[]){return {async run(){
+      expect((await f.request(body([1])))!.status).toBe(200);
+      return statement.bind(...args).run();
+    }};}};
+  }} as D1Database;
+  await expect(effectiveApplicationDay(competing,f.accountId,f.child,{machine_id:f.scope.machineId,local_user_id:local,
+    assignment_version:1,manifest_id:id},snapshot.manifest,snapshot.rows,body([]))).rejects.toMatchObject({code:'STALE_EVIDENCE'});
+  expect((await f.get()).days[0]).toMatchObject({complete:true,buckets:{rest:60,other:0}});
+  const item=async()=> (await readApplicationIdentityUsage(db,f.accountId,f.child,start,start+86400000))
+    .days[0].hours.find(row=>row.target?.nativeId==='app-a')!;
+  expect((await item()).effectiveUsage).toEqual(splitUsage(60,0));
+  await f.publish(date,1,true,peer);
+  expect(await item()).toMatchObject({duration:120,effectiveUsage:null});
+  await db.prepare(`INSERT INTO runtime_user_assignments_v2 VALUES(?1,?2,2,?3,1,'override',0,0)`)
+    .bind(f.scope.machineId,local,f.child).run();
+  await expect(f.request(body([1]))).rejects.toMatchObject({status:403});
+});
+
+it('原冻结特殊身份与普通并发，禁用后无确认不影响普通并集或假设特殊关闭',async()=>{
+  const {manifest,rows}=await basis('synthetic',date,1,true,'study');
+  const special=new Set(['app-c']);
+  const rules=[{native_id:'app-c',classification:'blocked',version:2,at_ms:start-1000}];
+  const req=projectApplication(manifest,rows,rules,undefined,special)!.request!;
+  const evidence:ApplicationEvidence={...req,schemaVersion:1,complete:true,reasonCodes:[],groups:mixed};
+  const projection=projectApplication(manifest,rows,rules,evidence,special)!;
+  expect(projection.request).toBeUndefined();
+  expect(projection.usage).toMatchObject({nonSpecialTotal:60,specialTotal:20,nonSpecialCategories:{study:60}});
+  expect(projection.day).toMatchObject({complete:true,totalSeconds:80,specialSeconds:20,
+    buckets:{study:60,composite:0,rest:0,other:0},changes:[]});
+  expect(projection.rows!.find(row=>row.hour===0&&row.subjectKey==='app-c')).toMatchObject({
+    classifications:['blocked'],effectiveUsage:splitUsage(0,0,50)});
+  const ordinary=[...rules,{native_id:'app-a',classification:'blocked',version:3,at_ms:start-500}];
+  expect(projectApplication(manifest,rows,ordinary,evidence,special)).toMatchObject({
+    day:{complete:true,buckets:{rest:60,other:0},specialSeconds:20}});
+  expect(projectApplication(manifest,rows,rules,evidence,null)!.day)
+    .toMatchObject({complete:false,reasonCodes:['SPECIAL_MEMBERSHIP_UNKNOWN']});
+  const before=[{...rules[0],at_ms:now}];
+  const wrong={...evidence,...projectApplication(manifest,rows,before,undefined,special)!.request!,
+    groups:[group([1,2,3],30,0,[3]),...mixed.slice(1)]};
+  expect(projectApplication(manifest,rows,before,wrong,special)!.day)
+    .toMatchObject({complete:true,buckets:{study:60,rest:0},specialSeconds:20});
+});
+
+it('真实路由按冻结策略认定特殊身份，改为禁用后原普通配额和特殊小时仍可核验',async()=>{
+  const f=await fixture();
+  await f.publish(week);await f.publish();
+  await f.save(1,'app-c','blocked',start-1000,false);
+  const pending=await f.get();
+  for(const req of pending.evidenceRequests!){
+    expect((await f.request({...req,schemaVersion:1,complete:true,reasonCodes:[],groups:mixed}))!.status).toBe(200);
+  }
+  const ready=await f.get();
+  expect(ready.evidenceRequests).toEqual([]);
+  expect(ready.days.map(d=>[d.complete,d.totalSeconds,d.specialSeconds,d.buckets.composite]))
+    .toEqual([[true,80,20,60],[true,80,20,60]]);
+  expect((await f.read()).days.map(d=>[d.complete,d.bucketsSeconds.composite])).toEqual([[true,60],[true,60]]);
+  const page=await readApplicationIdentityUsage(db,f.accountId,f.child,start,start+86400000);
+  expect(page).toMatchObject({complete:true,totalDuration:80,applicationUsage:{nonSpecialTotal:60,specialTotal:20}});
+  expect(page.days[0].hours.find(row=>row.target?.nativeId==='app-c')).toMatchObject({
+    classifications:['blocked'],duration:50,effectiveUsage:splitUsage(0,0,50)});
+});
+
+it('机器实际路由仅接受同版本同修订的一次采用回执',async()=>{
+  const f=await fixture();
+  await f.publish(week,1,false);
+  await f.save(1,'app-a','study');
+  await prepareApplicationWeek(db,f.accountId,f.child,week,now);
+  const version='2.6.75.0',capability='effective-usage-1.60.1';
+  await db.prepare("UPDATE runtime_machines_v2 SET service_version=?1 WHERE id=?2").bind(version,f.scope.machineId).run();
+  const target={RUNTIME_DB:db,GUARDIAN_COMPUTER_USAGE:{fetch:async()=>Response.json({week,active:true,ready:true})}} as unknown as Env;
+  const call=(body?:unknown)=>routeV2(new Request('https://test/v2/machines/effective-usage'+
+    (body?'-ack':'')+'/v1?localUserId='+local+'&assignmentVersion=1'+(body?'':'&weekStart='+week),{
+    method:body?'POST':'GET',headers:{authorization:'Bearer '+f.token,'content-type':'application/json',
+      'X-Effective-Version':version,'X-Effective-Consumer':capability},
+    body:body?JSON.stringify(body):undefined}),target,now);
+  async function offer(){
+    const res=(await call())!;
+    expect(res.status).toBe(200);
+    const challenge=res.headers.get('X-Effective-Offer');
+    expect(challenge).toMatch(/^[0-9a-f-]{36}$/);
+    const {revision,days}=await res.json() as {revision:number;days:unknown[]};
+    expect(days.length).toBeGreaterThan(0);
+    return {version,capability,challenge,revision,weekStart:week};
+  }
+  const old=await offer();
+  await f.save(2,'app-a','blocked');
+  await expect(call(old)).rejects.toMatchObject({code:'STALE_RECEIPT'});
+  const current=await offer();
+  expect(current.revision).toBeGreaterThan(old.revision);
+  await expect(call({...current,version:'2.6.74.0'})).rejects.toMatchObject({code:'STALE_RECEIPT'});
+  expect(await (await call(current))!.json()).toEqual({state:'active',revision:current.revision,weekStart:week});
+  await expect(call(current)).rejects.toMatchObject({code:'STALE_RECEIPT'});
+});
+
+it('R5 断联后首个机器周读补记拉黑，管理明细、周额度与撤销对账，原发布不变',async()=>{
+  const f=await fixture(false);
+  const {id}=await f.publish(week,1,false);
+  const original=()=>db.prepare('SELECT manifest_json FROM runtime_application_account_manifests_v1 WHERE id=?').bind(id).first();
+  const frozen=await original();
+  let online=false;
+  const target={RUNTIME_DB:db,GUARDIAN_COMPUTER_USAGE:{fetch:async(req:Request)=>{
+    if(!online)throw Error('offline');
+    const body=await req.json() as {lookupWeek?:string};
+    expect(body.lookupWeek).toBe(week);
+    return Response.json({accountId:f.accountId,childId:f.child,week,activatedAt:dayStart(week),checkedAt:now});
+  }}} as unknown as Env;
+  const get=async()=>validateEffectiveUsageWeek(await(await routeV2(new Request(
+    'https://test/v2/machines/effective-usage/v1?localUserId='+local+'&assignmentVersion=1&weekStart='+week,
+    {headers:{authorization:'Bearer '+f.token}}),target,now))!.json(),{
+      source:'application',sourceId:f.scope.machineId,localUserId:local,assignmentVersion:1,childId:f.child,weekStart:week});
+  const page=()=>readApplicationIdentityUsage(db,f.accountId,f.child,dayStart(week),start+86400000);
+  const edit=(version:number,classification:string)=>putNativeApplicationChanges(db,f.accountId,f.child,
+    appPolicyEtag(version),{nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},classification}]},now,target);
+  await edit(1,'blocked');
+  await expect(get()).rejects.toMatchObject({code:'SOURCE_STATISTICS_UNAVAILABLE'});
+  online=true;
+  const first=await get();
+  expect(first.days[0]).toMatchObject({buckets:{rest:60},applicationHours:[{categories:{blocked:60}}]});
+  expect((await page()).applications[0]).toMatchObject({classifications:['blocked'],duration:60});
+  expect((await f.read()).days[0].bucketsSeconds.rest).toBe(60);
+  expect(await get()).toEqual(first);
+  online=false;
+  await edit(2,'study');
+  const restored=await get();
+  expect(restored.days[0]).toMatchObject({buckets:{study:60,rest:0}});
+  expect(restored.revision).toBe(first.revision+1);
+  expect((await f.read()).days[0].bucketsSeconds.rest).toBe(0);
+  expect((await page()).applications[0].classifications).toEqual(['study']);
+  expect(await original()).toEqual(frozen);
+});
+
+it('R5 首次启用从不可变策略恢复本周 Zen 式拉黑，复用统计和终端证据接口',async()=>{
+  const f=await fixture(false);
+  const {id}=await f.publish(week,1,false);
+  const original=()=>db.prepare('SELECT manifest_json,manifest_hash FROM runtime_application_account_manifests_v1 WHERE id=?').bind(id).first();
+  const frozen=await original();
+  const save=(version:number,change:object,at:number)=>putNativeApplicationChanges(db,f.accountId,f.child,
+    appPolicyEtag(version),{nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},...change}]},at);
+  const at=start+1000;
+  await save(1,{classification:'blocked'},at);
+  await save(2,{dailyQuotaMinutes:50},at+1);
+  expect((await f.get()).days).toEqual([]);
+  await Promise.all([prepareApplicationWeek(db,f.accountId,f.child,week,now),prepareApplicationWeek(db,f.accountId,f.child,week,now)]);
+  const recorded=()=>db.prepare(`SELECT version,classification,at_ms FROM effective_app_decisions_v1
+    WHERE account=? AND child=? AND at_ms>=? ORDER BY version`).bind(f.accountId,f.child,dayStart(week)).all().then(r=>r.results);
+  expect(await recorded()).toEqual([{version:2,classification:'blocked',at_ms:at}]);
+  const used=await f.get();
+  expect(used.days[0]).toMatchObject({totalSeconds:60,buckets:{rest:60}});
+  expect((await f.read()).days[0].bucketsSeconds.rest).toBe(60);
+  const stored=await original();
+  expect(stored).toEqual(frozen);
+
+  // The Guardian prepares history before setting its active marker. A save
+  // crossing that window must still be recorded by the normal policy path.
+  const envForSave={RUNTIME_DB:db,GUARDIAN_COMPUTER_USAGE:{fetch:async()=>{throw Error('offline');}}} as unknown as Env;
+  await putNativeApplicationChanges(db,f.accountId,f.child,appPolicyEtag(3),{
+    nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},classification:'unclassified'}]},at+2,envForSave);
+  expect(await recorded()).toEqual([{version:2,classification:'blocked',at_ms:at},
+    {version:4,classification:'unclassified',at_ms:at+2}]);
+  expect((await f.get()).days[0]).toMatchObject({totalSeconds:60,buckets:{composite:60,rest:0}});
+  expect((await f.read()).days[0].bucketsSeconds.rest).toBe(0);
+  expect(await original()).toEqual(frozen);
+});
+
+it('R5 首次启用拒绝损坏或冲突历史，原子回滚，连续改类可无重复恢复',async()=>{
+  const f=await fixture(false);
+  const write=(version:number,classification:string,at:number)=>putNativeApplicationChanges(db,f.accountId,f.child,
+    appPolicyEtag(version),{nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},classification}]},at);
+  await write(1,'study',start+1000);
+  await write(2,'blocked',start+2000);
+  await write(3,'other',start+3000);
+  const prepare=()=>prepareApplicationWeek(db,f.accountId,f.child,week,now);
+  const get=()=>readPreparedWeek(db,f.accountId,f.child,week);
+  const row=await db.prepare(`SELECT payload_hash FROM runtime_child_app_policy_versions_v1
+    WHERE child_id=? AND version=3`).bind(f.child).first<string>('payload_hash');
+  const setHash=(hash:string)=>db.prepare(`UPDATE runtime_child_app_policy_versions_v1 SET payload_hash=?
+    WHERE child_id=? AND version=3`).bind(hash,f.child).run();
+  await setHash('bad');
+  await expect(prepare()).rejects.toThrow('Invalid application policy hash');
+  expect(await get()).toBeNull();
+  await setHash(row!);
+  await db.prepare(`INSERT INTO effective_app_decisions_v1 VALUES(?,?,?,'app-a','blocked',?,3)`)
+    .bind(f.accountId,f.child,f.scope.machineId,start+2001).run();
+  await expect(prepare()).rejects.toThrow();
+  expect(await get()).toBeNull();
+  await db.prepare('DELETE FROM effective_app_decisions_v1 WHERE child=?').bind(f.child).run();
+  await prepare();await prepare();
+  expect(await get()).toBeTruthy();
+  expect((await db.prepare(`SELECT version,classification,at_ms FROM effective_app_decisions_v1
+    WHERE child=? ORDER BY version`).bind(f.child).all()).results).toEqual([
+      {version:2,classification:'study',at_ms:start+1000},{version:3,classification:'blocked',at_ms:start+2000},
+      {version:4,classification:'other',at_ms:start+3000}]);
+  await prepareApplicationWeek(db,f.accountId,f.child,'2026-12-21',now+604800000);
+  expect((await db.prepare('SELECT count(*) AS n FROM effective_app_decisions_v1 WHERE child=?').bind(f.child).first('n'))).toBe(3);
+});
+
+it('周初已有黑名单也按休息投影，撤销只改当周派生桶',async()=>{
+  const f=await fixture(false);
+  const at=dayStart(week);
+  await putNativeApplicationChanges(db,f.accountId,f.child,appPolicyEtag(1),{
+    nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},classification:'blocked'}]},at-500);
+  await f.publish(week,1,false);
+  await prepareApplicationWeek(db,f.accountId,f.child,week,now);
+  expect((await f.get()).days[0]).toMatchObject({buckets:{rest:60,other:0},totalSeconds:60});
+  await f.save(2,'app-a','study');
+  expect((await f.get()).days[0]).toMatchObject({buckets:{study:60,rest:0},totalSeconds:60});
+});
+
+it('R5 首次启用与并发保存核对最新版本，未验证的版本不能获准备标记',async()=>{
+  const f=await fixture(false);
+  const edit=(version:number,classification:string)=>putNativeApplicationChanges(db,f.accountId,f.child,
+    appPolicyEtag(version),{nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},classification}]},
+    start+version*1000);
+  await edit(1,'blocked');
+  let intercepted=false;
+  const racing=new Proxy(db,{get(target,property){
+    if(property==='batch')return async (statements:D1PreparedStatement[])=>{
+      if(!intercepted){intercepted=true;await edit(2,'study');}
+      return target.batch(statements);
+    };
+    const value=Reflect.get(target,property);
+    return typeof value==='function'?value.bind(target):value;
+  }});
+  await prepareApplicationWeek(racing,f.accountId,f.child,week,now);
+  expect(await readPreparedWeek(db,f.accountId,f.child,week)).toBeNull();
+  expect(await db.prepare('SELECT 1 FROM effective_app_decisions_v1 WHERE child=? AND at_ms>=?')
+    .bind(f.child,dayStart(week)).first()).toBeNull();
+  await prepareApplicationWeek(db,f.accountId,f.child,week,now);
+  expect(await readPreparedWeek(db,f.accountId,f.child,week)).toBeTruthy();
+  expect((await db.prepare('SELECT version,classification FROM effective_app_decisions_v1 WHERE child=? AND at_ms>=? ORDER BY version')
+    .bind(f.child,dayStart(week)).all()).results).toEqual([{version:2,classification:'blocked'},{version:3,classification:'study'}]);
+});

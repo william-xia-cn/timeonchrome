@@ -1,3 +1,4 @@
+import {appGate,beijingWeek} from './effectiveGate';
 import type {
   AppPolicyClassification,
   AppPolicyDocument,
@@ -393,7 +394,7 @@ export async function getAppPolicy(
 /** Current native object edits only; absent properties never reset stored policy. */
 export async function putNativeApplicationChanges(
   database: D1Database, accountId: string, childId: string,
-  expectedEtag: string | null, body: unknown, nowMs: number,
+  expectedEtag: string | null, body: unknown, nowMs: number, gateEnv?:Env,
 ): Promise<AppPolicyDocument> {
   if (!isRecord(body) || Object.keys(body).some(key => key !== 'nativeApplicationChanges')
     || !Array.isArray(body.nativeApplicationChanges) || body.nativeApplicationChanges.length !== 1) {
@@ -404,7 +405,7 @@ export async function putNativeApplicationChanges(
     || Object.keys(change).some(key => !['target', 'classification', 'specialApplication', 'dailyQuotaMinutes'].includes(key))
     || Object.keys(change.target).some(key => !['machineId', 'nativeId'].includes(key))
     || typeof change.target.machineId !== 'string' || typeof change.target.nativeId !== 'string'
-    || Object.keys(change).length < 2 || change.classification === 'unclassified') {
+    || Object.keys(change).length < 2 || ('classification' in change && typeof change.classification !== 'string')) {
     throw new HttpError(400, 'INVALID_NATIVE_APPLICATION_CONFIGURATION', '应用局部配置无效。');
   }
   const current = await getAppPolicy(database, accountId, childId);
@@ -415,6 +416,9 @@ export async function putNativeApplicationChanges(
   const same = (entry: {target: {machineId: string; nativeId: string}}) =>
     entry.target.machineId === target.machineId && entry.target.nativeId === target.nativeId;
   const previous = current.nativeApplications?.find(same);
+  const reset = change.classification === 'unclassified';
+  if (reset && (!previous || previous.classification === 'unclassified'))
+    throw new HttpError(400, 'INVALID_NATIVE_APPLICATION_CONFIGURATION', '仅能取消已明确设置的分类。');
   const entry = parseNativeApplicationConfigurations([{
     ...(previous || {target: change.target, classification: 'unclassified', specialApplication: false, dailyQuotaMinutes: null}),
     ...change,
@@ -423,7 +427,7 @@ export async function putNativeApplicationChanges(
   return putAppPolicy(database, accountId, childId, expectedEtag, {
     classifications: current.classifications, quotas: current.quotas, timeWindows: current.timeWindows,
     nativeApplications: [...(current.nativeApplications || []).filter(item => !same(item)), entry],
-  }, nowMs, quotaOnly);
+  }, nowMs, quotaOnly, reset ? JSON.stringify([target.machineId,target.nativeId]) : undefined,gateEnv);
 }
 
 // A pure addition of exact Mac blocks is not a request to rebuild product
@@ -483,6 +487,8 @@ export async function putAppPolicy(
   update: AppPolicyUpdate,
   nowMs: number,
   nativeQuotaOnly = false,
+  explicitReset?: string,
+  gateEnv?:Env,
 ): Promise<AppPolicyDocument> {
   const current = await getAppPolicy(database, accountId, childId);
   if (expectedEtag !== appPolicyEtag(current.version)) {
@@ -493,12 +499,13 @@ export async function putAppPolicy(
       JSON.stringify([entry.target.machineId, entry.target.nativeId]);
     const previous = new Map((current.nativeApplications || []).map(entry => [key(entry), entry]));
     const next = new Map(update.nativeApplications.map(entry => [key(entry), entry]));
-    if (update.nativeApplications.some(entry => !nativeQuotaOnly && entry.classification === 'unclassified'
+    if (update.nativeApplications.some(entry => typeof entry.classification !== 'string')
+      || update.nativeApplications.some(entry => key(entry)!==explicitReset && !nativeQuotaOnly && entry.classification === 'unclassified'
       && previous.get(key(entry))?.classification !== 'unclassified')
       || [...previous].some(([id, entry]) => entry.classification !== 'unclassified'
-        && (!next.has(id) || next.get(id)?.classification === 'unclassified'))) {
+        && (!next.has(id) || (id!==explicitReset && next.get(id)?.classification === 'unclassified')))) {
       throw new HttpError(400, 'APPLICATION_CLASSIFICATION_REQUIRED',
-        '未归类是缺省状态，不能作为归类操作；已归类应用可改为其他时间。');
+        '请使用单个应用的取消分类操作，不能从整份配置推断撤销。');
     }
   }
   if(update.nativeApplications!==undefined&&update.nativeApplications.length){
@@ -563,6 +570,36 @@ export async function putAppPolicy(
       account_id,child_id,version,payload_json,payload_hash,effective_at_ms,created_at_ms
     ) VALUES(?1,?2,?3,?4,?5,?6,?6)
   `).bind(accountId, childId, version, payloadJson, await sha256Hex(payloadJson), nowMs)];
+  const beforeNative = new Map((current.nativeApplications ?? []).map(entry =>
+    [JSON.stringify([entry.target.machineId,entry.target.nativeId]),entry.classification]));
+  const decisions = (update.nativeApplications ?? []).filter(entry => {
+    const key = JSON.stringify([entry.target.machineId,entry.target.nativeId]);
+    return (entry.classification !== 'unclassified' || key === explicitReset)
+      && beforeNative.get(key) !== entry.classification;
+  });
+  // 黑名单和撤销只依赖当前已认证范围及本地事务，不在安全写入路径等待统计服务。
+  if (decisions.length && gateEnv) {
+    const safety = decisions.every(entry => entry.classification === 'blocked' ||
+      beforeNative.get(JSON.stringify([entry.target.machineId,entry.target.nativeId])) === 'blocked');
+    const week = beijingWeek(nowMs);
+    if (!safety) {
+      const state = await appGate(gateEnv,accountId,childId,nowMs);
+      if ('unknown' in state && !state.active)
+        throw new HttpError(503,'SOURCE_STATISTICS_UNAVAILABLE','暂时无法核实本周统计状态，请重试。');
+    }
+    // 在同一个 batch 内判断周标记，避免与恢复、并发启用交错造成漏记或双写。
+    const known = `(EXISTS(SELECT 1 FROM effective_app_week_v1 WHERE account=?1 AND child=?2 AND week=?6)
+      OR EXISTS(SELECT 1 FROM effective_app_week_history_v1 WHERE account=?1 AND child=?2 AND week=?6))`;
+    const rows = `SELECT ?1,?2,json_extract(value,'$.target.machineId'),json_extract(value,'$.target.nativeId'),
+      json_extract(value,'$.classification'),?3,?4`;
+    const values = [accountId,childId,nowMs,version,JSON.stringify(decisions),week];
+    statements.push(database.prepare(`INSERT INTO effective_app_decisions_v1
+      (account,child,machine,native_id,classification,at_ms,version)
+      ${rows} FROM json_each(?5) WHERE ${known}`).bind(...values));
+    if (safety) statements.push(database.prepare(`INSERT INTO effective_app_safety_pending_v1
+      (account,child,machine,native_id,classification,at_ms,version,week)
+      ${rows},?6 FROM json_each(?5) WHERE NOT ${known}`).bind(...values));
+  }
   for (const entry of completeUpdate.classifications) statements.push(database.prepare(`
     INSERT INTO ${entry.classification === 'other'
       ? 'runtime_app_classification_history_other_v1' : 'runtime_app_classification_history_v1'}(

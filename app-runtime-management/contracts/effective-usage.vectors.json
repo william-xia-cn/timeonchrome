@@ -1,0 +1,177 @@
+{
+  "web": {
+    "schemaVersion": 1,
+    "source": "web",
+    "childId": "fixture",
+    "sourceId": "dev",
+    "localUserId": null,
+    "assignmentVersion": null,
+    "weekStart": "2026-12-14",
+    "revision": 9,
+    "days": [
+      {
+        "date": "2026-12-14",
+        "baseRevision": 4,
+        "rawFactHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "settledThroughMs": 1797213720000,
+        "complete": true,
+        "reasonCodes": [],
+        "totalSeconds": 120,
+        "specialSeconds": 0,
+        "buckets": {
+          "study": 0,
+          "composite": 60,
+          "rest": 60,
+          "other": 0
+        },
+        "changes": [
+          {
+            "objectKey": "site",
+            "segmentId": "s",
+            "hour": 10,
+            "fromBucket": "composite",
+            "toBucket": "rest",
+            "seconds": 60
+          }
+        ],
+        "intervals": [
+          {
+            "segmentId": "s",
+            "bucket": "rest",
+            "startMs": 1797213600000,
+            "endMs": 1797213660000,
+            "seconds": 60
+          },
+          {
+            "segmentId": "s",
+            "bucket": "composite",
+            "startMs": 1797213660000,
+            "endMs": 1797213720000,
+            "seconds": 60
+          }
+        ]
+      }
+    ]
+  },
+  "app": {
+    "schemaVersion": 1,
+    "source": "application",
+    "childId": "fixture",
+    "sourceId": "machine",
+    "localUserId": "user",
+    "assignmentVersion": 3,
+    "weekStart": "2026-12-14",
+    "revision": 10,
+    "days": [
+      {
+        "date": "2026-12-14",
+        "baseRevision": 4,
+        "rawFactHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "settledThroughMs": 1797213720000,
+        "complete": false,
+        "reasonCodes": [
+          "NEED_GROUPS"
+        ],
+        "totalSeconds": 120,
+        "specialSeconds": 0,
+        "buckets": {
+          "study": 120,
+          "composite": 0,
+          "rest": 0,
+          "other": 0
+        },
+        "changes": [],
+        "intervals": []
+      }
+    ],
+    "evidenceRequests": [
+      {
+        "date": "2026-12-14",
+        "baseRevision": 4,
+        "rawFactHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "boundariesMs": [
+          1797213660000
+        ],
+        "objects": [
+          "A",
+          "B",
+          "C"
+        ]
+      }
+    ]
+  },
+  "ab": {
+    "schemaVersion": 1,
+    "date": "2026-12-14",
+    "baseRevision": 4,
+    "rawFactHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "boundariesMs": [
+      1797213660000
+    ],
+    "objects": [
+      "A",
+      "B",
+      "C"
+    ],
+    "complete": true,
+    "reasonCodes": [],
+    "groups": [
+      {
+        "hour": 10,
+        "window": 0,
+        "members": [
+          0,
+          1
+        ],
+        "confirmedTails": [],
+        "seconds": 60
+      },
+      {
+        "hour": 10,
+        "window": 1,
+        "members": [
+          2
+        ],
+        "confirmedTails": [],
+        "seconds": 60
+      }
+    ]
+  },
+  "ac": {
+    "schemaVersion": 1,
+    "date": "2026-12-14",
+    "baseRevision": 4,
+    "rawFactHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "boundariesMs": [
+      1797213660000
+    ],
+    "objects": [
+      "A",
+      "B",
+      "C"
+    ],
+    "complete": true,
+    "reasonCodes": [],
+    "groups": [
+      {
+        "hour": 10,
+        "window": 0,
+        "members": [
+          0,
+          2
+        ],
+        "confirmedTails": [],
+        "seconds": 60
+      },
+      {
+        "hour": 10,
+        "window": 1,
+        "members": [
+          1
+        ],
+        "confirmedTails": [],
+        "seconds": 60
+      }
+    ]
+  }
+}

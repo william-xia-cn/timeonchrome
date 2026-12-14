@@ -1,3 +1,4 @@
+import {projectWeb} from './effectiveWebUsage';
 import { Env } from '../db/middleware';
 import { canonicalDeviceAccountJson, hashDeviceAccountValue } from '../../../extension/core/device-account-v2.js';
 import { getBeijingWeekPeriod } from '../../../extension/core/profile-account-v2.js';
@@ -151,17 +152,20 @@ export async function createOrReuseProfileAccountSnapshotV2(env: Env, profileId:
   ).bind(profileId, weekStart).first<any>();
   if (!head) return null;
   const now = Date.now();
-  const corrections = await listUsageAccountingCorrections(env, profileId, {
+  const legacy = await listUsageAccountingCorrections(env, profileId, {
     from: period.weekStart,
     to: period.weekEnd,
   });
-  const correctionVersion = corrections.reduce((latest, row) => Math.max(latest, row.createdAt), 0);
+  const legacyVersion = legacy.reduce((latest, row) => Math.max(latest, row.createdAt), 0);
   // 通用更正读取器的旧容错可能返回[]；快照回退不能据此误认更正版本为0。
   const correctionHead = await env.DB.prepare(`SELECT COUNT(*) AS count, COALESCE(MAX(created_at), 0) AS version
     FROM usage_segment_corrections_v1 WHERE profile_id = ? AND date >= ? AND date <= ?`)
     .bind(profileId, period.weekStart, period.weekEnd).first<{count: number; version: number}>();
-  if (!correctionHead || Number(correctionHead.count) !== corrections.length || Number(correctionHead.version) !== correctionVersion)
+  if (!correctionHead || Number(correctionHead.count) !== legacy.length || Number(correctionHead.version) !== legacyVersion)
     throw new Error('PROFILE_ACCOUNT_CORRECTIONS_UNAVAILABLE');
+  const {corrections,affected,revision,hasDecisions,missing}=await projectWeb(env,profileId,period.weekStart,period.weekEnd);
+  // 无改类或既有更正时保留原有整份备用快照机制；有决定时必须同时匹配派生版本。
+  const correctionVersion=hasDecisions||legacy.length?4000000000000+revision:0;
   const reusable = await env.DB.prepare(
     `SELECT id FROM profile_account_read_snapshots_v2
       WHERE profile_id = ? AND week_start = ? AND source_generation_id = ?
@@ -183,6 +187,17 @@ export async function createOrReuseProfileAccountSnapshotV2(env: Env, profileId:
     incompleteDevices: week.incompleteDevices}) !== week.totalHash) throw new Error('PROFILE_ACCOUNT_WEEK_HASH_MISMATCH');
   const baseAccounts = (await listPublishedDeviceAccountsForWeek(env, profileId, weekStart,
     week.deviceVersionVector)).map(compactDeviceAccount);
+  const unavailable=new Set(missing.map(m=>m.deviceId));
+  for(const [a,day] of affected){
+    const base=baseAccounts.find(b=>b.deviceId===a.deviceId&&b.date===a.date&&b.revision===a.revision&&
+      b.manifestId===a.manifestId&&b.rawFactHash===a.rawFactHash);
+    if(!base)throw new Error('WEB_EFFECTIVE_SOURCE_CHANGED');
+    if(!day.complete){
+      unavailable.add(a.deviceId);
+      base.complete=false;
+      base.effectiveReasonCodes=['EFFECTIVE_USAGE_INCOMPLETE',...day.reasonCodes];
+    }
+  }
   const accounts = applyCorrectionsToCompactDeviceAccounts(baseAccounts, corrections);
   const profileTotal = summarizeCompactDeviceAccounts(accounts);
   const totalHash = corrections.length > 0
@@ -199,7 +214,7 @@ export async function createOrReuseProfileAccountSnapshotV2(env: Env, profileId:
     pages.push({ payload, pageHash: await hashDeviceAccountValue(payload) });
   }
   const deviceCompleteness = await readDeviceCompleteness(env, profileId, period.weekStart, accounts);
-  const incompleteDevices = [...new Set([...(week.incompleteDevices || []), ...deviceCompleteness.missingDevices])].sort();
+  const incompleteDevices = [...new Set([...(week.incompleteDevices || []), ...deviceCompleteness.missingDevices,...unavailable])].sort();
   const metadata = {
     schemaVersion: 2,
     period,
@@ -209,8 +224,10 @@ export async function createOrReuseProfileAccountSnapshotV2(env: Env, profileId:
     deviceVersionVector: week.deviceVersionVector,
     profileTotal,
     completeness: {
-      complete: week.complete && deviceCompleteness.inventoryAvailable === true && deviceCompleteness.missingDevices.length === 0 && deviceCompleteness.incompatibleDevices.length === 0,
+      complete: !incompleteDevices.length && week.complete && deviceCompleteness.inventoryAvailable === true && deviceCompleteness.missingDevices.length === 0 && deviceCompleteness.incompatibleDevices.length === 0,
       ...deviceCompleteness,
+      effectiveRevision:revision,
+      ...(missing.length?{effectiveMissingDays:missing}:{}),
       incompleteDevices,
     },
     totalHash,
@@ -248,7 +265,7 @@ export async function createOrReuseProfileAccountSnapshotV2(env: Env, profileId:
   ]); } catch { console.warn('PROFILE_ACCOUNT_SNAPSHOT_CLEANUP_FAILED'); }
   return readSnapshotRow(env, snapshotId, profileId);
   } catch (error) {
-    if (error instanceof Error && error.message === 'PROFILE_ACCOUNT_SOURCE_SCOPE_MISMATCH') throw error;
+    if (error instanceof Error && ['PROFILE_ACCOUNT_SOURCE_SCOPE_MISMATCH','WEB_EFFECTIVE_SOURCE_CHANGED'].includes(error.message)) throw error;
     // 更正版本已经成功读取；无法确定更正版本时不会进入这个回退分支。
     const previous = await env.DB.prepare(`SELECT id FROM profile_account_read_snapshots_v2
       WHERE profile_id = ? AND week_start = ? AND correction_version = ? AND expires_at > ?

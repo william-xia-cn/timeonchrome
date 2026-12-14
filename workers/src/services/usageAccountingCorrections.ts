@@ -6,6 +6,7 @@ const AUTO_CORRECTION_MAX_BATCHES = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export type UsageAccountingCorrection = {
+  reasonCode?: string;
   id: string;
   batchId: string;
   segmentId: string;
@@ -228,6 +229,7 @@ export async function processRestrictedReattributions(
 
 function mapRow(row: any): UsageAccountingCorrection {
   return {
+    reasonCode: row.reason_code,
     id: row.id, batchId: row.batch_id, segmentId: row.segment_id,
     profileId: row.profile_id, deviceId: row.device_id, date: row.date, domain: row.domain,
     startMs: Number(row.start_ms), endMs: Number(row.end_ms), durationSeconds: Number(row.duration_seconds),
@@ -261,7 +263,7 @@ export async function listUsageAccountingCorrections(
     ).bind(...binds).all<any>();
     return (result.results || []).map(mapRow);
   } catch {
-    return [];
+    throw new Error('PROFILE_ACCOUNT_CORRECTIONS_UNAVAILABLE');
   }
 }
 
@@ -369,7 +371,7 @@ export async function listDeviceIntervalEvidencePage(
     nextOffset: offset + items.length < total ? offset + items.length : null };
 }
 
-function correctionHourSlices(correction: UsageAccountingCorrection) {
+export function correctionHourSlices(correction: UsageAccountingCorrection) {
   const total = Math.max(0, correction.durationSeconds);
   if (correction.endMs <= correction.startMs) return [{ hourKey: new Date(correction.startMs + 8 * 3600000).toISOString().slice(0, 13), seconds: total }];
   const raw: Array<{ hourKey: string; ms: number; seconds: number; remainder: number }> = [];
@@ -397,14 +399,29 @@ function rowIdentity(row: any, kind: 'daily_domain' | 'hourly_domain' | 'daily_t
     row.channel, row.mode, target ? row.quota_bucket : ''].join('\u0000');
 }
 
+function uniqueCorrections(input: UsageAccountingCorrection[]) {
+  const seen = new Map<string, UsageAccountingCorrection>();
+  for (const row of input) {
+    const key = JSON.stringify([row.profileId, row.deviceId, row.date, row.segmentId]);
+    const prior = seen.get(key);
+    if (!Number.isSafeInteger(row.durationSeconds) || row.durationSeconds < 0 ||
+        (prior && JSON.stringify(prior) !== JSON.stringify(row))) throw new Error('CORRECTION_CONFLICT');
+    seen.set(key, row);
+  }
+  return [...seen.values()];
+}
+
 export function applyCorrectionsToV1StatsRows(
   sourceRows: any[], corrections: UsageAccountingCorrection[], kind: 'daily_domain' | 'hourly_domain' | 'daily_target' | 'hourly_target'
 ) {
   const rows = (sourceRows || []).map((row) => ({ ...row }));
   const hourly = kind.startsWith('hourly');
   const target = kind.endsWith('target');
-  for (const correction of corrections) {
+  const available = rows.map(row => Number(row.duration_seconds));
+  for (const correction of uniqueCorrections(corrections)) {
     const slices = hourly ? correctionHourSlices(correction) : [{ hourKey: null, seconds: correction.durationSeconds }];
+    if (slices.reduce((sum, slice) => sum + slice.seconds, 0) !== correction.durationSeconds)
+      throw new Error('CORRECTION_HOUR_MISMATCH');
     for (const slice of slices) {
       if (slice.seconds <= 0) continue;
       const subject = target ? (correction.managedTargetId || `fallback:domain:${correction.domain}`) : correction.domain;
@@ -414,7 +431,9 @@ export function applyCorrectionsToV1StatsRows(
         mode: correction.originalMode, quota_bucket: correction.originalQuotaBucket || correction.originalMode,
       };
       const originalIndex = rows.findIndex((row) => rowIdentity(row, kind) === rowIdentity(originalLookup, kind));
-      if (originalIndex < 0 || Number(rows[originalIndex].duration_seconds || 0) < slice.seconds) continue;
+      if (!Number.isSafeInteger(available[originalIndex]) || available[originalIndex] < slice.seconds)
+        throw new Error('CORRECTION_SOURCE_INSUFFICIENT');
+      available[originalIndex] -= slice.seconds;
       const original = rows[originalIndex];
       original.duration_seconds = Number(original.duration_seconds || 0) - slice.seconds;
       if (Number.isFinite(Number(original.segments_count))) original.segments_count = Math.max(0, Number(original.segments_count) - 1);
@@ -468,7 +487,9 @@ export function compactUsageAccountingCorrectionDeltas(rows: UsageAccountingCorr
 function adjustBucket(rows: any[], keyFields: string[], lookup: Record<string, string>, delta: number) {
   const key = keyFields.map((field) => lookup[field] || '').join('\u0000');
   const found = rows.find((row) => keyFields.map((field) => row[field] || '').join('\u0000') === key);
-  if (found) found.durationSeconds = Math.max(0, Number(found.durationSeconds || 0) + delta);
+  if (delta < 0 && (!found || !Number.isSafeInteger(found.durationSeconds) || found.durationSeconds < -delta))
+    throw new Error('CORRECTION_SOURCE_INSUFFICIENT');
+  if (found) found.durationSeconds += delta;
   else if (delta > 0) rows.push({ ...lookup, durationSeconds: delta });
   for (let index = rows.length - 1; index >= 0; index--) {
     if (Number(rows[index].durationSeconds || 0) <= 0) rows.splice(index, 1);
@@ -477,7 +498,9 @@ function adjustBucket(rows: any[], keyFields: string[], lookup: Record<string, s
 
 export function applyCorrectionsToCompactDeviceAccounts(accounts: any[], corrections: UsageAccountingCorrection[]): any[] {
   const copies = accounts.map((account) => JSON.parse(JSON.stringify(account)));
-  for (const correction of corrections) {
+  // 先在原版本上完成整组扣减；任何转入都不能用于证明原桶余额。
+  const credits: Array<() => void> = [];
+  for (const correction of uniqueCorrections(corrections)) {
     const account = copies.find((item) => item.deviceId === correction.deviceId && item.date === correction.date);
     if (!account || correction.durationSeconds <= 0) continue;
     account.accountingCorrections = account.accountingCorrections || [];
@@ -492,14 +515,15 @@ export function applyCorrectionsToCompactDeviceAccounts(accounts: any[], correct
     });
     const seconds = correction.durationSeconds;
     adjustBucket(account.total.byChannelMode, ['channel', 'mode'], { channel: correction.channel, mode: correction.originalMode }, -seconds);
-    adjustBucket(account.total.byChannelMode, ['channel', 'mode'], { channel: correction.channel, mode: correction.effectiveMode }, seconds);
+    credits.push(() => adjustBucket(account.total.byChannelMode, ['channel', 'mode'], { channel: correction.channel, mode: correction.effectiveMode }, seconds));
     adjustBucket(account.total.byQuotaBucket, ['quotaBucket'], { quotaBucket: correction.originalQuotaBucket || correction.originalMode }, -seconds);
-    adjustBucket(account.total.byQuotaBucket, ['quotaBucket'], { quotaBucket: correction.effectiveQuotaBucket }, seconds);
+    credits.push(() => adjustBucket(account.total.byQuotaBucket, ['quotaBucket'], { quotaBucket: correction.effectiveQuotaBucket }, seconds));
     if (correction.channel === 'active') {
       adjustBucket(account.quotaProjection.byQuotaBucket, ['quotaBucket'], { quotaBucket: correction.originalQuotaBucket || correction.originalMode }, -seconds);
-      adjustBucket(account.quotaProjection.byQuotaBucket, ['quotaBucket'], { quotaBucket: correction.effectiveQuotaBucket }, seconds);
+      credits.push(() => adjustBucket(account.quotaProjection.byQuotaBucket, ['quotaBucket'], { quotaBucket: correction.effectiveQuotaBucket }, seconds));
     }
   }
+  for (const credit of credits) credit();
   return copies;
 }
 

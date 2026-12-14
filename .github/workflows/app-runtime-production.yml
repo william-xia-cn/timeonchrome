@@ -36,6 +36,14 @@ on:
         description: Approved exact-tree Worker-only release; retain 0011 unapplied
         type: boolean
         default: false
+      prepare_effective_web_storage:
+        description: Only Guardian 034, all deployment and other migration inputs must be false
+        type: boolean
+        default: false
+      prepare_blacklist_rest_storage:
+        description: Apply only the approved Guardian 035 accounting revision migration
+        type: boolean
+        default: false
       prepare_shared_access_shadow:
         description: D-114 only; provision Guardian 033 and contribution intake, keep execution off
         type: boolean
@@ -64,10 +72,15 @@ jobs:
         with: { node-version: 22, cache: npm }
       - name: Release preflight
         env:
+          STORAGE_ONLY: ${{ inputs.prepare_effective_web_storage }}
+          OTHER_ACTION: ${{ inputs.deploy_runtime_worker || inputs.deploy_guardian_worker || inputs.deploy_runtime_pages || inputs.deploy_main_pages || inputs.apply_runtime_migrations || inputs.prepare_shared_access_shadow || inputs.bootstrap_computer_usage_rpc || inputs.defer_0011_macos_enrollment_hotfix }}
+          BLACKLIST_REST_STORAGE_ONLY: ${{ inputs.prepare_blacklist_rest_storage }}
           BOOTSTRAP_COMPUTER_USAGE_RPC: ${{ inputs.bootstrap_computer_usage_rpc }}
           DEPLOY_BOTH_WORKERS: ${{ inputs.deploy_runtime_worker && inputs.deploy_guardian_worker }}
           PREPARE_SHARED_ACCESS_SHADOW: ${{ inputs.prepare_shared_access_shadow }}
         run: |
+          if [[ "$BLACKLIST_REST_STORAGE_ONLY" == true && ( "$STORAGE_ONLY" == true || "$OTHER_ACTION" == true ) ]]; then echo '035 is migration-only' >&2; exit 1; fi
+          if [[ "$STORAGE_ONLY" == true && "$OTHER_ACTION" == true ]]; then echo '034 is migration-only' >&2; exit 1; fi
           if [[ "$BOOTSTRAP_COMPUTER_USAGE_RPC" == true && "$DEPLOY_BOTH_WORKERS" != true ]]; then
             echo 'RPC bootstrap requires both Worker deployments' >&2
             exit 1
@@ -85,7 +98,7 @@ jobs:
       - name: Exact SHA CI gates
         env:
           REQUIRE_RUNTIME_CI: ${{ inputs.deploy_runtime_worker || inputs.deploy_runtime_pages || inputs.apply_runtime_migrations }}
-          REQUIRE_GUARDIAN_CI: ${{ inputs.deploy_guardian_worker }}
+          REQUIRE_GUARDIAN_CI: ${{ inputs.deploy_guardian_worker || inputs.prepare_effective_web_storage || inputs.prepare_blacklist_rest_storage }}
           REQUIRE_MAIN_CONSOLE_CI: ${{ inputs.deploy_main_pages }}
         run: |
           require_successful_workflow() {
@@ -112,6 +125,92 @@ jobs:
         run: |
           npx wrangler secret list --config ../../workers/wrangler.toml > "$RUNNER_TEMP/d114-secret-names.json"
           node -e 'const names=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(!names.some(x=>x.name==="SHARED_WEB_SOURCE_BINDING_PRIVATE_JWK"))throw Error("Dedicated source proof key must be configured before shadow preparation")' "$RUNNER_TEMP/d114-secret-names.json"
+      - name: Guardian 034 isolated preparation and verification
+        id: effective_web_storage
+        if: inputs.prepare_effective_web_storage || inputs.prepare_blacklist_rest_storage || inputs.deploy_guardian_worker
+        working-directory: app-runtime-management/backend
+        run: |
+          # Legacy Guardian migrations were also applied outside Wrangler. Never replay that list.
+          node - <<'NODE_SHARED_STORAGE'
+          const fs = require('fs'), path = require('path');
+          const root = path.resolve('../..');
+          const toml = fs.readFileSync(path.join(root, 'workers/wrangler.toml'), 'utf8');
+          const blocks = toml.match(/\[\[d1_databases\]\]([\s\S]*?)(?=\n\[|$)/g) || [];
+          if (blocks.length !== 1) throw new Error('Expected one Guardian database');
+          const field = name => blocks[0].match(new RegExp('^' + name + '\\s*=\\s*"([^"\\r\\n]+)"', 'm'))?.[1];
+          const databaseId = field('database_id');
+          if (field('binding') !== 'DB' || field('database_name') !== 'guardian-db'
+              || !/^[a-f0-9-]{36}$/.test(databaseId || '')) throw new Error('Guardian storage identity mismatch');
+          const directory = path.join(process.env.RUNNER_TEMP, 'guardian-034');
+          const migrations = path.join(directory, 'migrations');
+          fs.mkdirSync(directory); fs.mkdirSync(migrations);
+          const source = path.join(root, 'workers/migrations/034_effective_web_usage.sql');
+          const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(source, 'utf8').replace(/\r\n/g, '\n')).digest('hex');
+          if (digest !== '3744e7f017101f213bced68157dd604dbcef0fd04ac1132a0c80153e051d3a4f') throw new Error('Guardian 034 content mismatch');
+          fs.copyFileSync(source,
+            path.join(migrations, '034_effective_web_usage.sql'));
+          fs.writeFileSync(path.join(directory, 'wrangler.json'), JSON.stringify({ name: 'guardian-api',
+            compatibility_date: '2024-09-01', d1_databases: [{ binding: 'DB', database_name: 'guardian-db',
+              database_id: databaseId, migrations_dir: migrations }] }));
+          NODE_SHARED_STORAGE
+          config="$RUNNER_TEMP/guardian-034/wrangler.json"
+          set -euo pipefail
+          npx wrangler d1 migrations list guardian-db --config "$config" --remote | tee guardian-derived-pending.txt
+          actual="$( { grep -oE '[0-9]+_[A-Za-z0-9_-]+\.sql' guardian-derived-pending.txt || true; } | awk '!seen[$0]++' | paste -sd, -)"
+          if [ -n "$actual" ] && [ "$actual" != '034_effective_web_usage.sql' ]; then
+            echo 'Unexpected Guardian derived migration' >&2
+            exit 1
+          fi
+          if [ -n "$actual" ]; then
+            test "${{ inputs.prepare_effective_web_storage }}" = true || { echo "Guardian 034 requires separate approval"; exit 1; }
+            npx wrangler d1 migrations apply guardian-db --config "$config" --remote
+            echo "applied=$actual" >> "$GITHUB_OUTPUT"
+          fi
+          npx wrangler d1 execute guardian-db --remote --config "$config" --json --command "SELECT COUNT(*) AS objects FROM sqlite_schema WHERE (type='table' AND name IN ('effective_web_decisions_v1','effective_web_clock_v1','effective_web_week_v1','effective_web_client_v1')) OR (type='index' AND name IN ('web_effective_save','web_effective_week','web_effective_request')) OR (type='trigger' AND name IN ('web_effective_raw_0','web_effective_raw_1','web_effective_raw_2','web_effective_clock_0','web_effective_clock_1','web_effective_clock_2','web_effective_clock_3','web_effective_clock_4','web_effective_clock_5','web_effective_clock_6','effective_reset_device','effective_remove_device','effective_version_device')); SELECT COUNT(*) AS unsafe FROM sqlite_schema WHERE type='trigger' AND name='web_effective_review'" > "$RUNNER_TEMP/guardian-034.json"
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(r.length!==2||!r.every(s=>s.success===true)||r[0].results[0].objects!==20||r[1].results[0].unsafe!==0) throw Error("Guardian 034 verification failed")' "$RUNNER_TEMP/guardian-034.json"
+      - name: Guardian 035 isolated preparation and verification
+        id: blacklist_rest_storage
+        if: inputs.prepare_blacklist_rest_storage || inputs.deploy_guardian_worker
+        working-directory: app-runtime-management/backend
+        run: |
+          # Legacy Guardian migrations were also applied outside Wrangler. Never replay that list.
+          node - <<'NODE_SHARED_STORAGE'
+          const fs = require('fs'), path = require('path');
+          const root = path.resolve('../..');
+          const toml = fs.readFileSync(path.join(root, 'workers/wrangler.toml'), 'utf8');
+          const blocks = toml.match(/\[\[d1_databases\]\]([\s\S]*?)(?=\n\[|$)/g) || [];
+          if (blocks.length !== 1) throw new Error('Expected one Guardian database');
+          const field = name => blocks[0].match(new RegExp('^' + name + '\\s*=\\s*"([^"\\r\\n]+)"', 'm'))?.[1];
+          const databaseId = field('database_id');
+          if (field('binding') !== 'DB' || field('database_name') !== 'guardian-db'
+              || !/^[a-f0-9-]{36}$/.test(databaseId || '')) throw new Error('Guardian storage identity mismatch');
+          const directory = path.join(process.env.RUNNER_TEMP, 'guardian-035');
+          const migrations = path.join(directory, 'migrations');
+          fs.mkdirSync(directory); fs.mkdirSync(migrations);
+          const source = path.join(root, 'workers/migrations/035_blacklist_rest_revision.sql');
+          const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(source, 'utf8').replace(/\r\n/g, '\n')).digest('hex');
+          if (digest !== 'f6fa0cbb26847edad68b2deef02357de80fdfed8de16b5ca4770e21efb41476d') throw new Error('Guardian 035 content mismatch');
+          fs.copyFileSync(source,
+            path.join(migrations, '035_blacklist_rest_revision.sql'));
+          fs.writeFileSync(path.join(directory, 'wrangler.json'), JSON.stringify({ name: 'guardian-api',
+            compatibility_date: '2024-09-01', d1_databases: [{ binding: 'DB', database_name: 'guardian-db',
+              database_id: databaseId, migrations_dir: migrations }] }));
+          NODE_SHARED_STORAGE
+          config="$RUNNER_TEMP/guardian-035/wrangler.json"
+          set -euo pipefail
+          npx wrangler d1 migrations list guardian-db --config "$config" --remote | tee guardian-derived-pending.txt
+          actual="$( { grep -oE '[0-9]+_[A-Za-z0-9_-]+\.sql' guardian-derived-pending.txt || true; } | awk '!seen[$0]++' | paste -sd, -)"
+          if [ -n "$actual" ] && [ "$actual" != '035_blacklist_rest_revision.sql' ]; then
+            echo 'Unexpected Guardian derived migration' >&2
+            exit 1
+          fi
+          if [ -n "$actual" ]; then
+            test "${{ inputs.prepare_blacklist_rest_storage }}" = true || { echo "Guardian 035 requires separate approval"; exit 1; }
+            npx wrangler d1 migrations apply guardian-db --config "$config" --remote
+            echo "applied=$actual" >> "$GITHUB_OUTPUT"
+          fi
+          npx wrangler d1 execute guardian-db --remote --config "$config" --json --command "SELECT COUNT(*) AS applied FROM d1_migrations WHERE name='035_blacklist_rest_revision.sql'" > "$RUNNER_TEMP/guardian-035.json"
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(r[0]?.results[0]?.applied!==1)throw Error("Guardian 035 verification failed")' "$RUNNER_TEMP/guardian-035.json"
       - name: Runtime migrations
         id: migrations
         if: inputs.deploy_runtime_worker || inputs.apply_runtime_migrations
@@ -268,7 +367,7 @@ jobs:
           RELEASE_STEPS: ${{ toJSON(steps) }}
           RELEASE_JOB_STATUS: ${{ job.status }}
           APPLIED_RUNTIME_MIGRATIONS: ${{ steps.migrations.outputs.applied }}
-          APPLIED_GUARDIAN_MIGRATIONS: ${{ steps.shared_web_storage.outputs.applied }}
+          APPLIED_GUARDIAN_MIGRATIONS: ${{ steps.effective_web_storage.outputs.applied || steps.shared_web_storage.outputs.applied }}
           PREPARE_SHARED_ACCESS_SHADOW: ${{ inputs.prepare_shared_access_shadow }}
           DEPLOY_RUNTIME_WORKER: ${{ inputs.deploy_runtime_worker }}
           DEPLOY_RUNTIME_PAGES: ${{ inputs.deploy_runtime_pages }}

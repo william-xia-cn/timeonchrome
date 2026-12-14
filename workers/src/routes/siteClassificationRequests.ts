@@ -1,3 +1,4 @@
+import {reviewWrite,webWrites} from '../services/effectiveGate';
 import { json, Env, verifyAccountToken } from '../db/middleware';
 import { matchDomain as matchDomainV12 } from '../../../extension/core/domain-semantics.js';
 import { resolveManagedTargetAttribution } from '../../../extension/core/managed-targets.js';
@@ -13,7 +14,7 @@ import {
 import { deviceUnboundResponse, verifyDeviceToken } from './deviceIdentity';
 import { applySystemAccessDefaultsToProfileConfig, getSystemAccessConfig } from '../config/system-access-config';
 import { processRestrictedReattributions } from '../services/usageAccountingCorrections';
-import { mutateProfileConfig } from '../services/profileConfigMutation';
+
 
 export function normalizeSiteClassificationDecisionForWorker(value: unknown): string | null {
   if (value === 'other') return 'other';
@@ -108,8 +109,9 @@ export async function approveOtherSiteRequest(
         decision_target_type = ?, decision_normalized_value = ?, decided_at = ?, updated_at = ?
         WHERE id = ? AND profile_id = ? AND status = 'pending' AND changes() = 1`)
         .bind(target.targetType, target.normalizedValue, now, now, requestId, profileId),
+      ...(await webWrites(env,profileId,now)?[reviewWrite(env.DB,profileId,[requestId],now,version+1)]:[]),
     ]);
-    if (Number(results[0].meta?.changes || 0) !== 1) continue;
+    if (!Number(results[1].meta?.changes)) continue;
     const updated = await env.DB.prepare(
       `SELECT * FROM site_classification_requests_v1 WHERE id = ? AND profile_id = ?`
     ).bind(requestId, profileId).first<any>();
@@ -381,13 +383,7 @@ function removeHost(list: string[] = [], host: string) {
   return list.filter((item) => !sameHostRule(item, host));
 }
 
-async function applyDecisionToProfileConfig(env: Env, profileId: string, requestId: string, decision: string, target: any, now: number) {
-  if (decision === 'return') return;
-  await mutateProfileConfig(env, {
-    profileId,
-    sourceAction: 'site_classification_decision',
-    requestId,
-  }, (config) => {
+function applyDecisionToProfileConfig(config: any, requestId: string, decision: string, target: any, now: number) {
     removeUsageClassificationRuleForTarget(config, target);
     const rules = Array.isArray(config.siteClassificationRulesV1) ? config.siteClassificationRulesV1 : [];
     const nextRules = rules.filter((rule: any) => rule?.requestId !== requestId);
@@ -439,9 +435,7 @@ async function applyDecisionToProfileConfig(env: Env, profileId: string, request
     config.unsafeList = addUniqueHost(config.unsafeList || [], target.normalizedValue);
   }
 
-  });
 }
-
 
 type UsedUnclassifiedSiteRow = {
   raw_domain: string | null;
@@ -521,29 +515,6 @@ async function getPendingRequestsByHost(env: Env, profileId: string): Promise<Ma
     byHost.set(host, list);
   }
   return byHost;
-}
-
-async function closeMatchingPendingRequests(env: Env, profileId: string, host: string, classification: string, now: number): Promise<string[]> {
-  const decision = publicClassificationToDecision(classification);
-  if (!decision) return [];
-  const status = decisionToStatus(decision);
-  const pending = await getPendingRequestsByHost(env, profileId);
-  const matches = Array.from(pending.entries())
-    .filter(([requestHost]) => sameHostRule(requestHost, host))
-    .flatMap(([, rows]) => rows);
-  const closed: string[] = [];
-  for (const row of matches) {
-    const targetType = row.requested_target_type || 'host';
-    const targetValue = row.requested_normalized_value || host;
-    await env.DB.prepare(
-      `UPDATE site_classification_requests_v1
-       SET status = ?, decision = ?, decision_target_type = ?, decision_normalized_value = ?,
-           decided_at = ?, updated_at = ?
-       WHERE id = ? AND profile_id = ? AND status = 'pending'`
-    ).bind(status, decision, targetType, targetValue, now, now, row.id, profileId).run();
-    closed.push(row.id);
-  }
-  return closed;
 }
 
 export type EnsureUnclassifiedSiteRequestInput = {
@@ -682,8 +653,12 @@ export async function decideSiteClassificationRequest(
       {targetType: target.targetType, normalizedValue: target.normalizedValue}, Date.now());
   }
 
+  const profile = await env.DB.prepare('SELECT config, version FROM profiles WHERE id = ?')
+    .bind(input.profileId).first<{config:string;version:number}>();
+  if (!profile) return {ok:false,status:404,code:'PROFILE_NOT_FOUND'};
+  const config = JSON.parse(profile.config || '{}');
   if (decision === 'study' || decision === 'composite') {
-    const profileConfig = await getProfileSiteAccessConfig(env, input.profileId);
+    const profileConfig = applySystemAccessDefaultsToProfileConfig(config,await getSystemAccessConfig(env));
     const actionValidation = validateSiteClassificationAction(profileConfig, target, decision);
     if (!actionValidation.ok) {
       return {
@@ -701,17 +676,27 @@ export async function decideSiteClassificationRequest(
   const now = Date.now();
   const status = siteClassificationDecisionStatusForWorker(decision);
   if (!status) return { ok: false, status: 400, error: 'invalid decision', code: 'INVALID_DECISION' };
-  const update = await env.DB.prepare(
-    `UPDATE site_classification_requests_v1
+  // 配置、审核双键决定和历史版本同批提交，CAS 失败不能留下错误决定。
+  if (decision !== 'return') applyDecisionToProfileConfig(config,input.requestId,decision,target,now);
+  const review = env.DB.prepare(`UPDATE site_classification_requests_v1
      SET status = ?, decision = ?, decision_target_type = ?, decision_normalized_value = ?,
          decided_at = ?, updated_at = ?
-     WHERE id = ? AND profile_id = ? AND status = 'pending'`
-  ).bind(status, decision, target.targetType, target.normalizedValue, now, now, input.requestId, input.profileId).run();
-  if (Number(update.meta?.changes || 0) !== 1) {
+     WHERE id = ? AND profile_id = ? AND status = 'pending' ${decision==='return'?'':'AND changes()=1'}`
+  ).bind(status,decision,target.targetType,target.normalizedValue,now,now,input.requestId,input.profileId);
+  const update = decision === 'return' ? await review.run() : (await env.DB.batch([
+    env.DB.prepare(`UPDATE profiles SET config=?,version=version+1,updated_at=? WHERE id=? AND version=?
+      AND EXISTS (SELECT 1 FROM site_classification_requests_v1 WHERE id=? AND profile_id=? AND status='pending')`)
+      .bind(JSON.stringify(config),now,input.profileId,profile.version,input.requestId,input.profileId),
+    review,
+    ...(await webWrites(env,input.profileId,now)?[reviewWrite(env.DB,input.profileId,[input.requestId],now,profile.version+1)]:[]),
+    env.DB.prepare(`UPDATE profile_config_history_v1 SET source_action='site_classification_decision',request_id=?
+      WHERE profile_id=? AND version=? AND changes()>0`).bind(input.requestId,input.profileId,profile.version+1),
+  ]))[1];
+  if (!Number(update.meta?.changes)) {
     return { ok: false, status: 409, error: 'Request is no longer pending', code: 'REQUEST_NOT_PENDING' };
   }
 
-  await applyDecisionToProfileConfig(env, input.profileId, input.requestId, decision, target, now);
+
   const accountingReattributions = decision === 'reject'
     ? await processRestrictedReattributions(env, { profileId: input.profileId, requestIds: [input.requestId] })
     : [];
@@ -784,7 +769,11 @@ async function classifyUsedUnclassifiedSite(request: Request, env: Env, profileI
   const listKey = listForSiteManagementClassification(classification);
   if (!domain || !listKey) return json({ error: 'invalid domain or classification' }, 400);
 
-  const effective = await getProfileSiteAccessConfig(env, profileId);
+  const profile = await env.DB.prepare('SELECT config, version FROM profiles WHERE id=?')
+    .bind(profileId).first<{config:string;version:number}>();
+  if (!profile) return json({error:'PROFILE_NOT_FOUND'},404);
+  const config=JSON.parse(profile.config || '{}');
+  const effective=applySystemAccessDefaultsToProfileConfig(config,await getSystemAccessConfig(env));
   const pendingByHost = await getPendingRequestsByHost(env, profileId);
   const matchingPending = Array.from(pendingByHost.entries())
     .filter(([requestHost]) => sameHostRule(requestHost, domain))
@@ -795,14 +784,26 @@ async function classifyUsedUnclassifiedSite(request: Request, env: Env, profileI
   }
 
   const now = Date.now();
-  await mutateProfileConfig(env, {
-    profileId,
-    sourceAction: 'used_unclassified_site_classify',
-    requestId: matchingPending[0]?.id || null,
-  }, (config) => {
-    addHostToProfileCustomList(config, classification, domain);
-  });
-  const closedRequestIds = await closeMatchingPendingRequests(env, profileId, domain, classification, now);
+  addHostToProfileCustomList(config,classification,domain);
+  const decision=publicClassificationToDecision(classification)!;
+  const record=await webWrites(env,profileId,now);
+  const results=await env.DB.batch([
+    env.DB.prepare('UPDATE profiles SET config=?,version=version+1,updated_at=? WHERE id=? AND version=?')
+      .bind(JSON.stringify(config),now,profileId,profile.version),
+    env.DB.prepare(`UPDATE profile_config_history_v1 SET source_action='used_unclassified_site_classify',request_id=?
+      WHERE profile_id=? AND version=? AND changes()=1`).bind(matchingPending[0]?.id??null,profileId,profile.version+1),
+    // 有请求只用审核双键。无请求时才接受此次直接指定的精确主机。
+    ...(matchingPending.length ? [env.DB.prepare(`UPDATE site_classification_requests_v1 SET status=?,decision=?,
+      decision_target_type=requested_target_type,decision_normalized_value=requested_normalized_value,
+      decided_at=?,updated_at=? WHERE profile_id=? AND status='pending' AND changes()=1
+      AND id IN (SELECT value FROM json_each(?)) RETURNING id`)
+      .bind(decisionToStatus(decision),decision,now,now,profileId,JSON.stringify(matchingPending.map(r=>r.id))),
+      ...(record?[reviewWrite(env.DB,profileId,matchingPending.map(r=>r.id),now,profile.version+1)]:[])] : record?[
+      env.DB.prepare(`INSERT INTO effective_web_decisions_v1(profile_id,profile_version,host,decision,at_ms)
+        SELECT ?,?,?,?,? WHERE changes()=1`).bind(profileId,profile.version+1,domain,classification,now)]:[]),
+  ]);
+  if (!Number(results[0].meta?.changes)) return json({code:'PROFILE_CONFIG_VERSION_CONFLICT'},409);
+  const closedRequestIds = matchingPending.length ? results[2].results.map(r=>String((r as {id:string}).id)) : [];
   const accountingReattributions = classification === 'restricted' && closedRequestIds.length > 0
     ? await processRestrictedReattributions(env, { profileId, requestIds: closedRequestIds })
     : [];

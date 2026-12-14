@@ -1,13 +1,37 @@
 import {parseUsageAccountRowsV2,verifyUsageAccountManifestV2,validateUsageAccountDimensions,validateUsageAccountDimensionsV2,
-  hashUsageAccountValue,APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,type UsageAccountRowV2,type ApplicationUsageSeconds} from '@timeonchrome/app-runtime-contracts/usage-account';
+  hashUsageAccountValue,APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,type ApplicationUsageSeconds} from '@timeonchrome/app-runtime-contracts/usage-account';
 import {HttpError} from './http';
+import {effectiveApplicationDay,effectiveRevision,pendingGroup,type Projection,type Source,type HourUsage,type ProjectedRow} from './effectiveApplication';
+import type {ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
 import { isReadableApplicationAccountSnapshot } from './applicationAccountPublication';
 import { readApplicationLedgerRetirement, isV3OnlyApplicationManifest } from './applicationLedgerRetirement';
 import {nativeApplicationManagementTargetKey,type NativeApplicationManagementTarget} from '@timeonchrome/app-runtime-contracts/native-application-identification';
 type Filters={machineId?:string;localUserId?:string;platform?:string;fixedIdentityOnly?:boolean;emptyAsZero?:boolean;
+  effective?:{result?:Projection;post?:ApplicationEvidence;accepted?:boolean};
+  groupStatus?:Map<string,boolean>;
   quotaRead?:boolean;onlySource?:{machineId:string;localUserId:string;assignmentVersion:number};
   excludeSources?:ReadonlyArray<{machineId:string;localUserId:string;assignmentVersion:number}>};
-type StatisticsRow=UsageAccountRowV2&{target?:NativeApplicationManagementTarget};
+type StatisticsRow=ProjectedRow&{target?:NativeApplicationManagementTarget};
+
+function validHour(usage:HourUsage|null|undefined,duration:number):usage is HourUsage{
+  if(!usage?.buckets)return false;
+  const {study,composite,rest,other}=usage.buckets;
+  const seconds=[study,composite,rest,other,usage.specialSeconds];
+  return seconds.every(n=>Number.isSafeInteger(n)&&n>=0)&&seconds.reduce((a,b)=>a+b,0)===duration;
+}
+
+// 允许纯旧来源维持旧形状；新旧混合或任一来源未核实时，不能按管理分类补齐缺失秒数。
+function mergeHour(prior:StatisticsRow|undefined,current:HourUsage|null|undefined,duration:number){
+  if(current===undefined&&prior?.effectiveUsage===undefined)return undefined;
+  if(!validHour(current,duration))return null;
+  if(!prior)return current;
+  const prev=prior.effectiveUsage;
+  if(!validHour(prev,prior.duration))return null;
+  const a=prev.buckets,b=current.buckets;
+  const merged={buckets:{study:a.study+b.study,composite:a.composite+b.composite,rest:a.rest+b.rest,other:a.other+b.other},
+    specialSeconds:prev.specialSeconds+current.specialSeconds};
+  return validHour(merged,prior.duration+duration)?merged:null;
+}
 const DAY=86400000,OFFSET=8*3600000;
 function mergeApplicationUsage(values:Array<ApplicationUsageSeconds|undefined|null>):ApplicationUsageSeconds|null {
   const readable=values.filter((value):value is ApplicationUsageSeconds=>!!value);
@@ -23,9 +47,35 @@ function mergeApplicationUsage(values:Array<ApplicationUsageSeconds|undefined|nu
   if(readable.length!==values.length){result.complete=false;result.reasonCodes.push('APPLICATION_QUOTA_USAGE_INCOMPLETE');}
   result.reasonCodes=[...new Set(result.reasonCodes)].sort();return result;
 }
+// 按同一机器、用户、分配和周绑定所有受影响日期，每次范围读取只核验一次其余日期。
+// 内部 effective 模式只取单日候选，不递归，也不会向统计入口泄漏部分更新。
+async function groupReady(db:D1Database,account:string,child:string,date:string,head:Source,
+  cache=new Map<string,boolean>()):Promise<boolean>{
+  const day=new Date(date+'T00:00:00Z');
+  const monday=day.getTime()-(day.getUTCDay()+6)%7*DAY;
+  const iso=(time:number)=>new Date(time).toISOString().slice(0,10);
+  const onlySource={machineId:head.machine_id,localUserId:head.local_user_id,assignmentVersion:head.assignment_version};
+  const key=JSON.stringify([account,child,onlySource,monday]);
+  if(cache.has(key))return cache.get(key)!;
+  const dates=await db.prepare(`SELECT date FROM runtime_application_account_publications_v1
+    WHERE account_id=? AND child_id=? AND machine_id=? AND local_user_id=? AND assignment_version=?
+    AND date>=? AND date<? AND date<>? ORDER BY date`)
+    .bind(account,child,head.machine_id,head.local_user_id,head.assignment_version,iso(monday),iso(monday+7*DAY),date)
+    .all<{date:string}>();
+  for(const other of dates.results){
+    const effective:NonNullable<Filters['effective']>={};
+    await readNativeApplicationStatisticsSeconds(db,account,child,other.date,{onlySource,fixedIdentityOnly:true,effective});
+    if(effective.result&&!effective.result.day.complete){cache.set(key,false);return false;}
+  }
+  cache.set(key,true);
+  return true;
+}
+
 /** 持久化来源统计读取；不加载原账，不调用云端统计重算器。 */
 export async function readNativeApplicationStatisticsSeconds(db:D1Database,account:string,child:string,date:string,filters:Filters={}) {
   const retirement=await readApplicationLedgerRetirement(db,account);
+  const initialRevision=filters.effective?null:await effectiveRevision(db,account,child);
+  let hasEffective=false;
   const heads=await db.prepare(`SELECT p.manifest_id,p.revision,p.machine_id,p.local_user_id,p.assignment_version,
       snapshot.manifest_json,snapshot.manifest_hash FROM runtime_application_account_publications_v1 p
     JOIN runtime_application_account_manifests_v1 snapshot ON snapshot.id=p.manifest_id
@@ -78,17 +128,44 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
     count+=rows.length;
     if(count>10000)throw new HttpError(503,'APPLICATION_STATISTICS_ROW_LIMIT','统计行超过单次读取限制。');
     references.push({manifestId:head.manifest_id,revision:head.revision,hash:head.manifest_hash,settledThroughMs:manifest.settledThroughMs});
-    applicationUsage.push(manifest.applicationUsage);
-    for(const row of rows){
+    let projection:Projection|null=null,projectionError=false;
+    if(fixedIdentity){
+      try{
+        projection=await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post);
+        if(projection)hasEffective=true;
+        if(filters.effective&&projection){
+          filters.effective.result=projection;
+          filters.effective.accepted=!!filters.effective.post;
+        }else if(projection?.day.complete&&!await groupReady(db,account,child,date,head,filters.groupStatus)){
+          projection={day:pendingGroup(projection.day)};
+        }
+      }catch(error){
+        if(filters.effective)throw error;
+        projection=null;projectionError=true;
+        complete=false;reasonCodes.add('EFFECTIVE_USAGE_INCOMPLETE');
+      }
+    }
+    if(projection&&!projection.day.complete){
+      complete=false;reasonCodes.add('EFFECTIVE_USAGE_INCOMPLETE');
+      for(const code of projection.day.reasonCodes)reasonCodes.add(code);
+    }
+    applicationUsage.push(projection?.usage??manifest.applicationUsage);
+    const sourceRows:ProjectedRow[]=projection?.rows??rows;
+    for(const row of sourceRows){
       const target=fixedIdentity&&row.kind==='subject'?{machineId:head.machine_id,nativeId:row.subjectKey!}:undefined;
       const subjectKey=target?nativeApplicationManagementTargetKey(target):row.subjectKey;
       const key=JSON.stringify([row.kind,row.hour,row.category,subjectKey]),prior=merged.get(key);
-      if(prior){prior.duration+=row.duration;
+      const detail=row.kind==='subject'&&row.hour!==null
+        ?mergeHour(prior,projectionError?null:projection?row.effectiveUsage??null:undefined,row.duration):undefined;
+      if(prior){
+        if(detail!==undefined)prior.effectiveUsage=detail;
+        prior.duration+=row.duration;
         if(!Number.isSafeInteger(prior.duration))throw new HttpError(503,'APPLICATION_STATISTICS_DURATION_OVERFLOW','统计时长超出安全范围。');
         if(row.kind==='subject')prior.classifications=[...new Set([...(prior.classifications??[]),...row.classifications!])].sort();
-      }else merged.set(key,{...row,subjectKey,...(target?{target}:{}),...(row.classifications?{classifications:[...row.classifications]}:{})});
+      }else merged.set(key,{...row,subjectKey,...(detail===undefined?{}:{effectiveUsage:detail}),...(target?{target}:{}),...(row.classifications?{classifications:[...row.classifications]}:{})});
     }
     } catch(error) {
+      if(filters.effective)throw error;
       // 校验失败的来源不参加合并；孩子隔离和读取预算不是可降级的来源故障。
       if(error instanceof HttpError&&(/CHILD_SCOPE_MISMATCH$/.test(error.code)
         ||/_(SOURCE_LIMIT|ROW_LIMIT|DURATION_OVERFLOW)$/.test(error.code)))throw error;
@@ -96,6 +173,8 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
       reasonCodes.add(error instanceof HttpError?error.code:'APPLICATION_STATISTICS_SOURCE_UNAVAILABLE');
     }
   }
+  if(initialRevision!==null&&hasEffective&&initialRevision!==await effectiveRevision(db,account,child))
+    throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
   if(references.length===0&&reasonCodes.size)
     throw new HttpError(503,[...reasonCodes].sort()[0],'当前范围没有通过校验的应用来源。');
   if(references.length===0&&legacySourceCount===0){
@@ -116,7 +195,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
   return {durationUnit:'seconds' as const,rows:[...merged.values()],references,legacySourceCount,
     applicationUsage:quotaUsage,
     complete:complete&&legacySourceCount===0,reasonCodes:[...reasonCodes].sort(),
-    revision:await hashUsageAccountValue([references,[...reasonCodes].sort()])};
+    revision:await hashUsageAccountValue([references,[...reasonCodes].sort(),[...merged.values()],applicationUsage.map(value=>value??null)])};
 }
 /** 成功空日期为零；失败日期独立诊断，不丢弃其他日期的已确认秒统计。 */
 export async function readNativeApplicationStatisticsRangeSeconds(db:D1Database,account:string,child:string,
@@ -125,11 +204,13 @@ export async function readNativeApplicationStatisticsRangeSeconds(db:D1Database,
   if(!Number.isSafeInteger(fromMs)||!Number.isSafeInteger(toMs)||fromMs<0||toMs<=fromMs
     ||(fromMs+OFFSET)%DAY!==0||(toMs+OFFSET)%DAY!==0||toMs-fromMs>7*DAY)
     throw new HttpError(400,'INVALID_RANGE','秒统计仅支持最多七个北京时间完整日期。');
+  const clock=await effectiveRevision(db,account,child);
+  const groupStatus=new Map<string,boolean>();
   const days:Array<{date:string;snapshot:Awaited<ReturnType<typeof readNativeApplicationStatisticsSeconds>>}>=[];
   for(let cursor=fromMs;cursor<toMs;cursor+=DAY){
     const date=new Date(cursor+OFFSET).toISOString().slice(0,10);
     try {
-      days.push({date,snapshot:await readNativeApplicationStatisticsSeconds(db,account,child,date,filters)});
+      days.push({date,snapshot:await readNativeApplicationStatisticsSeconds(db,account,child,date,{...filters,groupStatus})});
     } catch(error) {
       if(error instanceof HttpError&&(/CHILD_SCOPE_MISMATCH$/.test(error.code)
         ||/_(SOURCE_LIMIT|ROW_LIMIT|DURATION_OVERFLOW)$/.test(error.code)))throw error;
@@ -138,6 +219,7 @@ export async function readNativeApplicationStatisticsRangeSeconds(db:D1Database,
         revision:'unavailable'}});
     }
   }
+  if(clock!==await effectiveRevision(db,account,child))throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
   if(days.every(day=>day.snapshot?.revision==='unavailable'))
     throw new HttpError(503,days[0].snapshot!.reasonCodes[0],'当前范围的应用统计读取失败。');
   const merged=new Map<string,StatisticsRow>();

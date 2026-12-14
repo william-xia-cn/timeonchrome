@@ -1,3 +1,4 @@
+import {webGate,lookupApplicationWeek} from './effectiveGate';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { mergeComputerUsage, withComputerUsageRevision,
   computerUsageReadPage, type ComputerUsageResult,
@@ -5,8 +6,9 @@ import { mergeComputerUsage, withComputerUsageRevision,
   projectComputerUsageStatisticsV2, type ComputerUsageStatisticsSourceV2 } from '@timeonchrome/app-runtime-contracts/computer-usage';
 import type { Env } from '../db/middleware';
 import { readManifestAccountV2 } from './profileAccountsV2';
-import { projectCompositeDailyRows, readCompositeCorrections } from './compositePageCorrections';
-import { applyCorrectionsToV1StatsRows, listUsageAccountingCorrections } from './usageAccountingCorrections';
+import { projectCompositeDailyRows } from './compositePageCorrections';
+import {projectWeb} from './effectiveWebUsage';
+import { applyCorrectionsToV1StatsRows } from './usageAccountingCorrections';
 import { generateToken } from '../db/middleware';
 import { statsRouter } from '../routes/stats';
 import { readDailyRestReminderForChild, readSharedAccessPolicyV2ForChild } from '../routes/profiles';
@@ -58,6 +60,7 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
     .bind(childId).all<{id:string;device_name:string}>();
   if((devices.results?.length??0)>100)throw new Error('COMPUTER_USAGE_SOURCE_LIMIT');
   const sources:Array<ComputerWebSource & {quotaRows?:Array<{quotaBucket:unknown;mode?:unknown;duration:number}>}>=[];
+  let projection:Awaited<ReturnType<typeof projectWeb>>|undefined;
   let remaining=10000; // Combined with Runtime's 10k budget, never exceeds shared 20k.
   for(const device of devices.results??[])for(let day=start;day<=end;day+=DAY) {
     const date=new Date(day+8*3600000).toISOString().slice(0,10);
@@ -79,19 +82,27 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
       // Existing manifests, legacy rows and actual read failures remain visible,
       // including historical statistics from devices that have since unbound.
       if(!raw.length)continue;
-      const changes=await listUsageAccountingCorrections(env,childId,{from:date,to:date,deviceId:device.id});
+      const effective=projection??=await projectWeb(env,childId,from,to);
+      const missing=effective.missing.some(m=>m.deviceId===device.id&&m.date===date);
+      const changes=effective.corrections.filter(c=>c.date===date&&c.deviceId===device.id);
       const corrected=applyCorrectionsToV1StatsRows(raw,changes,targetRows.length?'daily_target':'daily_domain').filter(row=>row.channel==='active');
       const categoriesMs:Record<string,number>={};
       for(const row of corrected){const category=classification(row.target_classification_at_time??row.mode);categoriesMs[category]=(categoriesMs[category]??0)+Number(row.duration_seconds)*1000;}
       sources.push({...base,revision:await sha(JSON.stringify(raw)),correctionRevision:await sha(JSON.stringify(changes)),
-        settledAtMs:Math.max(...raw.map(row=>Number(row.last_seen_at??row.updated_at??0))),statisticsComplete:true,
-        historyQuality:'bestEffort',reasons:['HISTORICAL_SOURCE_BEST_EFFORT'],
+        settledAtMs:Math.max(...raw.map(row=>Number(row.last_seen_at??row.updated_at??0))),statisticsComplete:!missing,
+        historyQuality:'bestEffort',reasons:missing?['WEB_EFFECTIVE_BASE_MISSING']:['HISTORICAL_SOURCE_BEST_EFFORT'],
         totalMs:corrected.reduce((sum,row)=>sum+Number(row.duration_seconds)*1000,0),categoriesMs,
         quotaRows:corrected.map(row=>({quotaBucket:row.quota_bucket,mode:row.mode,duration:Number(row.duration_seconds)}))});continue;
     }
     const account=await readManifestAccountV2(env,head.manifest_id);
     if(!account||account.profileId!==childId||account.deviceId!==device.id||account.date!==date)throw new Error('WEB_ACCOUNT_SCOPE_CONFLICT');
-    const corrections=await readCompositeCorrections(env.DB.withSession('first-primary'),childId,device.id,date,account.generatedAt);
+    const effective=projection??=await projectWeb(env,childId,from,to);
+    const published=[...effective.affected.keys()].find(a=>a.deviceId===device.id&&a.date===date);
+    const day=published?effective.affected.get(published):undefined;
+    if(day&&(day.baseRevision!==account.revision||day.rawFactHash!==account.rawFactHash))throw new Error('SOURCE_VERSION_CHANGED');
+    const corrections={revision:await sha(JSON.stringify([head.manifest_id,effective.revision])),items:effective.corrections.filter(c=>c.deviceId===device.id&&c.date===date).map(c=>({
+      ...c,targetKey:c.managedTargetId||'fallback:domain:'+c.domain,originalClassification:c.originalTargetClassification,
+      effectiveClassification:c.effectiveTargetClassification}))};
     const corrected=projectCompositeDailyRows(account,corrections.items);
     const totalMs=account.rows.filter(row=>row.kind==='daily_domain'&&row.channel==='active').reduce((sum,row)=>sum+row.durationSeconds*1000,0);
     const categoriesMs:Record<string,number>={};
@@ -104,7 +115,7 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
       AND end_ms<=? AND uploaded_at<=? ORDER BY start_ms,end_ms,id LIMIT ?`)
       .bind(childId,device.id,date,account.generatedAt,account.committedAt,remaining+1)
       .all<{id:string;start_ms:number;end_ms:number;duration_seconds:number;domain:string;target_classification_at_time:string}>():{results:[]};
-    const reasons=[...base.reasons,...(!account.complete||account.lossCount?['WEB_ACCOUNT_INCOMPLETE']:[]),
+    const reasons=[...base.reasons,...(day?.reasonCodes??[]),...(!account.complete||account.lossCount?['WEB_ACCOUNT_INCOMPLETE']:[]),
       ...((rows.results?.length??0)>remaining?['WEB_EVIDENCE_LIMIT']:[])];
     const correctionById=new Map(corrections.items.map(item=>[item.segmentId,item]));
     const labels=new Map<string,string>();
@@ -122,7 +133,7 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
     sources.push({...base,revision:`${account.revision}:${account.statsHash}`,correctionRevision:corrections.revision,
       quotaRows:corrected.filter(row=>row.channel==='active').map(row=>({quotaBucket:row.quotaBucket,mode:row.mode,duration:row.durationSeconds})),
       settledAtMs:account.generatedAt,complete:account.complete&&!account.lossCount&&reasons.length===0,
-      statisticsComplete:account.complete&&!account.lossCount&&!reasons.includes('SOURCE_VERSION_CHANGED'),
+      statisticsComplete:day?.complete!==false&&account.complete&&!account.lossCount&&!reasons.includes('SOURCE_VERSION_CHANGED'),
       reasons,totalMs,categoriesMs,intervals});
     }catch{sources.push({...base,reasons:['WEB_SOURCE_UNAVAILABLE']});}
   }
@@ -190,7 +201,7 @@ export async function readComputerUsage(env:ComputerUsageEnv,accountId:string,ch
     const [heads,evidence,corrections,application]=await Promise.all([
       env.DB.prepare('SELECT device_id,date,manifest_id FROM device_account_heads_v2 WHERE profile_id=? AND date>=? AND date<=? ORDER BY device_id,date LIMIT 701').bind(childId,from,to).all(),
       env.DB.prepare('SELECT COUNT(*) AS count,MAX(updated_at) AS lastChange FROM usage_segments_v1 WHERE profile_id=? AND date>=? AND date<=?').bind(childId,from,to).first(),
-      env.DB.prepare('SELECT COUNT(*) AS count,MAX(created_at) AS lastChange FROM usage_segment_corrections_v1 WHERE profile_id=? AND date>=? AND date<=?').bind(childId,from,to).first(),
+      env.DB.prepare('SELECT revision FROM effective_web_clock_v1 WHERE profile_id=?').bind(childId).first(),
       env.RUNTIME_COMPUTER_USAGE?readRuntime<string>(env,'applicationEvidenceRevision',accountId,childId,from,to):Promise.resolve(undefined),
     ]);
     if((heads.results?.length??0)>700)throw new Error('COMPUTER_USAGE_SOURCE_LIMIT');
@@ -246,7 +257,7 @@ export async function readComputerUsage(env:ComputerUsageEnv,accountId:string,ch
 export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
   async fetch(request:Request):Promise<Response> {
     const operation=new URL(request.url).pathname;
-    if(request.method!=='POST'||!['/verifyChildAccess','/readSharedAccessPolicy','/readDailyRestReminder',
+    if(request.method!=='POST'||!['/effectiveGate','/verifyChildAccess','/readSharedAccessPolicy','/readDailyRestReminder',
       '/createSharedWebMachineScope','/readSharedWebVerificationKey','/readSourceStatistics'].includes(operation))
       return Response.json({code:'METHOD_NOT_ALLOWED'},{status:405});
     const reader=request.body?.getReader();
@@ -265,6 +276,15 @@ export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
     }
     if(!input||['accountId','childId'].some(key=>typeof input[key]!=='string'||!String(input[key]).length||String(input[key]).length>200))return Response.json({code:'INVALID_SCOPE'},{status:400});
     try {
+      if(operation==='/effectiveGate'){
+        if(Object.keys(input).length===3 && 'lookupWeek' in input)
+          return await lookupApplicationWeek(this.env.DB,String(input.accountId),String(input.childId),input.lookupWeek,Date.now());
+        if(Object.keys(input).length!==3||typeof input.activate!=='boolean')return Response.json({code:'INVALID_SCOPE'},{status:400});
+        const child=String(input.childId),account=String(input.accountId);
+        if(!await this.env.DB.prepare('SELECT id FROM profiles WHERE id=? AND account_id=?').bind(child,account).first())
+          return Response.json({code:'CHILD_NOT_FOUND'},{status:404});
+        return Response.json(await webGate(this.env,child,Date.now(),input.activate,account),{headers:{'cache-control':'no-store'}});
+      }
       if(operation==='/readSourceStatistics') {
         const accountId=String(input.accountId),childId=String(input.childId),query=validateQuotaBucketsQuery(input.query);
         const owned=await this.env.DB.prepare('SELECT id FROM profiles WHERE id=? AND account_id=?').bind(childId,accountId).first();
@@ -337,10 +357,16 @@ export async function readIndependentUsage(env:ComputerUsageEnv,accountId:string
     // Invoke the already-authorized read routes in-process. The token never leaves
     // this capability method, and avoids maintaining a second correction algorithm.
     const token=await generateToken({account_id:accountId,exp:Math.floor(Date.now()/1000)+30},env.JWT_SECRET);
+    let webVersion:number|undefined;
     const read=async(path:string)=>{
       const response=await statsRouter.handle(new Request(`https://internal/profiles/${encodeURIComponent(childId)}/${path}/v1?${new URLSearchParams({from,to})}`,{headers:{Authorization:`Bearer ${token}`}}),env);
       if(!response.ok)throw new Error('WEB_STATISTICS_UNAVAILABLE');
-      return (await response.json() as {stats:Record<string,unknown>[]}).stats;
+      const data=await response.json() as {stats:Record<string,unknown>[];effectiveRevision?:number};
+      if(source==='web'){
+        if(webVersion!==undefined&&webVersion!==data.effectiveRevision)throw new Error('WEB_EFFECTIVE_SOURCE_CHANGED');
+        webVersion=data.effectiveRevision;
+      }
+      return data.stats;
     };
     let daily=await read(source==='media'?'media-stats':'target-stats');
     let domain=false;

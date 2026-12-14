@@ -43,6 +43,14 @@ const accounts = [{
   quotaProjection: { activeSeconds: 180, byQuotaBucket: [{ quotaBucket: 'study', durationSeconds: 180 }], byDomain: [{ domain: 'cg.163.com', durationSeconds: 180 }] },
 }];
 const adjusted = applyCorrectionsToCompactDeviceAccounts(accounts, [correction]);
+assert.deepStrictEqual(applyCorrectionsToCompactDeviceAccounts(accounts,[correction,correction]),adjusted);
+const reuseCredit = {...correction,id:'b',segmentId:'b',originalMode:'rest',originalQuotaBucket:'rest',effectiveMode:'composite',effectiveQuotaBucket:'composite'};
+for (const group of [[correction,reuseCredit],[reuseCredit,correction],[{...correction,durationSeconds:181}]])
+  assert.throws(()=>applyCorrectionsToCompactDeviceAccounts(accounts,group),/SOURCE_INSUFFICIENT/);
+const cross = {...correction,startMs:Date.parse('2026-09-14T13:59:30Z'),endMs:Date.parse('2026-09-14T14:00:30Z'),durationSeconds:60};
+const half = {device_id:'device-1',hour_key:'2026-09-14T21',domain:correction.domain,channel:'active',mode:'study',duration_seconds:30};
+assert.throws(()=>applyCorrectionsToV1StatsRows([half],[cross],'hourly_domain'),/SOURCE_INSUFFICIENT/);
+assert.strictEqual(half.duration_seconds,30);
 assert.strictEqual(adjusted[0].total.totalSeconds, 180, 'correction must conserve total seconds');
 assert.deepStrictEqual(JSON.parse(JSON.stringify(adjusted[0].total.byChannelMode)), [{ channel: 'active', mode: 'rest', durationSeconds: 180 }]);
 assert.deepStrictEqual(JSON.parse(JSON.stringify(adjusted[0].quotaProjection.byQuotaBucket)), [{ quotaBucket: 'rest', durationSeconds: 180 }]);

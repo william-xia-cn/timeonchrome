@@ -1,8 +1,10 @@
+import {webWrites} from '../services/effectiveGate';
 // Profiles 路由 - 孩子 Profile CRUD
+import {webDecisionChanges,configuredBlockedHosts} from '../services/effectiveWebUsage';
 import { json, Env, verifyAccountToken } from '../db/middleware';
 import { validateQuotaAuditRequest } from '../../../extension/core/quota-audit.js';
-import { applySystemAccessDefaultsToProfileConfig, getSystemAccessConfig, mergeWithDefaults, stripDerivedSiteAccessFields, systemAccessDefaultsResponse, type SystemAccessConfig } from '../config/system-access-config';
-import { normalizeSiteClassificationTarget, validateSiteAccessConfig } from '../../../extension/core/site-classification.js';
+import { PROTECTED_SYSTEM_SITE_CLASSIFICATIONS, applySystemAccessDefaultsToProfileConfig, getSystemAccessConfig, mergeWithDefaults, stripDerivedSiteAccessFields, systemAccessDefaultsResponse, type SystemAccessConfig } from '../config/system-access-config';
+import { normalizeSiteClassificationTarget, resolveSiteAccessClassification, validateSiteAccessConfig } from '../../../extension/core/site-classification.js';
 import { buildEffectiveTimeQuota } from '../../../extension/core/quota-config.js';
 import { projectDailyRestReminderV1 } from '@timeonchrome/app-runtime-contracts/daily-rest-reminder';
 import { projectSharedAccessPolicyV2, createSharedAccessPolicyIdentityV2, type UnifiedChildAccessPolicyV2 } from '@timeonchrome/app-runtime-contracts/shared-access';
@@ -31,6 +33,7 @@ type CreateDeviceBody = {
 };
 
 type ProfileConfigUpdateBody = {
+  explicitSiteResets?: unknown;
   data?: unknown;
   expectedVersion?: unknown;
   sourceAction?: unknown;
@@ -1149,6 +1152,30 @@ export const profilesRouter = {
         const auditConfig = canonicalAuditJson(JSON.parse(configStr));
         const auditHash = await sha256Hex(auditConfig);
         const changedKeysJson = JSON.stringify(changedAuditKeys(existingConfig, JSON.parse(configStr)));
+        const resets=body.explicitSiteResets;
+        if(resets!==undefined){
+          if(sourceAction!=='site_access_save'||!Array.isArray(resets)||resets.some(value=>{
+            if(typeof value!=='string'||!value.trim()||/[*/?#]/.test(value))return true;
+            const target=normalizeSiteClassificationTarget(value);
+            if(!target.ok||target.targetType!=='host'||!target.normalizedValue)return true;
+            const name=target.normalizedValue.replace(/^(www|m)\./,'');
+            return !!PROTECTED_SYSTEM_SITE_CLASSIFICATIONS[name];
+          }))return json({code:'INVALID_EXPLICIT_SITE_RESET'},400);
+        }
+        const blockedBefore=configuredBlockedHosts(existingConfig);
+        const blockedAfter=configuredBlockedHosts(JSON.parse(configStr));
+        const removed=blockedBefore.filter(host=>!blockedAfter.includes(host));
+        const decisions = sourceAction==='site_access_save'
+          ? webDecisionChanges(existingConfig,JSON.parse(configStr),data,resets) : [];
+        for(const host of blockedAfter)if(!blockedBefore.includes(host)&&!decisions.some(item=>item.host===host))
+          decisions.push({host,decision:'blocked'});
+        for(const host of removed)if(!decisions.some(item=>item.host===host))decisions.push({host,decision:'unclassified'});
+        for(const item of decisions)if(item.decision==='unclassified'){
+          // 取消用途覆盖或自定义细则不解除继承的权限，按保留的访问分类恢复。
+          const fallback=resolveSiteAccessClassification(mergedConfig,[],item.host).classification;
+          if(fallback==='rejected'||fallback==='rest')item.decision='restricted';
+          else if(fallback&&['restricted','blocked','study','composite'].includes(fallback))item.decision=fallback;
+        }
 
         const results = await env.DB.batch([
           env.DB.prepare(
@@ -1159,7 +1186,7 @@ export const profilesRouter = {
                (id, profile_id, previous_version, version, config_json, config_hash,
                 changed_keys_json, updated_by_account_id, source_action, request_id, created_at)
              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-              WHERE EXISTS (
+              WHERE changes()=1 AND EXISTS (
                 SELECT 1 FROM profiles
                  WHERE id = ? AND version = ? AND updated_at = ? AND config = ?
               )
@@ -1175,6 +1202,10 @@ export const profilesRouter = {
             changedKeysJson, accountId, sourceAction, requestId, now,
             profileId, nextVersion, now, configStr
           ),
+          ...(decisions.length && await webWrites(env,profileId,now) ? [env.DB.prepare(`INSERT INTO effective_web_decisions_v1(profile_id,host,decision,at_ms,profile_version)
+            SELECT ?1,json_extract(value,'$.host'),json_extract(value,'$.decision'),?2,?4 FROM json_each(?3)
+            WHERE EXISTS (SELECT 1 FROM profile_config_history_v1 WHERE profile_id=?1 AND version=?4 AND request_id IS ?5)
+            AND changes()=1`).bind(profileId,now,JSON.stringify(decisions),nextVersion,requestId)] : []),
         ]);
 
         const updated = Number((results[0] as any)?.meta?.changes || 0);

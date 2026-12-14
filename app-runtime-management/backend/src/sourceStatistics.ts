@@ -1,5 +1,6 @@
 import { sourceStatisticsDates } from '@timeonchrome/app-runtime-contracts/source-statistics';
 import { HttpError } from './http';
+import {effectiveRevision} from './effectiveApplication';
 import {readNativeApplicationStatisticsSeconds} from './applicationStatisticsNative';
 import {applicationQuotaBucketsSeconds,validateQuotaBucketsSnapshot,validateQuotaBucketsSources,type QuotaBucketsQuery,type QuotaBucketsSnapshot,type QuotaBucketsSources} from '@timeonchrome/app-runtime-contracts/source-statistics';
 
@@ -11,11 +12,12 @@ export async function readApplicationQuotaBuckets(db:D1Database,accountId:string
   ownSource?:ApplicationQuotaSource,now=Date.now(),options:ApplicationQuotaReadOptions={}):Promise<QuotaBucketsSnapshot>{
   if(query.source!=='application'||query.scope==='other'&&!ownSource)throw new HttpError(400,'SOURCE_STATISTICS_INVALID','配额读取范围无效。');
   const days:QuotaBucketsSnapshot['days'][number][]=[];
+  const clock=query.fromDate===query.toDate?null:await effectiveRevision(db,accountId,childId),groupStatus=new Map<string,boolean>();
   let failedDays=0;let firstFailure:unknown;
   for(const date of sourceStatisticsDates(query.fromDate,query.toDate)){
     let value:Awaited<ReturnType<typeof readNativeApplicationStatisticsSeconds>>;
     try { value=await readNativeApplicationStatisticsSeconds(db,accountId,childId,date,
-      {quotaRead:true,fixedIdentityOnly:true,...(query.scope==='other'?{excludeSources:[ownSource!]}:{}),...options});
+      {quotaRead:true,fixedIdentityOnly:true,groupStatus,...(query.scope==='other'?{excludeSources:[ownSource!]}:{}),...options});
     } catch(error) {
       if(error instanceof HttpError&&(/CHILD_SCOPE_MISMATCH$/.test(error.code)
         ||/_(SOURCE_LIMIT|ROW_LIMIT|DURATION_OVERFLOW)$/.test(error.code)))throw error;
@@ -34,6 +36,7 @@ export async function readApplicationQuotaBuckets(db:D1Database,accountId:string
         ?Math.min(...value.references.map(ref=>ref.settledThroughMs!)):null,
       complete:reasons.length===0,reasonCodes:reasons});
   }
+  if(clock!==null&&clock!==await effectiveRevision(db,accountId,childId))throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
   if(failedDays===days.length)throw firstFailure;
   return validateQuotaBucketsSnapshot({schemaVersion:2,durationUnit:'seconds',source:'application',childId,
     fromDate:query.fromDate,toDate:query.toDate,readAtMs:now,days},
@@ -50,8 +53,10 @@ export async function readApplicationQuotaBucketsWithState(db:D1Database,account
 /** 本机云账仅供核对；两个分项各自读取，不用合计减其他来源反拆。 */
 export async function readApplicationQuotaBucketsSources(db:D1Database,accountId:string,childId:string,query:QuotaBucketsQuery,
   ownSource:ApplicationQuotaSource,now=Date.now()):Promise<QuotaBucketsSources>{
+  const clock=await effectiveRevision(db,accountId,childId);
   const local=await readApplicationQuotaBuckets(db,accountId,childId,{...query,scope:'all'},undefined,now,{onlySource:ownSource});
   const other=await readApplicationQuotaBucketsWithState(db,accountId,childId,{...query,scope:'other'},ownSource,now);
+  if(clock!==await effectiveRevision(db,accountId,childId))throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
   return validateQuotaBucketsSources({local,other:other.sourceState==='available'?other.snapshot:null,otherState:other.sourceState},
     {childId,fromDate:query.fromDate,toDate:query.toDate});
 }

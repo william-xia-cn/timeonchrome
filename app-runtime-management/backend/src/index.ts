@@ -12,6 +12,7 @@ import {
 import { routeV2 } from './v2Routes';
 import { deleteRuntimeChildV2 } from './v2Repository';
 import { exchangeBrowserSession, revokeBrowserSession } from './browserSessions';
+import {retrySafetyWeeks} from './effectiveGate';
 import { publishApplicationAccounts } from './applicationAccountPublication';
 import { requireApplicationLegacyEnabled } from './applicationLedgerRetirement';
 import { refreshPendingProgramInstanceMappings } from './programInstances';
@@ -225,6 +226,9 @@ export default {
     // Current received snapshots publish directly; the retired raw-ledger
     // materializer and contribution reconciliation are not current consumers.
     ctx.waitUntil(publishApplicationAccounts(env.RUNTIME_DB));
+    ctx.waitUntil(retrySafetyWeeks(env,Date.now()).catch(()=>{
+      console.error('APPLICATION_SAFETY_QUEUE_UNAVAILABLE');
+    }));
   },
   async fetch(request: Request, env: Env, ctx?:ExecutionContext): Promise<Response> {
     const origin = request.headers.get('origin');

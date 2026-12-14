@@ -3345,7 +3345,7 @@ function filterRulesDirectoryEntries(entries) {
 }
 
 function rulesSiteMeta(entry) {
-  if (entry.source === 'usage') return '计入其他时间；原访问权限与对象限制保留。删除后恢复原用途归属，不改历史账。';
+  if (entry.source === 'usage') return '计入其他时间。取消后按保留的访问分类重算本周用量，原访问权限与对象限制不变。';
   if (entry.source === 'used-unclassified') {
     const site = entry.site || {};
     const prefix = site.historicalPending ? `历史待归类落账 · 当前已归类为${sitePolicyLabel(site.currentClassification)}` : '当前仍未归类';
@@ -3393,10 +3393,12 @@ function renderRulesSiteRow(entry, idx) {
   idx = Number.isInteger(entry._directoryIndex) ? entry._directoryIndex : idx;
   let actionHtml = '';
   const unknown = unknownUsageIdentifier(entry);
+  const resetButton = !unknown && canResetSiteHost(entry)
+    ? `<button class="rules-site-action-btn" onclick="deleteRulesCustomSite(${idx})">取消分类</button>` : '';
   if (unknown) {
     actionHtml = '<div class="rules-site-actions"><span class="rules-site-badge">未识别页面，不适用网站归类</span></div>';
   } else if (entry.source === 'usage') {
-    actionHtml = '<div class="rules-site-actions"><span class="rules-site-badge">其他时间；访问权限独立</span></div>';
+    actionHtml = `<div class="rules-site-actions"><span class="rules-site-badge">其他时间；访问权限独立</span>${resetButton}</div>`;
   } else if (entry.source === 'rule') {
     const specialRule = isYouTubeSpecialRuleValue(entry.value);
     const hostRule = isHostSiteClassificationRule(entry.rule);
@@ -3409,7 +3411,7 @@ function renderRulesSiteRow(entry, idx) {
         .map(def => `<button class="rules-site-action-btn" onclick="classifySpecialSiteRule(${idx}, '${def.key}')">归为${htmlEscape(def.label)}</button>`)
         .join('')
       : '';
-    const deleteButton = '';
+    const deleteButton = resetButton;
     actionHtml = `<div class="rules-site-actions"><span class="rules-site-badge">${hostRule ? '主机分类规则' : specialRule ? '特殊对象规则' : '规则项'}</span>${options}${deleteButton}</div>`;
   } else if (entry.source === 'system') {
     const disabled = !systemAccessCanWrite;
@@ -3422,7 +3424,7 @@ function renderRulesSiteRow(entry, idx) {
         .filter(def => def.key !== entry.classification || entry.source === 'used-unclassified')
         .map(def => `<button class="rules-site-action-btn" onclick="classifyRulesSiteEntry(${idx}, '${def.key}')">归为${htmlEscape(def.label)}</button>`)
         .join('');
-      const deleteButton = '';
+      const deleteButton = resetButton;
       const promoteButton = entry.source === 'custom'
         ? `<button class="rules-site-action-btn" ${systemAccessCanWrite ? '' : 'disabled title="需要系统管理员权限"'} onclick="promoteCustomSiteToSystemConfig(${idx})">添加到系统配置</button>`
         : '';
@@ -3953,7 +3955,7 @@ function addSiteToCurrentPolicy() {
 
 let otherUsageSavePending = false;
 async function saveOtherUsageTarget(value, remove = false) {
-  if (remove) { toast('不能撤销已确认分类使网站退回未归类', false); return; }
+  if (remove) { toast('请在网站列表中选择具体主机并确认取消分类', false); return; }
   if (otherUsageSavePending || !currentProfileId || !Number.isInteger(remoteConfigVersion)) return;
   const raw = String(value || '').trim();
   if (!raw) { toast('请输入域名或完整页面网址', false); return; }
@@ -3971,7 +3973,7 @@ async function saveOtherUsageTarget(value, remove = false) {
     const latest = await api(`/profiles/${child}/config`);
     if (currentProfileId !== child || remoteConfigVersion !== Number(saved.version) || Number(latest.version) !== Number(saved.version)) return;
     // 只替换服务器已保存的用途规则，保留页面尚未保存的访问配置草稿。
-    remoteConfig.siteUsageClassificationRulesV1 = latest.config?.siteUsageClassificationRulesV1 || [];
+    remoteConfig.siteUsageClassificationRulesV1 = (latest.data || latest.config)?.siteUsageClassificationRulesV1 || [];
     renderRulesPolicyNav(); renderRulesSiteDirectory();
     toast(remove ? '其他时间已解除，原访问权限不变' : '已归为其他时间，原访问权限不变');
   } catch (error) { toast('用途配置保存失败：' + (error.message || error), false); }
@@ -3982,7 +3984,7 @@ window.setRulesOtherUsage = idx => {
   if (entry && !unknownUsageIdentifier(entry)) return saveOtherUsageTarget(entry.value);
 };
 window.deleteRulesOtherUsage = idx => {
-  toast('不能撤销已确认分类使网站退回未归类', false);
+  if(window._rulesSiteDirectoryEntries?.[idx]?.source==='usage')window.deleteRulesCustomSite(idx);
 };
 
 function isHostSiteClassificationRule(rule = {}) {
@@ -4022,15 +4024,41 @@ function moveCustomSiteToPolicy(value, policy) {
     nextConfig.siteUsageClassificationRulesV1 = nextConfig.siteUsageClassificationRulesV1.filter(rule =>
       rule.targetType !== 'host' || normalizeSiteAccessHostKey(rule.normalizedValue || rule.targetValue) !== target);
   }
+  const pending=pendingSiteResets.get(remoteConfig);
+  if(pending)pendingSiteResets.set(nextConfig,new Set([...pending].filter(name=>normalizeSiteAccessHostKey(name)!==targetKey)));
   remoteConfig = nextConfig;
   renderRulesPage();
   toast(`已加入${def.label}，点击保存后同步`);
   return true;
 }
 
+function canResetSiteHost(entry) {
+  if(!entry||!['custom','rule','usage'].includes(entry.source)||unknownUsageIdentifier(entry))return false;
+  if(entry.source!=='custom'&&!isHostSiteClassificationRule(entry.rule))return false;
+  const value=String(entry.value||'').trim();
+  if(!value||/[*/?#]/.test(value)||!normalizeSiteAccessHostKey(value)?.startsWith('host:'))return false;
+  if(protectedSystemSiteClassification(value))return false;
+  return !classificationPolicyDefs().some(def=>siteAccessExactListMatch(value,getPolicyDefaultList(def)));
+}
+const pendingSiteResets = new WeakMap();
 window.deleteRulesCustomSite = (idx) => {
-  // 拒绝旧页面遗留点击，不通过删除分类让网站退回未归类。
-  toast('已归类网站不能撤销分类；请修改为明确类别，需要时归为其他时间', false);
+  const entry=window._rulesSiteDirectoryEntries?.[idx];
+  if(!remoteConfig||!canResetSiteHost(entry))return;
+  const key=normalizeSiteAccessHostKey(entry.value);
+  const usage=entry.source==='usage';
+  if(!confirm(usage?'取消该主机的其他时间分类，并按保留的访问分类重算本周用量？访问权限不变。':
+    '取消该主机的自定义分类，并重算本周用量？系统限制和独立用途规则仍然有效。'))return;
+  if(usage){
+    remoteConfig.siteUsageClassificationRulesV1=(remoteConfig.siteUsageClassificationRulesV1||[]).filter(rule=>
+      rule.targetType!=='host'||normalizeSiteAccessHostKey(rule.normalizedValue||rule.targetValue)!==key);
+  }else{
+    for(const item of classificationPolicyDefs())
+      remoteConfig[item.customKey]=getPolicyCustomList(item).filter(d=>normalizeSiteAccessHostKey(d)!==key);
+    removeExactHostClassificationRules(remoteConfig,entry.value);
+  }
+  pendingSiteResets.set(remoteConfig,new Set([...(pendingSiteResets.get(remoteConfig)||[]),entry.value]));
+  renderRulesPage();
+  toast('已取消自定义分类，点击保存后同步');
 };
 
 window.promoteCustomSiteToSystemConfig = async (idx) => {
@@ -6779,29 +6807,32 @@ function sharedAccessSummaryDuration(seconds) {
 }
 function renderSharedAccessManagementState(state) {
   const dayComplete = state.day?.complete === true;
+  const weekComplete = state.week?.complete === true;
   const phases = { legacy: '兼容阶段', shadow: '影子核对', shared: '共享阶段' };
   const phase = phases[state.stage] || '阶段未知';
   const execution = state.stage === 'shared' ? '已配置共享阶段；实际执行以设备能力和实机状态为准' : '尚未启用共享限制';
   document.getElementById('shared-access-summary-status').textContent =
-    `${phase} · ${execution} · ${state.date} · ${dayComplete ? '今日来源完整' : '今日来源不完整；缺失侧暂按0，以下为已知用量和估算余额'}`;
+    `${phase} · ${execution} · ${state.date} · ${dayComplete ? '今日来源完整' : '今日来源不完整，余额待核'} · ${weekComplete ? '本周来源完整' : '本周来源不完整，余额待核'}`;
   const values = document.getElementById('shared-access-summary-values');
-  values.innerHTML = [['study', '学习'], ['composite', '复合'], ['rest', '娱乐']].map(([key, label]) => {
-    const used = sharedAccessSummaryDuration(state.day?.usedSeconds?.[key]);
-    const remaining = state.day?.remainingSeconds?.[key] === null ? '无限制' : sharedAccessSummaryDuration(state.day?.remainingSeconds?.[key]);
-    return `<div><strong>${label} · 今日</strong><div class="weekly-rest-meta">已用 ${used}<br>剩余 ${remaining}</div></div>`;
-  }).join('');
+  const usageRow = (label, complete, usedSeconds, remainingSeconds) => {
+    const used = sharedAccessSummaryDuration(usedSeconds);
+    const balance = complete
+      ? `剩余 ${remainingSeconds === null ? '无限制' : sharedAccessSummaryDuration(remainingSeconds)}`
+      : '余额待核';
+    return `<div><strong>${label}</strong><div class="weekly-rest-meta">${complete ? '已用' : '已知用量'} ${used}<br>${balance}</div></div>`;
+  };
   const week = state.week;
-  const weekUsed = sharedAccessSummaryDuration(week?.restUsedSeconds);
-  const weekRemaining = week?.restRemainingSeconds === null ? '无限制' : sharedAccessSummaryDuration(week?.restRemainingSeconds);
-  values.innerHTML += `<div><strong>娱乐 · 本周</strong><div class="weekly-rest-meta">已用 ${weekUsed}<br>剩余 ${weekRemaining}</div></div>`;
-  const coverage = source => source?.available === true ? source.complete === true ? '可读／完整' : '可读／部分' : '暂不可读（暂按0）';
+  values.innerHTML = [['study', '学习'], ['composite', '复合'], ['rest', '娱乐']].map(([key, label]) =>
+    usageRow(`${label} · 今日`, dayComplete, state.day?.usedSeconds?.[key], state.day?.remainingSeconds?.[key])
+  ).join('') + usageRow('娱乐 · 本周', weekComplete, week?.restUsedSeconds, week?.restRemainingSeconds);
+  const coverage = source => source?.available === true ? source.complete === true ? '可读／完整' : '可读／部分' : '暂不可读';
   const cutoffs = [state.web?.settledThroughMs, state.application?.settledThroughMs];
   const cutoff = cutoffs.every(value => Number.isSafeInteger(value) && value > 0)
     ? new Date(Math.min(...cutoffs)).toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai'}) : '来源未提供统一截止时间';
   const readAt = Number.isSafeInteger(state.readAtMs) ? new Date(state.readAtMs).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai'}) : '未知';
   document.getElementById('shared-access-summary-coverage').textContent =
     `网页：${coverage(state.web)}；应用：${coverage(state.application)}。已结算：${cutoff}；读取：${readAt}。特殊应用／其他不扣三类额度；本机未上传增量不在此摘要内。`;
-  const reasons = [...new Set([...(Array.isArray(state.reasonCodes) ? state.reasonCodes : []), ...(Array.isArray(week?.reasonCodes) ? week.reasonCodes : [])])]
+  const reasons = [...new Set([...(Array.isArray(state.reasonCodes) ? state.reasonCodes : []), ...(Array.isArray(state.day?.reasonCodes) ? state.day.reasonCodes : []), ...(Array.isArray(week?.reasonCodes) ? week.reasonCodes : [])])]
     .filter(code => typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,80}$/.test(code)).slice(0, 12);
   document.getElementById('shared-access-summary-reasons').textContent = reasons.join(' · ') || '无已报告错误';
 }
@@ -7581,21 +7612,27 @@ async function fetchCloudTargetRows(from, to, options = {}) {
   const params = new URLSearchParams({ from, to });
   if (options.deviceId) params.set('deviceId', options.deviceId);
   const result = await api(`/profiles/${currentProfileId}/target-stats/v1?${params.toString()}`);
-  return normalizeCloudTargetRows(result.stats || []);
+  const rows = normalizeCloudTargetRows(result.stats || []);
+  rows.effectiveRevision=result.effectiveRevision;
+  return rows;
 }
 
 async function fetchCloudHourlyTargetRows(from, to, options = {}) {
   const params = new URLSearchParams({ from, to });
   if (options.deviceId) params.set('deviceId', options.deviceId);
   const result = await api(`/profiles/${currentProfileId}/hourly-target-stats/v1?${params.toString()}`);
-  return normalizeCloudTargetRows(result.stats || []);
+  const rows = normalizeCloudTargetRows(result.stats || []);
+  rows.effectiveRevision=result.effectiveRevision;
+  return rows;
 }
 
 async function fetchCloudDomainFallbackRows(from, to, options = {}) {
   const params = new URLSearchParams({ from, to });
   if (options.deviceId) params.set('deviceId', options.deviceId);
   const result = await api(`/profiles/${currentProfileId}/stats/v1?${params.toString()}`);
-  return normalizeCloudDomainRows(result.stats || []);
+  const rows = normalizeCloudDomainRows(result.stats || []);
+  rows.effectiveRevision=result.effectiveRevision;
+  return rows;
 }
 
 async function fetchCloudMediaRows(from, to, options = {}) {
@@ -7894,6 +7931,9 @@ async function buildCloudUsageView() {
     todayRows = await fetchCloudDomainFallbackRows(todayKey, todayKey, options);
     weekRows = await fetchCloudDomainFallbackRows(weekKeys[0], weekKeys[weekKeys.length - 1], options);
   }
+  const versions=[selectedRows,todayRows,weekRows,hourlyRows].filter(rows=>rows.length||rows.effectiveRevision!==undefined)
+    .map(rows=>rows.effectiveRevision);
+  if(new Set(versions).size>1)throw new Error('本周网页统计已更新，请刷新后重试');
   selectedRows = selectedRows.filter(isCloudWebUsageRow);
   todayRows = todayRows.filter(isCloudWebUsageRow);
   weekRows = weekRows.filter(isCloudWebUsageRow);
@@ -8515,6 +8555,7 @@ const cloudComputerReader=ComputerUsageView.create(document.getElementById('clou
             if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')throw error;
             return null;
           }):null]);
+        if(hourly&&daily.effectiveRevision!==hourly.effectiveRevision)throw new Error('本周网页统计已更新，请刷新后重试');
         return {daily,hourly};
       },
     });
@@ -10463,6 +10504,8 @@ async function saveProfileConfig(data, sourceAction) {
       data,
       expectedVersion,
       sourceAction,
+      ...(sourceAction==='site_access_save' && Array.isArray(data.customStudyList) && pendingSiteResets.get(remoteConfig)?.size
+        ? {explicitSiteResets:[...pendingSiteResets.get(remoteConfig)]}:{}),
     });
     if (profileId === currentProfileId && remoteConfigVersion === expectedVersion && Number.isInteger(Number(result?.version))) {
       remoteConfigVersion = Number(result.version);

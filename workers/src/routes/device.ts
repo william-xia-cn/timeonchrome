@@ -1,7 +1,9 @@
+import {webOffer,webAck,webPending} from '../services/effectiveGate';
 // Device 路由 - 设备绑定、配置拉取
+import {effectiveIntervalPage,effectiveStatsRows,projectWeb,webResponse} from '../services/effectiveWebUsage';
 import { json, Env, verifyAccountToken } from '../db/middleware';
 import { applySystemAccessDefaultsToProfileConfig, composeDeviceConfigVersion, getSystemAccessConfigRecord } from '../config/system-access-config';
-import { compactUsageAccountingCorrectionDeltas, getBeijingWeekForTimestamp, listDeviceCorrectionEvidencePage, listDeviceIntervalEvidencePage, listUsageAccountingCorrections } from '../services/usageAccountingCorrections';
+import { applyCorrectionsToV1StatsRows, compactUsageAccountingCorrectionDeltas, getBeijingWeekForTimestamp, listDeviceCorrectionEvidencePage, listDeviceIntervalEvidencePage, listUsageAccountingCorrections } from '../services/usageAccountingCorrections';
 import { buildEffectiveTimeQuota, getEffectiveQuotaForDate } from '../../../extension/core/quota-config.js';
 import { deviceUnboundResponse, verifyDeviceToken, verifyDeviceTokenFromRequest } from './deviceIdentity';
 import { readSharedAccessPolicyV2ForChild } from './profiles';
@@ -266,6 +268,7 @@ export const deviceRouter = {
         if(query.source==='application'&&query.scope!=='all')return json({code:'SOURCE_STATISTICS_INVALID'},400);
         const owner=await env.DB.prepare('SELECT account_id FROM profiles WHERE id=?').bind(identity.profileId).first<{account_id:string}>();
         if(!owner)return json({code:'CHILD_NOT_FOUND'},404);
+        if(await webPending(env,identity.profileId))return json({code:'SOURCE_STATISTICS_UNAVAILABLE'},409);
         const binding=env as import('../services/computerUsage').ComputerUsageEnv;
         const applicationScope=transport?.includeSources&&identity.deviceId
           ?await readApplicationSourceForDevice(env,{accountId:owner.account_id,childId:identity.profileId,deviceId:identity.deviceId,
@@ -369,6 +372,39 @@ export const deviceRouter = {
       return json({ ok: true, ts: Date.now() });
     }
 
+    if(path==='/device/effective-usage-ack/v1' && request.method==='POST'){
+      if(url.search)return json({code:'INVALID_SCOPE'},400);
+      const identity=await verifyDeviceTokenFromRequest(request,env);
+      if(!identity?.deviceId||identity.unbound)return json({code:'UNAUTHORIZED'},401);
+      let body;try{body=await readSharedWebJson(request,1024);}catch{return json({code:'INVALID_RECEIPT'},400);}
+      const current=await verifyDeviceTokenFromRequest(request,env);
+      if(current?.profileId!==identity.profileId||current.deviceId!==identity.deviceId||current.unbound)return json({code:'SCOPE_CHANGED'},409);
+      const receipt=await webAck(env,identity.profileId,identity.deviceId,body,Date.now());
+      return receipt?json(receipt):json({code:'STALE_RECEIPT'},409);
+    }
+    if (path === '/device/effective-usage/v1' && request.method === 'GET') {
+      const identity = await verifyDeviceTokenFromRequest(request, env);
+      if (!identity) return json({ error: 'Invalid device token' }, 401);
+      if (identity.unbound) return deviceUnboundResponse(identity.deviceId);
+      if(!identity.deviceId)return json({error:'Device identity missing'},403);
+      const {weekStart,weekEnd}=getBeijingWeekForTimestamp(Date.now());
+      if (url.searchParams.get('weekStart')!==weekStart || [...url.searchParams].length!==1)
+        return json({error:'INVALID_EFFECTIVE_WEEK'},400);
+      const {profileId,deviceId}=identity;
+      const result=await projectWeb(env,profileId,weekStart,weekEnd,deviceId);
+      const owner=await verifyDeviceTokenFromRequest(request,env);
+      if(!owner||owner.unbound||owner.profileId!==profileId||owner.deviceId!==deviceId)
+        return json({error:'EFFECTIVE_SCOPE_CHANGED'},409);
+      if(result.missing.length)return json({error:'WEB_EFFECTIVE_BASE_MISSING'},409);
+      const response=json(webResponse(profileId,deviceId,weekStart,result));
+      const offer=result.days.every(d=>d.complete)
+        ?await webOffer(env,profileId,deviceId,weekStart,result.revision,request,Date.now()):'pending';
+      response.headers.set('X-Effective-Offer',offer);
+      response.headers.set('Access-Control-Expose-Headers','X-Effective-Offer');
+      response.headers.set('cache-control','no-store');
+      return response;
+    }
+
     // GET /device/usage-accounting-corrections/v2
     if (request.method === 'GET' && path === '/device/usage-accounting-corrections/v2') {
       const identity = await verifyDeviceTokenFromRequest(request, env);
@@ -406,6 +442,31 @@ export const deviceRouter = {
         || (rawAnchor !== null && !/^\d+$/.test(rawAnchor)) || !Number.isSafeInteger(anchorAtMs)
         || anchorAtMs > now || anchorAtMs < Date.parse(`${weekStart}T00:00:00+08:00`)) {
         return json({ error: 'INTERVAL_EVIDENCE_CURSOR' }, 400);
+      }
+      if(url.searchParams.has('effectiveRevision')){
+        if(!identity.deviceId)return json({error:'Device identity missing'},403);
+        const value=url.searchParams.get('effectiveRevision')!;
+        const today=new Date(now+28800000).toISOString().slice(0,10);
+        const allowed=['date','offset','anchorAtMs','effectiveRevision'];
+        if(!/^(0|[1-9]\d*)$/.test(value)||!Number.isSafeInteger(Number(value))||date>=today||
+          !Number.isFinite(Date.parse(date+'T00:00:00Z'))||new Date(date+'T00:00:00Z').toISOString().slice(0,10)!==date||
+          [...url.searchParams.keys()].some(k=>!allowed.includes(k)||url.searchParams.getAll(k).length!==1))
+          return json({error:'INTERVAL_EVIDENCE_CURSOR'},400);
+        try{
+          const page=await effectiveIntervalPage(env,identity.profileId,identity.deviceId,date,Number(value),anchorAtMs,offset);
+          if(!page)return json({error:'WEB_EFFECTIVE_INCOMPLETE'},409);
+          const current=await verifyDeviceTokenFromRequest(request,env);
+          if(!current||current.unbound||current.profileId!==identity.profileId||current.deviceId!==identity.deviceId||
+            getBeijingWeekForTimestamp(Date.now()).weekStart!==weekStart)
+            return json({error:'EFFECTIVE_SCOPE_CHANGED'},409);
+          const response=json({schemaVersion:3,date,weekStart,weekEnd,anchorAtMs,...page});
+          response.headers.set('Cache-Control','no-store');
+          return response;
+        }catch(error){
+          if(error instanceof Error&&error.message==='WEB_EFFECTIVE_SOURCE_CHANGED')
+            return json({error:'WEB_EFFECTIVE_SOURCE_CHANGED'},409);
+          return json({error:'INTERVAL_EVIDENCE_UNAVAILABLE'},503);
+        }
       }
       try {
         const page = await listDeviceIntervalEvidencePage(env, identity.profileId, identity.deviceId,
@@ -870,36 +931,27 @@ export const deviceRouter = {
       const effectiveDailyRestSec = limitSeconds(effectiveQuota.restMinutes);
       const weeklyRestLimitSec = limitSeconds(effectiveQuota.weeklyRestMinutes);
 
-      // Sum current-day quota buckets for every device under this profile.
-      const dayQuotaResult = await env.DB.prepare(
-        `SELECT quota_bucket, SUM(duration_seconds) AS total
-           FROM target_stats_v1
-          WHERE profile_id = ? AND date = ? AND channel = 'active'
-          GROUP BY quota_bucket`
-      ).bind(profileId, dateParam).all<{ quota_bucket: string; total: number }>();
-      const dayBuckets = Object.fromEntries(
-        (dayQuotaResult.results || []).map((row) => [row.quota_bucket, Math.max(0, Number(row.total) || 0)])
-      );
+      if(await webPending(env,profileId))return json({error:'WEB_EFFECTIVE_INCOMPLETE'},409);
+      const weekStartStr=getBeijingWeekForTimestamp(Date.parse(dateParam+'T00:00:00+08:00')).weekStart;
+      const raw=await env.DB.prepare(`SELECT device_id,date,target_key,channel,mode,quota_bucket,duration_seconds
+        FROM target_stats_v1 WHERE profile_id=? AND date BETWEEN ? AND ? AND channel='active'`)
+        .bind(profileId,weekStartStr,dateParam).all();
+      const effective=await projectWeb(env,profileId,weekStartStr,dateParam);
+      if(effective.missing.length||effective.days.some(d=>!d.complete))return json({error:'WEB_EFFECTIVE_INCOMPLETE'},409);
+      const rows=applyCorrectionsToV1StatsRows(effectiveStatsRows(raw.results,effective.affected,'daily_target'),
+        effective.corrections.filter(c=>c.channel==='active'),'daily_target').filter(row=>row.channel==='active');
+      const dayBuckets:Record<string,number>={};
+      let weekRestSeconds=0;
+      for(const row of rows){
+        if(row.date===dateParam)dayBuckets[row.quota_bucket]=(dayBuckets[row.quota_bucket]??0)+row.duration_seconds;
+        if(row.quota_bucket==='rest')weekRestSeconds+=row.duration_seconds;
+      }
       const studySeconds = dayBuckets.study || 0;
       const undeterminedSeconds = dayBuckets.composite || 0;
       const restSeconds = dayBuckets.rest || 0;
       const onlineSeconds = Object.values(dayBuckets).reduce((sum, seconds) => sum + Number(seconds || 0), 0);
 
-      // Sum this week's Rest quota bucket (Monday through requested date).
-      const dateAtUtcMidnight = new Date(`${dateParam}T00:00:00Z`);
-      const dow = dateAtUtcMidnight.getUTCDay();
-      const daysBack = dow === 0 ? 6 : dow - 1;
-      const weekStartDate = new Date(dateAtUtcMidnight);
-      weekStartDate.setUTCDate(weekStartDate.getUTCDate() - daysBack);
-      const weekStartStr = weekStartDate.toISOString().slice(0, 10);
 
-      const weekRestRow = await env.DB.prepare(
-        `SELECT COALESCE(SUM(duration_seconds), 0) AS total
-           FROM target_stats_v1
-          WHERE profile_id = ? AND date >= ? AND date <= ?
-            AND channel = 'active' AND quota_bucket = 'rest'`
-      ).bind(profileId, weekStartStr, dateParam).first<{ total: number }>();
-      const weekRestSeconds = Math.max(0, Number(weekRestRow?.total) || 0);
       const isLimited = (seconds: number | null) => seconds !== null && Number.isFinite(Number(seconds));
       const restLockedByDay    = isLimited(effectiveDailyRestSec) && restSeconds    >= Number(effectiveDailyRestSec);
       const restLockedByWeek   = isLimited(weeklyRestLimitSec)    && weekRestSeconds >= Number(weeklyRestLimitSec);

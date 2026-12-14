@@ -1,3 +1,4 @@
+import {effectiveConsumers,appQuotaGuard,reconcileSafety} from './effectiveGate';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { readComputerApplicationEvidence } from './computerUsageEvidence';
 import { HttpError, jsonResponse, readJsonBody } from './http';
@@ -27,11 +28,12 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
   // default fetch router. A bounded JSON response owns its request lifetime.
   async fetch(request:Request):Promise<Response> {
     const operation=new URL(request.url).pathname.slice(1);
-    if(request.method!=='POST'||!['applicationEvidenceRevision','readApplicationEvidence','getApplicationUsage','getApplicationIdentityUsage',
+    if(request.method!=='POST'||!['effectiveConsumers','applicationEvidenceRevision','readApplicationEvidence','getApplicationUsage','getApplicationIdentityUsage',
       'verifySharedWebSourceAssignment','verifySharedWebSourceScope','getApplicationSourceStatistics'].includes(operation))
       return jsonResponse({code:'METHOD_NOT_ALLOWED'},{status:405});
     try {
       const input=await readJsonBody(request,2048) as Record<string,unknown>;
+      if(operation==='effectiveConsumers')return jsonResponse(await effectiveConsumers(this.env.RUNTIME_DB,input,Date.now()));
       if(operation==='verifySharedWebSourceAssignment')return jsonResponse({owned:await verifySharedWebSourceAssignment(this.env.RUNTIME_DB,input)});
       if(operation==='verifySharedWebSourceScope')return jsonResponse({owned:await verifySharedWebSourceScope(this.env.RUNTIME_DB,input)});
       if(operation==='getApplicationSourceStatistics') {
@@ -43,6 +45,7 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
         if(input.includeSources!==undefined&&(input.includeSources!==true||!('schemaVersion' in query)))
           throw new HttpError(400,'INVALID_SCOPE','来源分项仅支持应用配额桶。');
         await this.requireChildScope(input.accountId,input.childId);
+        await appQuotaGuard(this.env,input.accountId,input.childId,Date.now());
         const snapshot=await readApplicationQuotaBuckets(this.env.RUNTIME_DB,input.accountId,input.childId,query);
         if(input.includeSources!==true||!('schemaVersion' in query))return jsonResponse(snapshot);
         let applicationSources=null;
@@ -94,6 +97,7 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
       ||new Date(from+28800000).toISOString().slice(0,10)!==fromDate
       ||new Date(to-86400000+28800000).toISOString().slice(0,10)!==toDate)
       throw new HttpError(400,'INVALID_RANGE','日期范围无效。');
+    await reconcileSafety(this.env,accountId,childId,Date.now());
     return readApplicationIdentityUsage(this.env.RUNTIME_DB,accountId,childId,from,to);
   }
   async getApplicationUsage(accountId:string,childId:string,fromDate:string,toDate:string,secondsOnly=false) {
@@ -101,6 +105,7 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
     const from=Date.parse(`${fromDate}T00:00:00+08:00`),to=Date.parse(`${toDate}T00:00:00+08:00`)+86400000;
     if(!/^\d{4}-\d{2}-\d{2}$/.test(fromDate)||!/^\d{4}-\d{2}-\d{2}$/.test(toDate)||!Number.isFinite(from)||!Number.isFinite(to)||to<=from||to-from>7*86400000
       ||new Date(from+8*3600000).toISOString().slice(0,10)!==fromDate||new Date(to-86400000+8*3600000).toISOString().slice(0,10)!==toDate)throw new HttpError(400,'INVALID_RANGE','日期范围最多七天。');
+    await reconcileSafety(this.env,accountId,childId,Date.now());
     const seconds=await readNativeApplicationStatisticsRangeSeconds(this.env.RUNTIME_DB,accountId,childId,from,to,
       {emptyAsZero:true,fixedIdentityOnly:true});
     {
@@ -136,6 +141,7 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
     if(!/^\d{4}-\d{2}-\d{2}$/.test(fromDate)||!/^\d{4}-\d{2}-\d{2}$/.test(toDate)||!Number.isFinite(from)||!Number.isFinite(to)||to<=from||to-from>7*86400000
       ||new Date(from+8*3600000).toISOString().slice(0,10)!==fromDate||new Date(to-86400000+8*3600000).toISOString().slice(0,10)!==toDate)
       throw new HttpError(400,'INVALID_RANGE','日期范围最多七天。');
+    await reconcileSafety(this.env,accountId,childId,Date.now());
     const current=await readNativeApplicationStatisticsRangeSeconds(this.env.RUNTIME_DB,accountId,childId,from,to,{fixedIdentityOnly:true});
     return sha256Hex(JSON.stringify({model:'application-current-seconds',revision:current.revision}));
   }
@@ -147,6 +153,7 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
       ||!Number.isFinite(from)||!Number.isFinite(to)||to<from||to-from>6*86400000
       ||new Date(from+8*3600000).toISOString().slice(0,10)!==fromDate||new Date(to+8*3600000).toISOString().slice(0,10)!==toDate)
       throw new HttpError(400,'INVALID_RANGE','日期范围最多七天。');
+    await reconcileSafety(this.env,accountId,childId,Date.now());
     return readComputerApplicationEvidence(this.env.RUNTIME_DB,accountId,childId,fromDate,toDate,work=>this.ctx.waitUntil(work));
   }
 }

@@ -21,7 +21,7 @@ const names = ['getCustomList', 'canonicalSiteIdentityHost', 'normalizeSiteAcces
   'findProtectedSiteAccessScope', 'formatProtectedSiteAccessScopeMessage', 'validateRulesSiteAdd',
   'uniqueSiteAccessValues', 'classificationPolicyDefs', 'rulesPolicyDefaultKeys', 'getPolicyDefaultList',
   'getPolicyCustomList', 'getRulesPolicyModel', 'buildCustomSiteAccessPayload',
-  'isHostSiteClassificationRule', 'removeExactHostClassificationRules', 'moveCustomSiteToPolicy',
+  'canResetSiteHost','isHostSiteClassificationRule', 'removeExactHostClassificationRules', 'moveCustomSiteToPolicy',
   'siteRuleDecision', 'siteRuleValue', 'canonicalDisplayUrlValue', 'uniqueSiteRules',
   'siteRuleManagementKey', 'approvedUrlRulesForListKey', 'matchDomain', 'applyProfileConfigResponse',
   'saveProfileConfig', 'saveSiteAccessConfig', 'renderRulesSiteRow', 'isYouTubeSpecialRuleValue'];
@@ -49,6 +49,7 @@ function page(config = base(), defaults = {}) {
   const calls = [], toasts = [];
   let stored = clone(config), version = 8;
   const context = vm.createContext({ URL, console, currentProfileId: 'isolated-child', remoteConfig: clone(config),
+    confirm:()=>false,pendingSiteResets:new WeakMap(),protectedSystemSiteClassification:()=>null,
     remoteConfigVersion: version, siteAccessDefaults: clone(defaults), window: {},
     rulesSitePolicyState: { usedUnclassified: [] }, systemAccessCanWrite: false,
     RULES_SOURCE_LABELS: { custom: '自定义', rule: '已批准规则' },
@@ -76,7 +77,22 @@ function page(config = base(), defaults = {}) {
 }
 
 async function run() {
-  await test('旧删除入口不能撤销分类；直接改类仍正常', async () => {
+  await test('仅确认后明确撤销，保留其他修改并按真实主机而非界面索引保存',async()=>{
+    const p=page();
+    const entry={source:'custom',classification:'composite',value:'127.0.0.1'};
+    assert.match(p.context.renderRulesSiteRow(entry,0),/取消分类/);
+    p.context.window._rulesSiteDirectoryEntries=[entry];
+    p.context.confirm=()=>true;
+    p.context.window.deleteRulesCustomSite(0);
+    assert.equal(p.calls.length,0);
+    p.context.moveCustomSiteToPolicy('second.example','study');
+    await p.context.saveSiteAccessConfig();
+    assert.deepEqual(p.calls[0].body.explicitSiteResets,['127.0.0.1']);
+    assert.deepEqual(p.stored().siteClassificationRulesV1,[]);
+    assert.deepEqual(p.stored().customCompositeList,[]);
+    assert.deepEqual(p.stored().customStudyList,['second.example']);
+  });
+  await test('未确认不能撤销分类；直接改类仍正常', async () => {
     const p = page();
     p.context.window._rulesSiteDirectoryEntries = [{ source: 'custom', classification: 'composite', value: '127.0.0.1' }];
     p.context.window.deleteRulesCustomSite(0);
@@ -95,13 +111,13 @@ async function run() {
       assert.equal(classify(p.stored(), '127.0.0.1'), expected);
     });
   }
-  await test('规则单独存在时可见可移动、不可删除；已有custom同分类不重复展示', async () => {
+  await test('精确主机规则可见可移动、需确认才能撤销；已有custom同分类不重复展示', async () => {
     const p = page({ ...base(), customCompositeList: [] });
     const model = p.context.getRulesPolicyModel().find(m => m.key === 'composite');
     assert.equal(model.rules.length, 1);
     const entry = { source: 'rule', classification: 'composite', value: '127.0.0.1', rule: model.rules[0] };
     assert.match(p.context.renderRulesSiteRow(entry, 0), /classifyRulesSiteEntry\(0, 'study'\)/);
-    assert.doesNotMatch(p.context.renderRulesSiteRow(entry, 0), /deleteRulesCustomSite\(0\)/);
+    assert.match(p.context.renderRulesSiteRow(entry, 0), /deleteRulesCustomSite\(0\)/);
     p.context.window._rulesSiteDirectoryEntries = [entry];
     await p.context.window.classifyRulesSiteEntry(0, 'study');
     await p.context.saveSiteAccessConfig();
@@ -125,6 +141,27 @@ async function run() {
     assert.deepEqual(p.stored().customCompositeList,config.customCompositeList);
     assert.deepEqual(config, before, 'input/audit facts must not be mutated');
     assert.deepEqual(p.stored().siteUsageClassificationRulesV1, config.siteUsageClassificationRulesV1);
+  });
+  await test('明确撤销主机审批及用途，不动网址、系统限制、访问规则',async()=>{
+    const other={targetType:'host',classification:'other',normalizedValue:'127.0.0.1'};
+    const exact={...other,targetType:'url',normalizedValue:'https://127.0.0.1/page'};
+    const p=page({...base(),siteUsageClassificationRulesV1:[other,exact]});
+    p.context.confirm=()=>true;
+    const entry={source:'usage',classification:'other',rule:other,value:other.normalizedValue};
+    p.context.window._rulesSiteDirectoryEntries=[entry];
+    assert.match(p.context.renderRulesSiteRow(entry,0),/取消分类/);
+    assert.doesNotMatch(p.context.renderRulesSiteRow({...entry,rule:exact,value:exact.normalizedValue},0),/取消分类/);
+    p.context.window.deleteRulesCustomSite(0);await p.context.saveSiteAccessConfig();
+    assert.deepEqual(p.stored().siteUsageClassificationRulesV1,[exact]);
+    assert.deepEqual(p.stored().customCompositeList,['127.0.0.1']);
+    assert.deepEqual(p.calls[0].body.explicitSiteResets,['127.0.0.1']);
+    const q=page({...base(),customCompositeList:[]});q.context.confirm=()=>true;
+    q.context.window._rulesSiteDirectoryEntries=[{...entry,source:'rule',rule:hostRule('127.0.0.1')}];
+    q.context.window.deleteRulesCustomSite(0);await q.context.saveSiteAccessConfig();
+    assert.deepEqual(q.stored().siteClassificationRulesV1,[]);
+    const guarded=page(base(),{defaultBlockedSites:['127.0.0.1']});
+    assert.equal(guarded.context.canResetSiteHost({...entry,source:'custom'}),false);
+    assert.equal(guarded.context.canResetSiteHost({...entry,value:'*.test'}),false);
   });
   await test('移动子域不改父域、wildcard或同域精确URL', async () => {
     const config = { ...base(), customCompositeList: ['example.com','child.example.com','*.example.com'],

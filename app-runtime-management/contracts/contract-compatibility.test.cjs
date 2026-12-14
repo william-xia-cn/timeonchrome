@@ -10,7 +10,16 @@ const legacy = [
   'runtime-machine-api-v2.schema.json',
   'runtime-accounting-v2.schema.json',
 ];
-assert.equal(pkg.version, '1.59.1');
+assert.equal(pkg.version, '1.60.1');
+// 有效统计与应用控制分开演进，更新其中一条线不能丢失另一条线的离线契约。
+for (const feature of ['effective-usage', 'application-block']) {
+  const file = feature + '.vectors.json';
+  assert(pkg.files.includes('*.vectors.json') || pkg.files.includes(file));
+  assert(fs.existsSync(path.join(root, file)), file);
+}
+assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'runtime-machine-api-v2.schema.json'), 'utf8'))
+  .$defs.nativeApplicationControl.properties.schemaVersion.const, 3);
+assert(pkg.exports['./effective-usage']);
 assert.equal(JSON.parse(fs.readFileSync(path.join(root,'usage-account.schema.json'),'utf8')).$defs.fixedIdentityRowV2.properties.displayName.maxLength,512);
 assert(pkg.exports['./native-application-identification']);
 const instanceLedger = JSON.parse(fs.readFileSync(path.join(root,'application-ledger-v4.schema.json'),'utf8'));

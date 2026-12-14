@@ -1,6 +1,6 @@
 {
   "name": "@timeonchrome/app-runtime-contracts",
-  "version": "1.59.1",
+  "version": "1.60.1",
   "private": false,
   "type": "module",
   "exports": {
@@ -28,6 +28,10 @@
     "./shared-reminder-lifecycle": {
       "types": "./dist/shared-reminder-lifecycle.d.ts",
       "default": "./dist/shared-reminder-lifecycle.js"
+    },
+    "./effective-usage": {
+      "types": "./dist/effective-usage.d.ts",
+      "default": "./dist/effective-usage.js"
     },
     "./daily-rest-reminder": {
       "types": "./dist/daily-rest-reminder.d.ts",
@@ -74,6 +78,7 @@
     "computer-usage.ts",
     "usage-account.ts",
     "shared-access.ts",
+    "effective-usage.ts",
     "daily-rest-reminder.ts",
     "application-classification.ts",
     "application-knowledge-validation.ts",
@@ -89,7 +94,7 @@
     "test:application-ledger": "node application-ledger.test.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node contract-compatibility.test.cjs && node native-application-identification.test.mjs && node source-statistics.test.mjs && node application-usage-seconds.test.mjs && node classification.test.mjs && node machine-control.test.mjs && node computer-usage.test.mjs && node usage-account.test.mjs && node shared-access.test.mjs && node daily-rest-reminder.test.mjs && node shared-reminder-lifecycle.test.mjs && node shared-web-sync.test.mjs"
+    "test": "node contract-compatibility.test.cjs && node effective-usage.test.mjs && node native-application-identification.test.mjs && node source-statistics.test.mjs && node application-usage-seconds.test.mjs && node classification.test.mjs && node machine-control.test.mjs && node computer-usage.test.mjs && node usage-account.test.mjs && node shared-access.test.mjs && node daily-rest-reminder.test.mjs && node shared-reminder-lifecycle.test.mjs && node shared-web-sync.test.mjs"
   },
   "devDependencies": {
     "typescript": "^6.0.3"

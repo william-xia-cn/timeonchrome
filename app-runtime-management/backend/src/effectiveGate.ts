@@ -1,0 +1,181 @@
+import {prepareApplicationWeek,readPreparedWeek,sameDecisionOnConflict} from './effectiveApplicationHistory';
+import {HttpError} from './http';
+import {effectiveRevision} from './effectiveApplication';
+
+const capability='effective-usage-1.60.1';
+type Machine={accountId:string;machineId:string};
+export function beijingWeek(now:number){
+  const date=new Date(now+28800000);
+  return new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate()-(date.getUTCDay()+6)%7)).toISOString().slice(0,10);
+}
+
+// 仅由 Guardian 的内部 Service Binding 调用，此处绝不回调 Guardian。
+export async function effectiveConsumers(db:D1Database,input:Record<string,unknown>,now:number){
+  const {accountId,childId,week,windows,macos,prepareHistory}=input;
+  if(prepareHistory!==undefined&&prepareHistory!==true)throw new HttpError(400,'INVALID_SCOPE','统计准备请求无效。');
+  if(![accountId,childId,windows,macos].every(k=>typeof k==='string'&&k.length>0&&k.length<=200)||week!==beijingWeek(now))
+    throw new HttpError(400,'INVALID_SCOPE','统计来源范围无效。');
+  if(await db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? AND week=? LIMIT 1')
+    .bind(accountId,childId,week).first())return {week,count:0,ok:false,historyReady:false};
+  const prepared=!!await readPreparedWeek(db,accountId as string,childId as string,week);
+  const {results}=await db.prepare(`SELECT m.platform,m.service_version,c.adopted,c.client_version,c.revision,
+    COALESCE(k.revision,0) AS current_revision,a.effective_at_ms
+    FROM runtime_user_assignments_v2 a JOIN runtime_machines_v2 m ON m.id=a.machine_id
+    LEFT JOIN effective_app_clock_v1 k ON k.account=m.account_id AND k.child=a.child_id
+    LEFT JOIN effective_app_client_v1 c ON c.machine=a.machine_id AND c.local_user=a.local_user_id
+      AND c.assignment=a.assignment_version AND c.child=a.child_id AND c.week=?1
+    WHERE m.account_id=?2 AND a.child_id=?3 AND m.revoked_at_ms IS NULL AND a.protected=1
+    AND NOT EXISTS (SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=a.machine_id AND
+      n.local_user_id=a.local_user_id AND n.assignment_version>a.assignment_version AND n.effective_at_ms<=?4) LIMIT 129`)
+    .bind(week,accountId,childId,now).all<{platform:string;service_version:string;adopted:number;client_version:string;
+      revision:number;current_revision:number;effective_at_ms:number}>();
+  const ready=results.length<=128 && results.every(v=>v.effective_at_ms<=now&&
+    v.service_version===(v.platform==='windows'?windows:macos)&&v.client_version===v.service_version
+    &&v.adopted<=now&&v.adopted>now-300000&&v.revision===v.current_revision);
+  if(ready&&!prepared&&prepareHistory){
+    await prepareApplicationWeek(db,accountId as string,childId as string,week,now);
+    // Preparation may change the stats revision. Recheck adoption on the next call.
+    return {week,count:results.length,ok:false,historyReady:false};
+  }
+  return {week,count:results.length,ok:ready&&prepared,historyReady:prepared};
+}
+
+type SafetyWeek={week:string;through_version:number;last_at:number};
+async function settleSafetyWeek(env:Env,account:string,child:string,{week,through_version,last_at}:SafetyWeek){
+  const db=env.RUNTIME_DB;
+  const response=await env.GUARDIAN_COMPUTER_USAGE.fetch(new Request('https://guardian-capability/effectiveGate',{
+    method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({accountId:account,childId:child,lookupWeek:week})}));
+  if(!response.ok)throw Error();
+  const state=await response.json() as {accountId:string;childId:string;week:string;activatedAt:number|null;checkedAt:number};
+  const {activatedAt,checkedAt}=state;
+  if(state.accountId!==account||state.childId!==child||state.week!==week||
+     !Number.isSafeInteger(checkedAt)||checkedAt<last_at||checkedAt>Date.now()||
+     (activatedAt!==null&&(!Number.isSafeInteger(activatedAt)||activatedAt>checkedAt||beijingWeek(activatedAt)!==week)))
+    throw Error();
+  const scope=[account,child,week,through_version];
+  const where='account=?1 AND child=?2 AND week=?3 AND version<=?4';
+  const batch:D1PreparedStatement[]=[];
+  if(activatedAt!==null) {
+    batch.push(db.prepare('INSERT OR IGNORE INTO effective_app_week_v1 VALUES(?,?,?)').bind(account,child,week));
+    // 并发重试串行执行。后到的事务读不到已消费行，真实键冲突必须回滚，不可吞掉。
+    batch.push(db.prepare(`INSERT INTO effective_app_decisions_v1
+      (account,child,machine,native_id,classification,at_ms,version)
+      SELECT account,child,machine,native_id,classification,at_ms,version
+      FROM effective_app_safety_pending_v1 WHERE ${where} AND at_ms>=?5 ORDER BY version,native_id
+      ${sameDecisionOnConflict}`)
+      .bind(...scope,activatedAt));
+  }
+  // 若另一请求已核实启用，不用更早的“未启用”答复清除尚未判定的记录。
+  const guard=activatedAt===null?' AND NOT EXISTS(SELECT 1 FROM effective_app_week_v1 WHERE account=?1 AND child=?2 AND week=?3)':'';
+  batch.push(db.prepare(`DELETE FROM effective_app_safety_pending_v1 WHERE ${where}${guard}`).bind(...scope));
+  await db.batch(batch);
+}
+
+// 现有定时器兜底，按原周和版本封顶。失败轮转，不能让一个失联范围饿死其他孩子。
+export async function retrySafetyWeeks(env:Env,now:number) {
+  const db=env.RUNTIME_DB;
+  const {results}=await db.prepare(`SELECT account,child,week,MAX(version) AS through_version,MAX(at_ms) AS last_at
+    FROM effective_app_safety_pending_v1 GROUP BY account,child,week
+    ORDER BY MIN(attempted_at),account,child,week LIMIT 4`)
+    .all<SafetyWeek & {account:string;child:string}>();
+  await Promise.all(results.map(async row=>{
+    const {account,child,week,through_version}=row;
+    await db.prepare(`UPDATE effective_app_safety_pending_v1 SET attempted_at=?1
+      WHERE account=?2 AND child=?3 AND week=?4 AND version<=?5`)
+      .bind(now,account,child,week,through_version).run();
+    try{await settleSafetyWeek(env,account,child,row);}
+    catch{console.warn('APPLICATION_SAFETY_RETRY_PENDING');}
+  }));
+}
+
+// 仅在统计消费路径核实待补周。按可见版本封顶，网络往返期间的新保存留给下一轮。
+export async function reconcileSafety(env:Env,account:string,child:string,now:number) {
+  const db=env.RUNTIME_DB,current=beijingWeek(now);
+  const pending=await db.prepare(`SELECT week,MAX(version) AS through_version,MAX(at_ms) AS last_at
+    FROM effective_app_safety_pending_v1 WHERE account=?1 AND child=?2
+    GROUP BY week ORDER BY (week=?3) DESC,week LIMIT 4`)
+    .bind(account,child,current).all<SafetyWeek>();
+  for(const row of pending.results) {
+    try{await settleSafetyWeek(env,account,child,row);}
+    catch{
+      throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','黑名单统计决定待核。');
+    }
+  }
+  if(pending.results.length && await db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? LIMIT 1')
+    .bind(account,child).first())throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','统计决定已变更，请重试。');
+}
+
+export async function appGate(env:Env,account:string,child:string,now:number,activate=false){
+  const week=beijingWeek(now);
+  const marked=()=>env.RUNTIME_DB.prepare('SELECT 1 FROM effective_app_week_v1 WHERE account=? AND child=? AND week=?')
+    .bind(account,child,week).first();
+  try{
+    await reconcileSafety(env,account,child,now);
+    const sticky=await marked();
+    const response=await env.GUARDIAN_COMPUTER_USAGE.fetch(new Request('https://guardian-capability/effectiveGate',{
+      method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId:account,childId:child,activate})}));
+    if(!response.ok)throw Error();
+    const gate=await response.json() as {active:boolean;ready:boolean;week:string;preparing?:boolean};
+    if(gate.week!==week||typeof gate.active!=='boolean'||typeof gate.ready!=='boolean'||
+       (gate.preparing!==undefined&&gate.preparing!==true)||(sticky&&!gate.active))throw Error();
+    if(gate.active&&!sticky)await env.RUNTIME_DB.prepare('INSERT OR IGNORE INTO effective_app_week_v1 VALUES(?,?,?)').bind(account,child,week).run();
+    if(await env.RUNTIME_DB.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? AND week=? LIMIT 1')
+      .bind(account,child,week).first())throw Error();
+    return gate;
+  }catch{
+    return {active:!!await marked(),ready:false,week,unknown:true};
+  }
+}
+
+export async function appQuotaGuard(env:Env,account:string,child:string,now:number){
+  const state=await appGate(env,account,child,now);
+  if(('preparing' in state&&state.preparing)||(('unknown' in state||state.active)&&!state.ready)||
+     (state.active&&!await readPreparedWeek(env.RUNTIME_DB,account,child,beijingWeek(now))))
+    throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','跨端统计待核。');
+}
+
+export async function appOffer(env:Env,m:Machine,child:string,user:string,assignment:number,revision:number,request:Request,now:number){
+  const version=request.headers.get('X-Effective-Version'),week=beijingWeek(now);
+  if(request.headers.get('X-Effective-Consumer')!==capability||!version||!/^\d+(\.\d+){2,3}$/.test(version))return 'pending';
+  const challenge=crypto.randomUUID();
+  const result=await env.RUNTIME_DB.prepare(`INSERT INTO effective_app_client_v1
+    SELECT m.id,?2,?3,?4,?5,?6,?7,?8,?9,NULL FROM runtime_machines_v2 m
+    JOIN runtime_user_assignments_v2 a ON a.machine_id=m.id
+    WHERE NOT EXISTS(SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=?10 AND child=?4 AND week=?5)
+      AND m.id=?1 AND m.service_version=?6 AND m.account_id=?10 AND m.revoked_at_ms IS NULL
+      AND a.local_user_id=?2 AND a.assignment_version=?3 AND a.protected=1 AND a.child_id=?4 AND a.effective_at_ms<=?9
+      AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=m.id AND n.local_user_id=?2 AND n.assignment_version>?3)
+      AND COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=?10 AND child=?4),0)=?7
+    ON CONFLICT(machine,local_user) DO UPDATE SET assignment=excluded.assignment,child=excluded.child,
+      week=excluded.week,client_version=excluded.client_version,revision=excluded.revision,
+      challenge=excluded.challenge,issued=excluded.issued,adopted=CASE WHEN week=excluded.week AND child=excluded.child
+        AND assignment=excluded.assignment AND client_version=excluded.client_version AND revision=excluded.revision THEN adopted END`)
+    .bind(m.machineId,user,assignment,child,week,version,revision,challenge,now,m.accountId).run();
+  if(result.meta.changes!==1)return 'pending';
+  return challenge;
+}
+
+export async function appAck(env:Env,m:Machine,child:string,user:string,assignment:number,input:unknown,now:number){
+  const v=input as Record<string,unknown>,week=beijingWeek(now);
+  if(!v||Object.keys(v).sort().join()!=='capability,challenge,revision,version,weekStart'||v.capability!==capability||
+     v.weekStart!==week||typeof v.version!=='string'||typeof v.challenge!=='string'||!/^[0-9a-f-]{36}$/.test(v.challenge)
+     ||!Number.isSafeInteger(v.revision))return null;
+  const result=await env.RUNTIME_DB.prepare(`UPDATE effective_app_client_v1 SET adopted=?1,challenge=NULL
+    WHERE machine=?2 AND local_user=?3 AND assignment=?4 AND child=?5 AND week=?6 AND revision=?7 AND client_version=?8
+    AND issued BETWEEN ?1-60000 AND ?1 AND challenge=?9
+    AND EXISTS(SELECT 1 FROM runtime_machines_v2 m JOIN runtime_user_assignments_v2 a ON m.id=a.machine_id
+      WHERE m.account_id=?10 AND m.id=?2 AND m.revoked_at_ms IS NULL AND m.service_version=?8 AND a.child_id=?5
+        AND a.protected=1 AND a.local_user_id=?3 AND a.assignment_version=?4 AND a.effective_at_ms<=?1
+        AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=?2 AND n.local_user_id=?3 AND n.assignment_version>?4))
+    AND revision=COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=?10 AND child=?5),0)`)
+    .bind(now,m.machineId,user,assignment,child,week,v.revision,v.version,v.challenge,m.accountId).run();
+  if(result.meta.changes!==1)return null;
+  const gate=await appGate(env,m.accountId,child,now,true);
+  if(await effectiveRevision(env.RUNTIME_DB,m.accountId,child)!==v.revision||
+     !await env.RUNTIME_DB.prepare(`SELECT 1 FROM effective_app_client_v1 WHERE machine=? AND local_user=? AND assignment=?
+       AND child=? AND week=? AND revision=? AND client_version=? AND adopted=?`)
+       .bind(m.machineId,user,assignment,child,week,v.revision,v.version,now).first())return null;
+  const active=gate.active&&gate.ready&&!!await readPreparedWeek(env.RUNTIME_DB,m.accountId,child,week);
+  return {state:active?'active':('unknown' in gate||gate.preparing||gate.active)?'pending':'legacy',weekStart:week,revision:v.revision};
+}

@@ -1,3 +1,6 @@
+import runtimeWorker from '../src/index';
+import {appGate,appQuotaGuard,reconcileSafety,appAck,appOffer,effectiveConsumers} from '../src/effectiveGate';
+import {effectiveRevision} from '../src/effectiveApplication';
 import {env} from 'cloudflare:workers';
 import {expect,it} from 'vitest';
 import {randomToken,sha256Hex} from '../src/crypto';
@@ -17,7 +20,8 @@ it('当前身份局部保存：限额不强迫分类，分类与限额互不覆�
  const original=await getAppPolicy(env.RUNTIME_DB,f.machine.accountId,f.childId);
  const patch=(version:number,change:Record<string,unknown>,child:string=f.childId)=>
   putNativeApplicationChanges(env.RUNTIME_DB,f.machine.accountId,child,appPolicyEtag(version),
-   {nativeApplicationChanges:[{target,...change}]},now);
+   {nativeApplicationChanges:[{target,...change}]},now,{RUNTIME_DB:env.RUNTIME_DB,
+     GUARDIAN_COMPUTER_USAGE:{fetch:async()=>Response.json({active:true,ready:true,week:'2026-10-12'})}} as unknown as Env);
  const limited=await patch(original.version,{dailyQuotaMinutes:30});
  expect(limited.nativeApplications?.[0]).toMatchObject({classification:'unclassified',dailyQuotaMinutes:30,specialApplication:false});
  const classified=await patch(limited.version,{classification:'other',specialApplication:true});
@@ -29,7 +33,12 @@ it('当前身份局部保存：限额不强迫分类，分类与限额互不覆�
  expect(cleared.classifications).toEqual(original.classifications);
  await expect(patch(original.version,{dailyQuotaMinutes:10})).rejects.toMatchObject({code:'APP_POLICY_CONFLICT'});
  await expect(patch(0,{dailyQuotaMinutes:10},'another-child')).rejects.toMatchObject({code:'NATIVE_APPLICATION_TARGET_NOT_FOUND'});
- await expect(patch(cleared.version,{classification:'unclassified'})).rejects.toMatchObject({code:'INVALID_NATIVE_APPLICATION_CONFIGURATION'});
+ const reset=await patch(cleared.version,{classification:'unclassified'});
+ expect(reset.nativeApplications?.[0]).toMatchObject({classification:'unclassified',dailyQuotaMinutes:null,specialApplication:true});
+ await expect(patch(reset.version,{classification:'unclassified'})).rejects.toMatchObject({code:'INVALID_NATIVE_APPLICATION_CONFIGURATION'});
+ const history=await env.RUNTIME_DB.prepare('SELECT classification,version FROM effective_app_decisions_v1 WHERE child=? ORDER BY version')
+  .bind(f.childId).all();
+ expect(history.results).toEqual([{classification:'other',version:classified.version},{classification:'unclassified',version:reset.version}]);
 });
 it('公共时间段序列化顺序差异可触发旧全量保存冲突；局部保存不传递或重排公共字段',async()=>{
  const f=await fixture();await f.send();
@@ -51,7 +60,7 @@ it('公共时间段序列化顺序差异可触发旧全量保存冲突；局部�
  expect(JSON.stringify(saved.timeWindows)).toBe(JSON.stringify(current.timeWindows));
  expect(saved.quotas).toEqual(current.quotas);
 });
-it('未配置保持未归类；禁止主动设为未归类或删除已归类设置，允许改为其他时间', async()=>{
+it('未配置保持未归类；禁止整表设为未归类或删除已归类设置，允许改为其他时间', async()=>{
  const f=await fixture();await f.send();
  const current=await getAppPolicy(env.RUNTIME_DB,f.machine.accountId,f.childId);
  const target={machineId:f.machine.machineId,nativeId:'scan-app'};
@@ -264,7 +273,13 @@ async function expectBlockConflict(result:Promise<Response|null|undefined>) {
  expect(await response!.json()).toMatchObject({success:true,nativeApplicationControlAccepted:false,
    nativeApplicationControlError:'APPLICATION_BLOCK_STATUS_CONFLICT'});
 }
-async function blockFixture(platform:MachineSelfResponse['platform']) {
+async function blockFixture(platform:MachineSelfResponse['platform'], gate:()=>Response=()=>Response.json({
+  active:false,ready:false,week:'2026-10-12'
+})) {
+ const scopedEnv={RUNTIME_DB:env.RUNTIME_DB,GUARDIAN_COMPUTER_USAGE:{fetch:async(request:Request)=>{
+   if(new URL(request.url).pathname!=='/effectiveGate')throw Error('unexpected call');
+   return gate();
+ }}} as unknown as Env;
  const f=await fixture(platform),db=env.RUNTIME_DB,{machineId,accountId}=f.machine,token=randomToken('');
  await f.send();
  await db.prepare(`INSERT INTO runtime_browser_sessions_v1
@@ -275,7 +290,7 @@ async function blockFixture(platform:MachineSelfResponse['platform']) {
  const session={authorization:'RuntimeSession '+token,'content-type':'application/json'};
  const target={machineId,nativeId:'scan-app'};
  const edit=(version:number,change:object)=>routeV2(new Request('https://runtime.test/v2/module/app-policy?childId='+f.childId,
-  {method:'PUT',headers:{...session,'if-match':appPolicyEtag(version)},body:JSON.stringify({nativeApplicationChanges:[{target,...change}]})}),env,now);
+  {method:'PUT',headers:{...session,'if-match':appPolicyEtag(version)},body:JSON.stringify({nativeApplicationChanges:[{target,...change}]})}),scopedEnv,now);
  const get=async(path:string,time=now)=>(await routeV2(new Request('https://runtime.test/v2/module/'+path,
    {headers:session}),env,time))!.json();
  const devices=(time=now)=>get('machines/'+machineId+'/users',time);
@@ -288,7 +303,7 @@ async function blockFixture(platform:MachineSelfResponse['platform']) {
   {localUserId:f.localUserId,assignmentVersion:1,configurationVersion,items:[{nativeId:'scan-app',state,
    resultId:['terminated','exit_unconfirmed','failed'].includes(state)?'e'.repeat(32):null}]}]});
  const report=(sequence:number,configurationVersion:number,state:string)=>heartbeat({nativeApplicationControl:application(sequence,configurationVersion,state)});
- return {...f,edit,devices,objects,heartbeat,application,report,caps,target};
+ return {...f,scopedEnv,edit,devices,objects,heartbeat,application,report,caps,target};
 }
 for(const platform of ['windows','macos'] as const)it(platform+' 黑名单局部保存、协商、采用、复判、撤销与旧目录状态并存',async()=>{
  const f=await blockFixture(platform);
@@ -451,4 +466,185 @@ it('并存报告任一结构非法不部分写入，基础字段及总长分别�
  await expect(f.heartbeat({padding:'x'.repeat(16384),nativeApplicationControl})).rejects.toMatchObject({status:413});
  await expect(f.heartbeat({nativeApplicationControl:'x'.repeat(1048576)})).rejects.toMatchObject({status:413});
  expect(await f.devices()).toMatchObject({users:[{nativeApplicationControl:null,programInstancePolicy:null}]});
+});
+
+for(const platform of ['macos','windows'] as const)it(platform+' R5 待核独立禁止、撤销和回执隔离',async()=>{
+ let offline=false;
+ const f=await blockFixture(platform,()=>offline?new Response('',{status:503}):Response.json({active:true,ready:false,week:'2026-10-12'}));
+ const pull=()=>pull16(f);
+ await f.heartbeat();
+ expect((await appGate(f.scopedEnv,f.machine.accountId,f.childId,now)).active).toBe(true);
+ expect((await f.edit(0,{classification:'blocked'}))?.status).toBe(200);
+ expect(await pull()).toMatchObject({version:1,applications:[{target:f.target,classification:'blocked'}]});
+ await f.report(1,1,'ready');
+ expect(await f.objects()).toMatchObject({items:[{control:{users:[{state:'ready'}]}}]});
+ await f.report(2,1,'terminated');
+ expect(await f.objects()).toMatchObject({items:[{control:{users:[{state:'terminated'}]}}]});
+ offline=true;
+ expect((await f.edit(1,{classification:'other'}))?.status).toBe(200);
+ expect(await pull()).toMatchObject({version:2,applications:[{target:f.target,classification:'other'}]});
+ await expectBlockConflict(f.report(3,1,'terminated'));
+ expect(await (await f.report(3,2,'revoked'))!.json()).toMatchObject({nativeApplicationControlAccepted:true});
+ expect(await f.objects()).toMatchObject({items:[{control:{users:[{state:'revoked'}]}}]});
+ const rows=await env.RUNTIME_DB.prepare('SELECT version,classification FROM effective_app_decisions_v1 WHERE account=?1 AND child=?2 ORDER BY version')
+   .bind(f.machine.accountId,f.childId).all();
+ expect(rows.results).toEqual([{version:1,classification:'blocked'},{version:2,classification:'other'}]);
+});
+
+const monday='2026-10-12';
+const db16=env.RUNTIME_DB;
+type SafetyFixture=Awaited<ReturnType<typeof blockFixture>>;
+const gateState=(f:SafetyFixture,activatedAt:number|null=now-1,overrides={})=>Response.json({
+ accountId:f.machine.accountId,childId:f.childId,week:monday,checkedAt:now,activatedAt,...overrides});
+const history16=async(f:SafetyFixture,pending=false)=>(await db16.prepare(
+ 'SELECT version,classification,at_ms FROM '+(pending?'effective_app_safety_pending_v1':'effective_app_decisions_v1')+
+ ' WHERE account=? AND child=? ORDER BY version').bind(f.machine.accountId,f.childId).all()).results;
+const pull16=async(f:SafetyFixture)=>(await f.api('/v2/machines/applications/config?localUserId='+f.localUserId+'&assignmentVersion=1'))!.json();
+const recover16=(f:SafetyFixture,t=now)=>reconcileSafety(f.scopedEnv,f.machine.accountId,f.childId,t);
+
+for(const platform of ['windows','macos'] as const)it(platform+' R5 断联时首个禁止及撤销可下发、旧回执失效、同周恢复只补一次',async()=>{
+ let calls=0,offline=true;
+ const f:SafetyFixture=await blockFixture(platform,():Response=>{
+  calls++;
+  if(offline)throw Error('offline');
+  return gateState(f);
+ });
+ await f.heartbeat();
+ expect((await f.edit(0,{classification:'blocked'}))?.status).toBe(200);
+ expect(await pull16(f)).toMatchObject({version:1,applications:[{target:f.target,classification:'blocked'}]});
+ await f.report(1,1,'ready');
+ await expect(f.edit(0,{classification:'study'})).rejects.toMatchObject({status:412});
+ expect((await f.edit(1,{classification:'other'}))?.status).toBe(200);
+ expect(await pull16(f)).toMatchObject({version:2,applications:[{target:f.target,classification:'other'}]});
+ await expectBlockConflict(f.report(2,1,'terminated'));
+ await f.report(2,2,'revoked');
+ expect(await f.objects()).toMatchObject({items:[{control:{users:[{state:'revoked'}]}}]});
+ expect(calls).toBe(0);
+ const wanted=[{version:1,classification:'blocked',at_ms:now},{version:2,classification:'other',at_ms:now}];
+ await expect(appQuotaGuard(f.scopedEnv,f.machine.accountId,f.childId,now)).rejects.toMatchObject({status:409});
+ await expect(f.edit(2,{classification:'study'})).rejects.toMatchObject({status:503});
+ expect(await history16(f,true)).toEqual(wanted);
+ expect(await history16(f)).toEqual([]);
+ offline=false;
+ await Promise.all([recover16(f),recover16(f)]);
+ expect(await history16(f,true)).toEqual([]);
+ expect(await history16(f)).toEqual(wanted);
+ expect(await effectiveRevision(db16,f.machine.accountId,f.childId)).toBe(2);
+ await recover16(f);
+ expect(await effectiveRevision(db16,f.machine.accountId,f.childId)).toBe(2);
+ expect(await pull16(f)).toMatchObject({version:2});
+});
+
+it('R5 断联补记拒绝错范围、旧协议和时间倒退，未启用及启用前不追溯',async()=>{
+ let response:()=>Response=()=>new Response('',{status:503});
+ const f=await blockFixture('windows',()=>response());
+ await f.edit(0,{classification:'blocked'});
+ for(const wrong of [{accountId:'other'},{childId:'other'},{week:'2026-10-05'},{activatedAt:0},{checkedAt:now-1},
+     {activatedAt:undefined},{activatedAt:now+1}]) {
+  response=()=>gateState(f,now,wrong);
+  await expect(recover16(f)).rejects.toMatchObject({status:409});
+  expect(await history16(f,true)).toHaveLength(1);
+ }
+ response=()=>gateState(f,null);
+ await recover16(f);
+ expect(await history16(f)).toEqual([]);
+ expect(await history16(f,true)).toEqual([]);
+ await f.edit(1,{classification:'unclassified'});
+ response=()=>gateState(f,now+1,{checkedAt:now+2});
+ await recover16(f,now+2);
+ expect(await history16(f)).toEqual([]);
+ expect(await history16(f,true)).toEqual([]);
+});
+
+it('R5 断联恢复按版本封顶，补记失败整批回滚，跨周不污染新周',async()=>{
+ const f:SafetyFixture=await blockFixture('macos',():Response=>gateState(f));
+ await f.edit(0,{classification:'blocked'});
+ const original=f.scopedEnv.GUARDIAN_COMPUTER_USAGE;
+ let race=true;
+ const later={...f.scopedEnv,GUARDIAN_COMPUTER_USAGE:{fetch:async(req:Request)=>{
+   const input=await req.clone().json() as {lookupWeek:string};
+   expect(input.lookupWeek).toBe(monday);
+   if(race){race=false;await f.edit(1,{classification:'other'});}
+   return original.fetch(req);
+ }}} as unknown as Env;
+ const next=now+604800000;
+ await expect(reconcileSafety(later,f.machine.accountId,f.childId,next)).rejects.toMatchObject({status:409});
+ expect(await history16(f)).toEqual([{version:1,classification:'blocked',at_ms:now}]);
+ expect(await history16(f,true)).toEqual([{version:2,classification:'other',at_ms:now}]);
+ await db16.prepare("CREATE TRIGGER fail_replay BEFORE DELETE ON effective_app_safety_pending_v1 BEGIN SELECT RAISE(ABORT,'simulate'); END").run();
+ try{
+  await expect(recover16(f,next)).rejects.toMatchObject({status:409});
+  expect(await history16(f)).toHaveLength(1);
+  expect(await history16(f,true)).toHaveLength(1);
+ }finally{await db16.prepare('DROP TRIGGER fail_replay').run();}
+ await recover16(f,next);
+ expect(await history16(f)).toHaveLength(2);
+ expect(await db16.prepare('SELECT week FROM effective_app_week_v1 WHERE child=?').bind(f.childId).all()
+  .then(v=>v.results)).toEqual([{week:monday}]);
+});
+
+it('R5 断联待补与策略、下发版本同事务，失败不留半条策略',async()=>{
+ const f=await blockFixture('macos');
+ const machine=()=>db16.prepare('SELECT desired_policy_version FROM runtime_machines_v2 WHERE id=?').bind(f.machine.machineId).first();
+ const before=await machine();
+ await db16.prepare("CREATE TRIGGER fail_save BEFORE INSERT ON effective_app_safety_pending_v1 BEGIN SELECT RAISE(ABORT,'simulate'); END").run();
+ try{await expect(f.edit(0,{classification:'blocked'})).rejects.toThrow();}
+ finally{await db16.prepare('DROP TRIGGER fail_save').run();}
+ expect(await machine()).toEqual(before);
+ expect((await getAppPolicy(db16,f.machine.accountId,f.childId)).version).toBe(0);
+ expect(await history16(f,true)).toEqual([]);
+});
+
+it('R5 断联定时恢复无需重存或打开页面，失败重试、同轮隔离、策略删除级联',async()=>{
+ const a=await blockFixture('windows'),b=await blockFixture('macos');
+ await a.edit(0,{classification:'blocked'});
+ await b.edit(0,{classification:'blocked'});
+ let outage=true;
+ const runtime={RUNTIME_DB:db16,GUARDIAN_COMPUTER_USAGE:{fetch:async(req:Request)=>{
+   const scope=await req.json() as {childId:string};
+   if(scope.childId===a.childId&&outage)return new Response('',{status:503});
+   if(scope.childId!==a.childId&&scope.childId!==b.childId)return new Response('',{status:503});
+   return gateState(scope.childId===a.childId?a:b);
+ }}} as unknown as Env;
+ async function tick(){
+   const work:Promise<unknown>[]=[];
+   await runtimeWorker.scheduled({} as ScheduledController,runtime,
+     {waitUntil(job:Promise<unknown>){work.push(job);}} as ExecutionContext);
+   await Promise.all(work);
+ }
+ // 测试库可能已有其他用例的待补项，同样按每轮四组轮转。
+ for(let round=0;round<6;round++){
+  await tick();
+  if((await history16(b)).length&&await db16.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE child=? AND attempted_at>0').bind(a.childId).first())break;
+ }
+ expect(await db16.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE child=? AND attempted_at>0').bind(a.childId).first()).toBeTruthy();
+ expect(await history16(a,true)).toHaveLength(1);
+ expect(await history16(a)).toHaveLength(0);
+ expect(await history16(b,true)).toEqual([]);
+ expect(await history16(b)).toHaveLength(1);
+ outage=false;
+ for(let round=0;round<6&&(await history16(a,true)).length;round++)await tick();
+ await tick();
+ expect(await history16(a,true)).toEqual([]);
+ expect(await history16(a)).toHaveLength(1);
+ expect(await history16(b)).toHaveLength(1);
+ const c=await blockFixture('windows');
+ await c.edit(0,{classification:'blocked'});
+ await db16.prepare('DELETE FROM runtime_child_app_policy_versions_v1 WHERE child_id=? AND account_id=?')
+   .bind(c.childId,c.machine.accountId).run();
+ expect(await history16(c,true)).toEqual([]);
+});
+
+it('R5 断联安全变更作废已签发的统计挑战，待补期间不签新挑战',async()=>{
+ const f=await blockFixture('windows');
+ const {machine,childId,localUserId,scopedEnv}=f,version='2.6.75.0',capability='effective-usage-1.60.1';
+ await db16.prepare('UPDATE runtime_machines_v2 SET service_version=? WHERE id=?').bind(version,machine.machineId).run();
+ const offer=()=>appOffer(scopedEnv,machine,childId,localUserId,1,0,new Request('https://fixture/',{
+   headers:{'X-Effective-Version':version,'X-Effective-Consumer':capability}}),now);
+ const challenge=await offer();
+ expect(challenge).toMatch(/^[0-9a-f-]{36}$/);
+ await f.edit(0,{classification:'blocked'});
+ expect(await appAck(scopedEnv,machine,childId,localUserId,1,{capability,challenge,revision:0,version,weekStart:monday},now)).toBeNull();
+ expect(await offer()).toBe('pending');
+ expect((await effectiveConsumers(db16,{accountId:machine.accountId,childId,week:monday,windows:version,macos:'0.1.93'},now)).ok).toBe(false);
 });
