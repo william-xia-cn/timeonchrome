@@ -425,13 +425,19 @@ it('明确撤销需要同机同孩此前拉黑，未登记的同孩账户不占�
 });
 it('诊断表尚未迁移时不宣告新能力，旧客户端和基础心跳正常工作',async()=>{
  const f=await blockFixture('windows');
- await env.RUNTIME_DB.prepare('DROP TABLE runtime_application_block_status_v1').run();
- expect((await f.heartbeat())?.status).toBe(200);
- const policy=await (await f.api('/v2/machines/policy'))!.json() as {capabilities:string[]};
- expect(policy.capabilities).not.toContain(f.caps[1]);
- expect(await (await f.report(1,1,'ready'))!.json()).toMatchObject({
-  success:true,nativeApplicationControlAccepted:false,nativeApplicationControlError:'APPLICATION_BLOCK_STATUS_UNAVAILABLE'});
- expect(await f.devices()).toMatchObject({users:[{nativeApplicationControl:null}]});
+ const table = 'runtime_application_block_status_v1';
+ const hiddenTable = 'runtime_application_block_status_fixture_hidden';
+ await env.RUNTIME_DB.prepare(`ALTER TABLE ${table} RENAME TO ${hiddenTable}`).run();
+ try {
+  expect((await f.heartbeat())?.status).toBe(200);
+  const policy=await (await f.api('/v2/machines/policy'))!.json() as {capabilities:string[]};
+  expect(policy.capabilities).not.toContain(f.caps[1]);
+  expect(await (await f.report(1,1,'ready'))!.json()).toMatchObject({
+   success:true,nativeApplicationControlAccepted:false,nativeApplicationControlError:'APPLICATION_BLOCK_STATUS_UNAVAILABLE'});
+  expect(await f.devices()).toMatchObject({users:[{nativeApplicationControl:null}]});
+ } finally {
+  await env.RUNTIME_DB.prepare(`ALTER TABLE ${hiddenTable} RENAME TO ${table}`).run();
+ }
 });
 
 it('独立应用拉黑及撤销避免改动同文件两条临时精确规则、目录、周更正和其他应用',async()=>{
