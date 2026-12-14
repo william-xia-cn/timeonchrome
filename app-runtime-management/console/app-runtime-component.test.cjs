@@ -7,7 +7,7 @@ const source=fs.readFileSync(__dirname+'/app-runtime.js','utf8');
 const css=fs.readFileSync(__dirname+'/app-runtime.css','utf8');
 assert.match(css,/#ledger-list \.table-row>strong,#media-list \.table-row>strong\{display:block;grid-column:1\/-1;overflow-wrap:anywhere\}/);
 function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return{promise,resolve,reject};}
-function fixture(){
+function fixture(standalone){
   const elements=new Map(),listeners=[],queries=[];
   const element=selector=>{if(!elements.has(selector))elements.set(selector,{innerHTML:'',textContent:'',value:'',hidden:false,dataset:{},classList:{add(){},remove(){},toggle(){}},querySelector(nested){return element(selector+' '+nested);},setAttribute(){},addEventListener(type,handler){listeners.push([selector,type,handler]);},removeEventListener(type,handler){const index=listeners.findIndex(item=>item[0]===selector&&item[1]===type&&item[2]===handler);if(index>=0)listeners.splice(index,1);}});return elements.get(selector);};
   const document={currentScript:{dataset:{runtimeComponent:'true'}},querySelector(){throw Error('Global DOM query forbidden');},querySelectorAll(){throw Error('Global DOM query forbidden');}};
@@ -20,6 +20,13 @@ function fixture(){
     AppRuntimeNetwork:{friendlyError:error=>error,catalogClassificationRecords:async()=>({pending:[],processed:[],technical:[]})},
     ComputerUsageView:{createReadCache:()=>({clear(){}}),createUsageReadSession:()=>({clear(){}}),create:()=>({invalidate(){}}),createIndependent:()=>({invalidate(){}}),createApplicationPresentation:host=>{assert.equal(host,element('#runtime-application-overview'));return{update(){},clear(){}};}},
     AppRuntimeKnowledge:{nativeApplicationsHTML:require('./app-runtime-knowledge').nativeApplicationsHTML,mount(options){assert.equal(options.root,root);knowledgeOptions=options;return{dispose(){knowledgeDisposed++;}};}}};
+  if(standalone){
+    context.location.search='?view=apps';
+    context.sessionStorage={};
+    context.AppRuntimeSession={createRecovery:()=>({protectedLoadSucceeded(){}}),
+      load:()=>({token:'fixture',children:standalone.children}),save(){}};
+    context.AppRuntimeNetwork.requestJson=standalone.request;
+  }
   vm.runInNewContext(source,context,{filename:'app-runtime.js'});
   return{mount:context.AppRuntimeManagement.mount,root,element,elements,listeners,queries,get knowledgeDisposed(){return knowledgeDisposed;},get knowledgeOptions(){return knowledgeOptions;}};
 }
@@ -139,6 +146,90 @@ function fixture(){
   assert.match(native.element('#managed-app-list').innerHTML,/data-native-save="0"/);
   assert.match(native.element('#app-directory-subtitle').textContent,/相同身份/);
   assert.equal(native.element('#load-empty-state').hidden,true);nativeController.dispose();
+  // 用真实独立控制器切换孩子和刷新。两个孩子共用目标键，分配和策略版本独立。
+  async function nativeRace(){
+    const target={machineId:'machine',nativeId:'app'};
+    const children=[{id:'a',name:'甲'},{id:'b',name:'乙'}];
+    let version=4,classification='blocked',putGate=null,readGate=null;
+    const writes=[];
+    const page=fixture({children,request:async({url,options})=>{
+      const path=new URL(url),id=path.searchParams.get('childId');
+      const policy=()=>({...Policy.defaultPolicy(),version:id==='a'?version:1,
+        nativeApplications:[{target,classification:id==='a'?classification:'study',specialApplication:false,dailyQuotaMinutes:null}]});
+      if(options.method==='PUT'){
+        writes.push(id);
+        if(putGate)return putGate.promise;
+        version++;classification=JSON.parse(options.body).nativeApplicationChanges[0].classification;
+        return policy();
+      }
+      if(path.pathname==='/v2/module/app-policy')return policy();
+      if(path.pathname==='/v2/module/applications'){
+        const value={state:'available',childId:id,policyVersion:policy().version,nextOffset:null,
+          items:[{target,presentations:[{name:id==='a'?'甲的应用':'乙的应用',origin:'scan'}]}]};
+        if(readGate&&id==='a'){const gate=readGate;readGate=null;await gate.promise;}
+        return value;
+      }
+      throw Error('unexpected '+path);
+    }});
+    const controller=page.mount({root:page.root});
+    await controller.ready;
+    const listener=type=>page.listeners.find(entry=>entry[0]==='root'&&entry[1]===type)[2];
+    function click(dataset){
+      const button={dataset,classList:{contains:()=>false}};
+      return listener('click')({target:{closest:selector=>selector==='button'?button:null}});
+    }
+    await click({appCategory:'blocked'});
+    const save=()=>{
+      page.element('[data-native-class="0"]').value='study';
+      page.element('[data-native-special="0"]').checked=false;
+      return click({nativeSave:'0'});
+    };
+    const switchChild=value=>listener('change')({target:{id:'child-select',value}});
+    const waitPut=()=>putGate=deferred(),waitRead=()=>readGate=deferred();
+    return {controller,save,waitPut,waitRead,click,switchChild,writes,
+      list:()=>page.element('#managed-app-list').innerHTML,status:()=>page.element('#status-strip').className,
+      revise(){version++;classification='blocked';}};
+  }
+  {
+    const f=await nativeRace(),gate=f.waitPut(),saving=f.save();
+    await f.switchChild('1');await f.click({appCategory:'study'});
+    assert.match(f.list(),/乙的应用/);assert.doesNotMatch(f.list(),/移出黑名单/);
+    await f.switchChild('0');await f.click({appCategory:'blocked'});
+    gate.resolve({...Policy.defaultPolicy(),version:99});await saving;
+    assert.match(f.list(),/甲的应用/,'切回原孩子后，迟到保存不可覆盖当前目录或抬高版本下限');
+    assert.notEqual(f.status(),'success');assert.deepEqual(f.writes,['a']);f.controller.dispose();
+  }
+  {
+    const f=await nativeRace(),gate=f.waitRead(),saving=f.save();
+    await new Promise(resolve=>setImmediate(resolve));
+    await f.switchChild('1');await f.click({appCategory:'study'});
+    gate.resolve();await saving;
+    assert.match(f.list(),/乙的应用/);assert.doesNotMatch(f.list(),/移出黑名单/);
+    assert.notEqual(f.status(),'success','上一孩子的保存不能给新孩子显示成功');f.controller.dispose();
+  }
+  {
+    const f=await nativeRace(),gate=f.waitRead(),saving=f.save();
+    await new Promise(resolve=>setImmediate(resolve));
+    f.revise();await f.controller.refresh();
+    gate.resolve();await saving;
+    assert.match(f.list(),/黑名单已保存 · v6/,'保存后的旧读回不能覆盖同档案的新刷新');
+    assert.notEqual(f.status(),'success');f.controller.dispose();
+  }
+  {
+    const f=await nativeRace(),gate=f.waitPut(),saving=f.save();
+    f.controller.dispose();
+    gate.resolve({...Policy.defaultPolicy(),version:10});await saving;
+    assert.notEqual(f.status(),'success','已卸载组件不再触发成功提示');
+  }
+  {
+    const f=await nativeRace();
+    await f.save();assert.equal(f.status(),'success');
+    await f.click({appCategory:'study'});
+    assert.match(f.list(),/移出黑名单已保存 · v5/);
+    await f.switchChild('1');await f.click({appCategory:'study'});
+    assert.match(f.list(),/乙的应用/);assert.doesNotMatch(f.list(),/移出黑名单/);
+    assert.notEqual(f.status(),'success');f.controller.dispose();
+  }
   // 使用实际控制器的加载/导航/错误处理；仅替换网络，任何写入或桶查询均拒绝。
   const unifiedPolicy=revision=>({revision,stage:'shadow',
     dailyMinutes:Object.fromEntries(Policy.weekdays.map(day=>[day,{study:null,composite:42,rest:30}])),weeklyRestMinutes:180,

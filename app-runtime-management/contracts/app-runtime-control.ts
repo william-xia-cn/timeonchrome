@@ -89,7 +89,7 @@ export type RuntimeMachinePolicyState = 'pending' | 'cached' | 'applied' | 'fail
 
 /** Receiver capabilities are independent of the child's applied policy version. */
 export type RuntimeReceiverCapability = 'heartbeat-os-version-v1' | 'uninstall-operation-receipt-v1' | 'program-instance-policy-status-v1'
-  | 'shared-access-policy-v2' | 'native-application-control-status-v1';
+  | 'shared-access-policy-v2' | 'native-application-control-status-v1' | 'native-application-control-v2';
 
 /** Optional heartbeat diagnostics only; never grants execution authority. */
 export const PROGRAM_INSTANCE_POLICY_STATUS_CAPABILITY = 'program-instance-policy-status-v1';
@@ -303,4 +303,51 @@ export interface RuntimeApplicationCorrectionPage {
     policyVersion: number;
     assignments: Array<{ localUserId: string; assignmentVersion: number }>;
   }>;
+}
+
+// 应用控制与旧目录接纳分别协商。诊断快照从不授予执行权限。
+export const APPLICATION_BLOCK_CONTROL_CAPABILITY = 'native-application-control-v2' as const;
+export type ApplicationBlockState = 'unlinked'|'conflict'|'ready'|'revoked'|'terminated'|'failed'|'exit_unconfirmed';
+export interface ApplicationBlockSnapshot {
+  schemaVersion: 3;
+  sequence: number;
+  users: Array<{
+    localUserId: string;
+    assignmentVersion: number;
+    configurationVersion: number;
+    items: Array<{nativeId:string; state:ApplicationBlockState; resultId:string|null}>;
+  }>;
+}
+
+export function parseApplicationBlockSnapshot(input:unknown):ApplicationBlockSnapshot {
+  function check(valid:unknown):asserts valid {
+    if (!valid) throw new Error('INVALID_APPLICATION_BLOCK_SNAPSHOT');
+  }
+  function exact(value:unknown, keys:string[]):asserts value is Record<string,unknown> {
+    check(value && typeof value==='object' && !Array.isArray(value)
+      && Object.keys(value).length===keys.length && keys.every(k=>Object.hasOwn(value,k)));
+  }
+  const integer=(n:unknown,min:number)=>typeof n==='number' && Number.isSafeInteger(n) && n>=min;
+  exact(input,['schemaVersion','sequence','users']);
+  check(input.schemaVersion===3 && integer(input.sequence,1) && Array.isArray(input.users) && input.users.length<=100);
+  const users=new Set<string>(),results=new Set<string>();
+  for(const user of input.users) {
+    exact(user,['localUserId','assignmentVersion','configurationVersion','items']);
+    check(typeof user.localUserId==='string' && /^[A-Za-z0-9_-]{32,128}$/.test(user.localUserId)
+      && !users.has(user.localUserId) && integer(user.assignmentVersion,1) && integer(user.configurationVersion,0)
+      && Array.isArray(user.items) && user.items.length<=1000 && (user.configurationVersion!==0 || !user.items.length));
+    users.add(user.localUserId);
+    const targets=new Set<string>();
+    for(const item of user.items) {
+      exact(item,['nativeId','state','resultId']);
+      check(typeof item.nativeId==='string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(item.nativeId)
+        && !targets.has(item.nativeId) && typeof item.state==='string');
+      targets.add(item.nativeId);
+      if(['terminated','failed','exit_unconfirmed'].includes(item.state)) {
+        check(typeof item.resultId==='string' && /^[a-f0-9]{32}$/.test(item.resultId) && !results.has(item.resultId));
+        results.add(item.resultId);
+      } else check(['unlinked','conflict','ready','revoked'].includes(item.state) && item.resultId===null);
+    }
+  }
+  return structuredClone(input) as unknown as ApplicationBlockSnapshot;
 }

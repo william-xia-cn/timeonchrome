@@ -84,3 +84,32 @@ assert.equal(machineSchema.programInstancePolicyStatus.properties.users.maxItems
 assert.equal(machineSchema.programInstancePolicyUserStatus.additionalProperties,false);
 assert.deepEqual(machineSchema.programInstancePolicyUserStatus.required,Object.keys(userStatus));
 console.log('Program instance policy status contract PASS: bounded users, isolated assignments, unknown/partial vs accepted, no action or identity payload');
+
+import {parseApplicationBlockSnapshot,APPLICATION_BLOCK_CONTROL_CAPABILITY} from './dist/app-runtime-control.js';
+assert.equal(APPLICATION_BLOCK_CONTROL_CAPABILITY,'native-application-control-v2');
+const blockVector=JSON.parse(readFileSync(new URL('./application-block.vectors.json',import.meta.url),'utf8'));
+assert.deepEqual(parseApplicationBlockSnapshot(blockVector),blockVector);
+for(const change of [
+  v=>v.sequence=0,v=>v.users.push(v.users[0]),v=>v.users[0].childId='forged',
+  v=>v.users[0].items.push(v.users[0].items[0]),v=>v.users[0].items[0].resultId='a'.repeat(32),
+  v=>v.users[0].items[0].state='blocked',v=>v.users[0].items[4].resultId=null,
+  v=>v.users[0].items[5].resultId=v.users[0].items[4].resultId,
+  v=>v.users[0].items[0].nativeId='../path',v=>v.users[0].configurationVersion=0,
+  v=>v.users[0].assignmentVersion=-1,v=>v.users[0].items[0].pid=1,v=>v.users[0].items.length=1001
+]) {
+  const value=structuredClone(blockVector);change(value);
+  assert.throws(()=>parseApplicationBlockSnapshot(value),/INVALID_APPLICATION_BLOCK_SNAPSHOT/);
+}
+
+for(const [definition,example] of [[machineSchema.nativeApplicationControl,blockVector],
+  [machineSchema.applicationBlockUser,blockVector.users[0]],[machineSchema.applicationBlockItem,blockVector.users[0].items[0]]]) {
+  assert.equal(definition.additionalProperties,false);
+  assert.deepEqual(definition.required,Object.keys(example));
+}
+assert.equal(machineSchema.nativeApplicationControl.properties.schemaVersion.const,blockVector.schemaVersion);
+assert.equal(machineSchema.nativeApplicationControl.properties.users.maxItems,100);
+assert.equal(machineSchema.applicationBlockUser.properties.items.maxItems,1000);
+assert.deepEqual(machineSchema.applicationBlockItem.properties.state.enum,blockVector.users[0].items.map(item=>item.state));
+assert.deepEqual(machineSchema.applicationBlockItem.if.properties.state.enum,
+  blockVector.users[0].items.filter(item=>item.resultId).map(item=>item.state));
+console.log('Application block snapshot contract PASS');

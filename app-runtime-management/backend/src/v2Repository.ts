@@ -11,7 +11,8 @@ import type {
 } from './contracts';
 import { randomToken, sha256Hex } from './crypto';
 import {SHARED_ACCESS_POLICY_V2_CAPABILITY} from '@timeonchrome/app-runtime-contracts/shared-access';
-import {NATIVE_APPLICATION_CONTROL_STATUS_CAPABILITY} from '@timeonchrome/app-runtime-contracts';
+import {blockStatusReady} from './applicationBlockStatus';
+import {APPLICATION_BLOCK_CONTROL_CAPABILITY,NATIVE_APPLICATION_CONTROL_STATUS_CAPABILITY} from '@timeonchrome/app-runtime-contracts';
 import { commitUninstallOperation } from './uninstallOperations';
 import { getAppPolicy, resolveClassification } from './appPolicy';
 import type { AppPolicyDocument } from './contracts';
@@ -446,6 +447,8 @@ export async function getMachinePolicy(
   const policy = {
     capabilities: ['heartbeat-os-version-v1', 'uninstall-operation-receipt-v1',
       ...(reportedCapabilities.includes(SHARED_ACCESS_POLICY_V2_CAPABILITY)?[SHARED_ACCESS_POLICY_V2_CAPABILITY]:[]),
+      ...(reportedCapabilities.includes(APPLICATION_BLOCK_CONTROL_CAPABILITY)&&await blockStatusReady(database)
+        ?[APPLICATION_BLOCK_CONTROL_CAPABILITY]:[]),
       ...(reportedCapabilities.includes(NATIVE_APPLICATION_CONTROL_STATUS_CAPABILITY)&&await programPolicyStatusReady(database)
         ?[NATIVE_APPLICATION_CONTROL_STATUS_CAPABILITY]:[]),
       ...(await programPolicyStatusReady(database)?[PROGRAM_INSTANCE_POLICY_STATUS_CAPABILITY]:[]),
@@ -509,7 +512,8 @@ export async function recordMachineHeartbeat(
       policy_state=?6, capabilities_json=?8, last_seen_at_ms=?5, updated_at_ms=?5 WHERE id=?7
   `).bind(input.serviceVersion, input.osVersion, input.architecture, input.tamperCount,
     nowMs, input.policyState, machine.machineId,
-    JSON.stringify(['product-block-v1','application-other-v1',PROGRAM_INSTANCE_EXECUTION_POLICY_CAPABILITY,SHARED_ACCESS_POLICY_V2_CAPABILITY]
+    JSON.stringify(['product-block-v1','application-other-v1',PROGRAM_INSTANCE_EXECUTION_POLICY_CAPABILITY,SHARED_ACCESS_POLICY_V2_CAPABILITY,
+      NATIVE_APPLICATION_CONTROL_STATUS_CAPABILITY,APPLICATION_BLOCK_CONTROL_CAPABILITY]
       .filter(value=>input.capabilities?.includes(value)))).run();
 }
 

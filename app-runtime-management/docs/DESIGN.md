@@ -500,3 +500,11 @@ Native 更正文档按 Child/policy version 保存一份 payload/hash，user/ass
 # 产品关联增量发布一致性
 
 盘点每批已验证事实与对应产品关联/有效分类在同一事务发布，不必等完整扫描才修正旧占位关联；“来源是否完整”和卸载清理仍严格等待完成回执。相同关联版本、知识和有效分类不产生新策略，避免重放盘点造成策略/更正版本抖动。目录返回已发布的关联版本，终端报告已应用版本；不得把目录自己的新猜测当作已下发关联。
+
+## 2026-12-14 应用身份黑名单自动执行及撤销
+
+家长仍通过原 nativeApplicationChanges 设置或改回非 blocked，独立 GET /v2/machines/applications/config 返回格式不变。以当前已认证 machineId/childId/localUserId/assignmentVersion + nativeId 和已核实的本机绑定执行，不能按同名/旧运行身份猜。保留原 programInstancePolicy (schema 1/2)；新增心跳顶层可选 nativeApplicationControl，仅在双方协商 capability "native-application-control-v2" 后发送。JSON 精确字段 {schemaVersion:3,sequence:正安全整数,users:[{localUserId,assignmentVersion,configurationVersion,items:[{nativeId,state,resultId}]}]}。sequence 按机器持久单调递增，仅内容变化递增，相同快照重发沿用原序号；users 为完整当前保护分配快照，最多100，localUserId沿原格式，配置版本非负安全整数，0仅允许空items。每用户最多1000个唯一 nativeId，每项 state 为 unlinked / conflict / ready / revoked / terminated / failed / exit_unconfirmed 之一；仅最后三种真实动作 resultId 为32位小写hex，其他必须显式 null。ready 仅指执行依据已就绪，无动作不报成功。上报只含当前配置的 blocked 目标及近期已明确撤销的本机目标，切换版本不沿用旧动作；未知不要补零；云端校验归属和版本并独立保留两种报告。旧 status-v1 可兼容，不和新报告互相遮蔽。机器策略 ACK 不代替应用执行。不得改原账、家庭产品目录、Zen 两条临时身份、现有配置、Santa、配额或安装部署。
+- 设备心跳扩展仅用于诊断。上限 1 MiB，未协商、存储未就绪时沿旧协议。不得把错误报告当成空配置。独立诊断表以机器为键，版本和分配在落库时复核，旧序号及同序异文不能覆盖，重发不生成新动作。10 分钟失效。服务端按当前应用策略版本解释，不把机器 ACK、目录接纳、统计引用当作关闭证明。
+- 设备用户读取增加 nativeApplicationControl，应用对象读取增加 control，仅展示当前有效分配。作用域由认证及分配决定，不接收家长提交的执行身份。保留普通配置保存入口的 ETag 和非目标字段，不改变统计或产品目录。撤销仅撤本来源，独立旧限制不受影响。临时精确规则另行审批迁移。
+- 本分支基于正式 1.59.0，将隔离验证的 1.59.1-block.1 按 Native 数字版本锁固定为 1.59.1，不覆盖另线的有效用量 1.60.0。本次只交付源码与契约，迁移未在生产执行。新动作依赖同一分配在本次运行成功拉取的有效配置，120 秒无刷新即失效。撤销不抹除独立旧限制。
+- 心跳基础字段保持 16 KiB 限制。协商扩展的上报回执 nativeApplicationControlAccepted 单独确认诊断是否入库。有效心跳遇到诊断冲突或存储未就绪仍能继续轮询策略，附 nativeApplicationControlError 说明拒收原因。协议畸形、未声明能力等继续拒绝。撤销需当前配置明确改为非黑名单，并能在同孩同机器的更早版本找到该应用的黑名单依据。终端以最近 24 小时为提示窗口。

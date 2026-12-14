@@ -1,3 +1,4 @@
+import {webPending} from '../services/effectiveGate';
 import { json, Env } from '../db/middleware';
 import { deviceUnboundResponse, verifyDeviceTokenFromRequest } from './deviceIdentity';
 import {
@@ -395,6 +396,7 @@ export const deviceAccountsV2Router = {
       if (request.method === 'GET' && path === STATUS_ROUTE) return await handleStatus(request, env, auth.device);
       if (request.method === 'POST' && path === RECONCILE_ROUTE) return await handleReconcile(request, env, auth.device);
       if (request.method === 'GET' && path === SNAPSHOT_ROUTE) {
+        if(await webPending(env,auth.device.profileId))return json({code:'WEB_EFFECTIVE_INCOMPLETE'},409);
         return await handleDeviceProfileAccountSnapshotV2(request, env, auth.device.profileId);
       }
       const chunkMatch = path.match(CHUNK_RE);

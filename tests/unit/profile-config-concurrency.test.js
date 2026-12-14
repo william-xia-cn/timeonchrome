@@ -101,9 +101,10 @@ assert(restore.includes('cloud_restore_${restoreMode}'));
 assert(mutation.includes('WHERE id = ? AND version = ?'));
 assert(mutation.includes('ProfileConfigVersionConflictError'));
 assert(mutation.includes('for (let attempt = 0; attempt < maxAttempts; attempt += 1)'));
-assert(classification.includes('mutateProfileConfig'));
-assert(classification.includes("sourceAction: 'site_classification_decision'"));
-assert(classification.includes("sourceAction: 'used_unclassified_site_classify'"));
+// 审核写入需与配置在同一批次，不能只检查旧的单表帮助函数名。
+assert.match(classification,/UPDATE profiles SET config=\?,version=version\+1,updated_at=\? WHERE id=\? AND version=\?/);
+assert.match(classification,/env\.DB\.batch\(\[\s*env\.DB\.prepare\(\x60UPDATE profiles[\s\S]*?\breview,[\s\S]*?source_action='site_classification_decision'/);
+assert.match(classification,/source_action='used_unclassified_site_classify'[\s\S]*?AND changes\(\)=1[\s\S]*?effective_web_decisions_v1/);
 assert(composite.includes('mutateProfileConfig'));
 assert(composite.includes("sourceAction: 'composite_keyword_classify'"));
 assert(composite.includes("sourceAction: 'composite_domain_classify'"));
@@ -139,6 +140,10 @@ vm.runInNewContext(ts.transpileModule(profiles, {
     if (name.endsWith('/middleware')) return {
       json: (body, status = 200) => Response.json(body, { status }),
       verifyAccountToken: async request => request.headers.get('x-test-account'),
+    };
+    if (name === '../services/effectiveWebUsage') return {
+      configuredBlockedHosts: () => [],
+      webDecisionChanges: () => [],
     };
     if (name.endsWith('/site-classification.js')) return siteCore;
     if (name.endsWith('/downtime-config.js')) return loadCore(path.join(root, 'pages/downtime-config.js'));

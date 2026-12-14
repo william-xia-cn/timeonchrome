@@ -18,12 +18,13 @@ function load(file, deps = {}) {
 }
 const identity = load('workers/src/routes/deviceIdentity.ts', { '../db/middleware': { json } });
 const corrections = load('workers/src/services/usageAccountingCorrections.ts');
+const effective=load('workers/src/services/effectiveWebUsage.ts',{'./usageAccountingCorrections':corrections});
 let parentCalls = 0;
 const router = load('workers/src/routes/stats.ts', {
   '../db/middleware': { json, verifyAccountToken: async request => {
     parentCalls++; return request.headers.get('Authorization') === 'Bearer parent' ? 'account' : null;
   } },
-  './deviceIdentity': identity, '../services/usageAccountingCorrections': corrections,
+  '../services/effectiveWebUsage':effective,'./deviceIdentity': identity, '../services/usageAccountingCorrections': corrections,
 }).statsRouter;
 const date = '2026-10-21';
 const rows = [{ date, device_id: 'device', hour: 9, hour_key: `${date}T09`, channel: 'active',
@@ -46,16 +47,21 @@ const env = { DB: { prepare(sql) {
         return { id: args[0] === 'no-id' ? null : 'device', profile_id: 'child',
           status: args[0] === 'unbound' ? 'unbound' : 'bound' };
       }
+      if(sql.includes('effective_web_clock_v1'))return 9;
       return { id: 'child' };
     },
     async all() {
+      if(sql.includes('effective_web_decisions_v1')||sql.includes('device_account_heads_v2'))return {results:[]};
+      if(sql.includes('usage_segment_corrections_v1')){
+        assert.deepEqual(args,['child','2026-10-19','2026-10-25']);
+        return {results:empty?[]:structuredClone(correctionRows)};
+      }
       assert.deepEqual(args, ['child', date, date, 'device']);
       if (sql.includes('FROM hourly_target_stats_v1')) {
         if (fail) throw Error('isolated read failed');
         return { results: empty ? [] : structuredClone(rows) };
       }
-      assert.match(sql, /FROM usage_segment_corrections_v1/);
-      return { results: structuredClone(correctionRows) };
+      throw Error('unexpected read '+sql);
     },
   };
 } } };
@@ -74,6 +80,7 @@ const read = (query = `date=${date}`, token = 'device-token') => router.handle(n
   assert.equal(response.status, 200); assert.equal(response.headers.get('Cache-Control'), 'no-store');
   const body = await response.json();
   assert.deepEqual([body.profileId, body.deviceId, body.date], ['child', 'device', date]);
+  assert.equal(body.effectiveRevision,9);
   assert.equal(body.stats.length, 2);
   assert.equal(body.stats.find(row => row.quota_bucket === 'study').duration_seconds, 720);
   assert.equal(body.stats.find(row => row.quota_bucket === 'rest').duration_seconds, 60);
@@ -95,7 +102,7 @@ const read = (query = `date=${date}`, token = 'device-token') => router.handle(n
   assert.equal(parentCalls, 0);
   const parent = await router.handle(new Request(`https://fixture.invalid/profiles/child/hourly-target-stats/v1?from=${date}&to=${date}&deviceId=device&channel=active`,
     { headers: { Authorization: 'Bearer parent' } }), env);
-  assert.deepEqual(await parent.json(), { stats: body.stats, correctionsApplied: 1 }, 'parent shape and readings unchanged');
+  assert.deepEqual(await parent.json(), { stats: body.stats, correctionsApplied: 1,effectiveRevision:9 }, 'parent shape and readings unchanged');
   fail = true; await assert.rejects(read(), /isolated read failed/); fail = false;
   assert.deepEqual(await (await read()).json(), body);
   empty = true; assert.deepEqual((await (await read()).json()).stats, []);

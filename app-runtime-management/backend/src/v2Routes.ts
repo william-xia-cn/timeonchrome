@@ -1,4 +1,8 @@
+import {appOffer,appAck,appQuotaGuard,reconcileSafety} from './effectiveGate';
 import { requireAccountModule, requireMachine } from './auth';
+import {readNativeApplicationStatisticsSeconds as effectiveStats} from './applicationStatisticsNative';
+import {effectiveRevision,pendingGroup,type Projection} from './effectiveApplication';
+import {validateEffectiveUsageWeek,type ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
 import { parseMachineUserRegistration, registerMachineUser } from './machineUserRegistration';
 import {receiveNativeApplicationObjects,readNativeApplicationObjects,readNativeApplicationConfiguration,
  nativeApplicationObjectStorageReady,NATIVE_APPLICATION_MANAGEMENT_CAPABILITY} from './nativeApplicationObjects';
@@ -6,6 +10,8 @@ import {receiveProgramInstallationLinks,programInstallationStorageReady} from '.
 import {PROGRAM_INSTALLATION_LINK_CAPABILITY} from '@timeonchrome/app-runtime-contracts/classification';
 import { listChildProgramInstances, readProgramInstanceCatalog, previewProgramInstanceCatalog, saveProgramInstanceCatalog,readChildProgramDirectory } from './programInstances';
 import { routeApplicationAccounts } from './applicationAccounts';
+import {receiveBlockStatus,readBlockStatus,validateBlockStatus} from './applicationBlockStatus';
+import {APPLICATION_BLOCK_CONTROL_CAPABILITY} from '@timeonchrome/app-runtime-contracts';
 import {receiveProgramPolicyStatus,readProgramPolicyStatus} from './programPolicyStatus';
 import { registerProgramInstances, readProgramInstanceMappings, programInstanceStorageReady, PROGRAM_INSTANCE_REGISTRATION_CAPABILITY, matchRegisteredProgramInstances, readChildProgramIdentityProjection, readProgramInstanceProjectionContext } from './programInstances';
 import { computerUsageReadPage } from '@timeonchrome/app-runtime-contracts/computer-usage';
@@ -269,7 +275,7 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
     }
     if(url.pathname==='/v2/module/applications') {
       if(request.method!=='GET')return methodNotAllowed('GET');
-      return jsonResponse(await readNativeApplicationObjects(env.RUNTIME_DB,claims.account_id,requireChild(),Number(url.searchParams.get('offset')||0)));
+      return jsonResponse(await readNativeApplicationObjects(env.RUNTIME_DB,claims.account_id,requireChild(),Number(url.searchParams.get('offset')||0),nowMs));
     }
     if (url.pathname === '/v2/module/app-policy') {
       const childId = requireChild();
@@ -281,12 +287,12 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
         const body = await readJsonBody(request);
         if (body && typeof body === 'object' && 'nativeApplicationChanges' in body) {
           const policy = await putNativeApplicationChanges(env.RUNTIME_DB, claims.account_id, childId,
-            request.headers.get('if-match'), body, nowMs);
+            request.headers.get('if-match'), body, nowMs,env);
           return jsonResponse(policy, {headers: {etag: appPolicyEtag(policy.version)}});
         }
         const update = parseAppPolicyUpdate(body);
         const policy = await putAppPolicy(env.RUNTIME_DB, claims.account_id, childId,
-          request.headers.get('if-match'), update, nowMs);
+          request.headers.get('if-match'), update, nowMs,false,undefined,env);
         return jsonResponse(policy, { headers: { etag: appPolicyEtag(policy.version) } });
       }
       return methodNotAllowed('GET, PUT');
@@ -337,10 +343,11 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
         throw new HttpError(400, 'INVALID_PLATFORM', 'Platform is invalid.');
       const view=url.searchParams.get('view');
       if(view!==null&&view!=='display')throw new HttpError(400,'INVALID_IDENTITY_VIEW','身份读取视图无效。');
-      if(view==='display')return jsonResponse(await readApplicationIdentityUsage(env.RUNTIME_DB,claims.account_id,childId,
+      if(view!=='display')throw new HttpError(400,'INVALID_IDENTITY_VIEW','旧实例投影视图已退出，请使用当前应用统计显示。');
+      await reconcileSafety(env,claims.account_id,childId,nowMs);
+      return jsonResponse(await readApplicationIdentityUsage(env.RUNTIME_DB,claims.account_id,childId,
         range.fromMs,range.toMs,{machineId:url.searchParams.get('machineId')||undefined,
           localUserId:url.searchParams.get('userId')||undefined,platform:platform||undefined}));
-      throw new HttpError(400,'INVALID_IDENTITY_VIEW','旧实例投影视图已退出，请使用当前应用统计显示。');
     }
     if (url.pathname === '/v2/module/program-instances') {
       if(request.method!=='GET')return methodNotAllowed('GET');
@@ -359,6 +366,7 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
       if(durationUnit!==null&&durationUnit!=='seconds'&&durationUnit!=='milliseconds')
         throw new HttpError(400,'INVALID_DURATION_UNIT','统计单位无效。');
       {
+        await reconcileSafety(env,claims.account_id,childId,nowMs);
         const seconds=await readNativeApplicationStatisticsRangeSeconds(
         env.RUNTIME_DB,claims.account_id,childId,range.fromMs,range.toMs,{
           machineId:url.searchParams.get('machineId')||undefined,
@@ -516,7 +524,12 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
       if(result){
         const reports=await readProgramPolicyStatus(env.RUNTIME_DB,claims.account_id,decodeURIComponent(usersMatch[1]!),nowMs)
           .catch(()=>{console.warn('PROGRAM_POLICY_STATUS_READ_UNAVAILABLE');return [];});
+        const machineId=decodeURIComponent(usersMatch[1]!);
+        const control=await readBlockStatus(env.RUNTIME_DB,claims.account_id,[machineId],nowMs)
+          .then(values=>values.get(machineId)).catch(()=>{console.warn('APPLICATION_CONTROL_UNAVAILABLE');return undefined;});
         result.users=result.users.map(user=>isRecord(user)?{...user,
+          nativeApplicationControl:user.protected===true&&control?.get(String(user.localUserId))?.assignmentVersion===user.assignmentVersion
+            ?control?.get(String(user.localUserId))??null:null,
           programInstancePolicy:reports.find(report=>report.localUserId===user.localUserId)??null}:user);
       }
       return result ? jsonResponse(result) : errorResponse(404, 'MACHINE_NOT_FOUND', 'Machine was not found.');
@@ -579,14 +592,18 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
     return routeApplicationAccounts(request, env.RUNTIME_DB, await requireMachine(request, env.RUNTIME_DB, nowMs, false), nowMs);
   }
   const dailyRestRequest = url.pathname === '/v2/machines/daily-rest-reminder';
+  const evidencePost=url.pathname==='/v2/machines/effective-usage-evidence/v1';
+  const receipt=url.pathname==='/v2/machines/effective-usage-ack/v1';
+  const effectiveRoute=receipt||evidencePost||url.pathname==='/v2/machines/effective-usage/v1';
   const machine = await requireMachine(request, env.RUNTIME_DB, nowMs,
-    !dailyRestRequest && url.pathname !== '/v2/machines/heartbeat'
+    !effectiveRoute && !dailyRestRequest && url.pathname !== '/v2/machines/heartbeat'
       && url.pathname !== '/v2/machines/source-statistics'
       && !url.pathname.startsWith('/v2/machines/shared-web-source/'));
-  if(url.pathname==='/v2/machines/source-statistics'){
-    if(request.method!=='POST')return methodNotAllowed('POST');
+  if(effectiveRoute||url.pathname==='/v2/machines/source-statistics'){
+    const method=effectiveRoute&&!evidencePost&&!receipt?'GET':'POST';
+    if(request.method!==method)return methodNotAllowed(method);
     const localUserId=url.searchParams.get('localUserId')??'',text=url.searchParams.get('assignmentVersion')??'',assignmentVersion=Number(text);
-    if([...url.searchParams.keys()].some(k=>!['localUserId','assignmentVersion'].includes(k))||url.searchParams.getAll('localUserId').length!==1
+    if([...url.searchParams.keys()].some(k=>!['localUserId','assignmentVersion'].includes(k)&&!(method==='GET'&&k==='weekStart'))||url.searchParams.getAll('localUserId').length!==1
       ||url.searchParams.getAll('assignmentVersion').length!==1||!/^[A-Za-z0-9_-]{32,128}$/.test(localUserId)||!/^[1-9][0-9]*$/.test(text)||!Number.isSafeInteger(assignmentVersion))
       throw new HttpError(400,'SOURCE_STATISTICS_INVALID','统计范围无效。');
     const readAssignment=()=>env.RUNTIME_DB.prepare(`SELECT a.child_id FROM runtime_user_assignments_v2 a
@@ -594,10 +611,49 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
       AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=a.machine_id AND n.local_user_id=a.local_user_id AND n.assignment_version>a.assignment_version)`)
       .bind(machine.machineId,localUserId,assignmentVersion).first<{child_id:string}>();
     const assignment=await readAssignment();if(!assignment)throw new HttpError(403,'SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE','当前用户没有有效孩子分配。');
+    if(receipt){
+      const body=await readJsonBody(request,1024);
+      const owner=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
+      if(owner.machineId!==machine.machineId||owner.accountId!==machine.accountId)
+        throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','授权已变更。');
+      const value=await appAck(env,machine,assignment.child_id,localUserId,assignmentVersion,body,nowMs);
+      if(!value)throw new HttpError(409,'STALE_RECEIPT','确认已过期。');
+      return jsonResponse(value,{headers:{'cache-control':'no-store'}});
+    }
+    if(effectiveRoute){
+      const post=evidencePost?await readJsonBody(request,524288) as ApplicationEvidence:undefined;
+      const day=86400000, today=new Date(nowMs+28800000);
+      const monday=Date.UTC(today.getUTCFullYear(),today.getUTCMonth(),today.getUTCDate()-(today.getUTCDay()+6)%7);
+      const dates=Array.from({length:7},(_,i)=>new Date(monday+i*day).toISOString().slice(0,10));
+      if(evidencePost?!dates.includes(post?.date??''):url.searchParams.getAll('weekStart').length!==1||url.searchParams.get('weekStart')!==dates[0])
+        throw new HttpError(400,'INVALID_EFFECTIVE_WEEK','仅接受当前北京时间周。');
+      await reconcileSafety(env,machine.accountId,assignment.child_id,nowMs);
+      const clock=()=>effectiveRevision(env.RUNTIME_DB,machine.accountId,assignment.child_id);
+      const revision=await clock(),days=[],evidenceRequests=[];
+      for(const date of post?[post.date]:dates){
+        const effective:{result?:Projection;post?:ApplicationEvidence;accepted?:boolean}={post};
+        await effectiveStats(env.RUNTIME_DB,machine.accountId,assignment.child_id,date,{
+          onlySource:{machineId:machine.machineId,localUserId,assignmentVersion},fixedIdentityOnly:true,effective});
+        if(post&&!effective.accepted)throw new HttpError(409,'STALE_EVIDENCE','未找到当前来源证据请求。');
+        if(effective.result)days.push(effective.result.day);
+        if(effective.result?.request)evidenceRequests.push(effective.result.request);
+      }
+      const current=await readAssignment(),owner=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
+      if(current?.child_id!==assignment.child_id||owner.machineId!==machine.machineId||owner.accountId!==machine.accountId||(!post&&revision!==await clock()))
+        throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
+      const scope={source:'application' as const,childId:assignment.child_id,sourceId:machine.machineId,localUserId,assignmentVersion,weekStart:dates[0]};
+      const group=days.some(day=>!day.complete)?days.map(pendingGroup):days;
+      const result=post?{ok:true}:validateEffectiveUsageWeek({...scope,schemaVersion:1,revision,days:group,evidenceRequests},scope);
+      const headers=new Headers({'cache-control':'no-store'});
+      if(!post)headers.set('X-Effective-Offer',group.every(d=>d.complete)&&!evidenceRequests.length?
+        await appOffer(env,machine,assignment.child_id,localUserId,assignmentVersion,revision,request,nowMs):'pending');
+      return jsonResponse(result,{headers});
+    }
     let query;try{query=validateQuotaBucketsQuery(await readJsonBody(request,2048));}
     catch{throw new HttpError(400,'SOURCE_STATISTICS_INVALID','统计查询无效。');}
     if(query.source==='web'&&query.scope!=='all')
       throw new HttpError(403,'SOURCE_STATISTICS_SCOPE_MISMATCH','只能排除本机实际包含的来源。');
+    await appQuotaGuard(env,machine.accountId,assignment.child_id,nowMs);
     let value:unknown,sourceState:'none'|'available'|'unknown'|undefined;
     if(query.source==='application'){
       const read=await readApplicationQuotaBucketsWithState(env.RUNTIME_DB,machine.accountId,assignment.child_id,
@@ -750,8 +806,11 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
   }
   if (url.pathname === '/v2/machines/heartbeat') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
-    const body = await readJsonBody(request, 16_384);
+    const body = await readJsonBody(request, 1_048_576);
     if (!isRecord(body)) throw new HttpError(400, 'INVALID_REQUEST', 'Heartbeat is invalid.');
+    const {nativeApplicationControl,...baseHeartbeat}=body;
+    if(new TextEncoder().encode(JSON.stringify(baseHeartbeat)).length>16_384)
+      throw new HttpError(413,'BODY_TOO_LARGE','Heartbeat base is too large.');
     for (const field of ['serviceVersion', 'architecture'] as const) {
       if (typeof body[field] !== 'string' || body[field].length < 1 || body[field].length > 128) {
         throw new HttpError(400, 'INVALID_REQUEST', `${field} is invalid.`);
@@ -768,14 +827,30 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
         || item.length < 1 || item.length > 64))) {
       throw new HttpError(400, 'INVALID_REQUEST', 'Heartbeat capabilities are invalid.');
     }
+    const snapshot=nativeApplicationControl===undefined?undefined:validateBlockStatus(nativeApplicationControl);
+    if(snapshot&&(!Array.isArray(body.capabilities)||!body.capabilities.includes(APPLICATION_BLOCK_CONTROL_CAPABILITY)))
+      throw new HttpError(400,'APPLICATION_CONTROL_NOT_NEGOTIATED','Missing capability.');
     if(body.programInstancePolicy!==undefined)await receiveProgramPolicyStatus(env.RUNTIME_DB,machine,body.programInstancePolicy,nowMs);
+    let blockReceipt: {nativeApplicationControlAccepted?:boolean;nativeApplicationControlError?:string}={};
+    if(snapshot) {
+      try {
+        await receiveBlockStatus(env.RUNTIME_DB,machine,snapshot,nowMs);
+        blockReceipt={nativeApplicationControlAccepted:true};
+      } catch(error) {
+        // 策略刚保存时终端可能仍持有上版。丢弃过时报告，保留心跳和后续策略轮询。
+        if(error instanceof HttpError&&error.status!==409&&error.status!==503)throw error;
+        blockReceipt={nativeApplicationControlAccepted:false,
+          nativeApplicationControlError:error instanceof HttpError?error.code:'APPLICATION_BLOCK_STATUS_UNAVAILABLE'};
+        if(!(error instanceof HttpError))console.warn('APPLICATION_BLOCK_STATUS_UNAVAILABLE');
+      }
+    }
     await recordMachineHeartbeat(env.RUNTIME_DB, machine, {
       serviceVersion: String(body.serviceVersion), osVersion: version.osVersion,
       architecture: String(body.architecture), tamperCount: Number(body.tamperCount),
       policyState: body.policyState as 'pending' | 'cached' | 'applied' | 'failed' | 'offline',
       capabilities: Array.isArray(body.capabilities) ? body.capabilities as string[] : [],
     }, nowMs);
-    return jsonResponse({ success: true, nextHeartbeatSeconds: 300, policyPollSeconds: 60 });
+    return jsonResponse({ success: true, nextHeartbeatSeconds: 300, policyPollSeconds: 60,...blockReceipt });
   }
   if (url.pathname === '/v2/segments:upload') {
     if (request.method !== 'POST') return methodNotAllowed('POST');

@@ -41,6 +41,7 @@ const db={
 };
 const load=loader({'./profileAccountsV2':{readManifestAccountV2:async(_db,manifest)=>{const device=webDevices.find(row=>row.id===manifest.split('|')[2]);if(webFailure||device?.failed||manifest.split('|')[1]===failedDate)throw Error('private DB detail');return {...account,date:manifest.split('|')[1]||date,deviceId:device?.id||'browser',revision:heads,complete:device?.complete??true,lossCount:device?.lossCount??0,rows:device?.zero?[]:authorityRows};}},
 './compositePageCorrections':{readCompositeCorrections:async()=>({revision:'c1',items:[]}),projectCompositeDailyRows:current=>current.rows.filter(row=>row.kind==='daily_target')},
+'./effectiveWebUsage':{projectWeb:async()=>({revision:heads,corrections:[],affected:new Map(),missing:[]})},
 './usageAccountingCorrections':{listUsageAccountingCorrections:async()=>[],applyCorrectionsToV1StatsRows:rows=>rows},
 '../db/middleware':{generateToken:async()=> 'test-internal',verifyAccountToken:async request=>request.headers.get('authorization')==='Bearer fixture'?'family':null,json:(body,status=200)=>Response.json(body,{status})},'../routes/stats':{statsRouter:{handle:async request=>Response.json({stats:new URL(request.url).pathname.includes('hourly')?publicStats.map(row=>({...row,hour:0})):publicStats})}},
 '../routes/profiles':{readSharedAccessPolicyV2ForChild:async(_db,accountId,childId)=>accountId==='current-account'&&childId==='current-child'?structuredClone(fullPolicy):null}});

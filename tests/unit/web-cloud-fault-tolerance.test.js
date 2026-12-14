@@ -10,6 +10,8 @@ function loadModules(){
     const module={exports:{}};cache.set(file,module);
     const code=ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
     const requireModule=name=>{
+      if(name==='@timeonchrome/app-runtime-contracts/effective-usage')
+        return require(path.join(process.env.ARCH_CONTRACTS||path.join(root,'app-runtime-management/contracts/dist'),'effective-usage.js'));
       if(name==='../db/middleware')return {json:(value,status=200)=>Response.json(value,{status}),verifyAccountToken:async()=>null};
       if(name==='../services/accountReconciliationV2')return {reconcileDeviceAccountV2:async()=>({status:'pending_raw'})};
       if(name==='../infra/storage-budget.js')return {runStorageMutation:async()=>{throw Error('storage forbidden');}};
@@ -28,10 +30,13 @@ function fixture(){
   const sql=new DatabaseSync(':memory:');
   sql.exec(`PRAGMA foreign_keys=ON;
     CREATE TABLE devices(id TEXT PRIMARY KEY,profile_id TEXT,device_token TEXT,device_name TEXT,status TEXT,last_seen INTEGER,monitoring_enabled INTEGER);
+    CREATE TABLE profiles(id TEXT PRIMARY KEY,version INTEGER);
+    INSERT INTO profiles VALUES('child',1),('other-child',1);
+    CREATE TABLE site_classification_requests_v1(id TEXT PRIMARY KEY,profile_id TEXT,decision TEXT,decided_at INTEGER,client_request_id TEXT);
     CREATE TABLE usage_segments_v1(id TEXT PRIMARY KEY,managed_target_id TEXT,duration_seconds INTEGER);
     INSERT INTO usage_segments_v1 VALUES('raw-sentinel',NULL,123);
     INSERT INTO devices VALUES('a','child','token-a','测试电脑','bound',0,1),('b','child','token-b','测试来源','bound',0,1),('foreign','other-child','token-foreign','隔离来源','bound',0,1);`);
-  for(const name of ['023_device_accounts_v2.sql','024_profile_accounts_v2.sql','026_profile_account_snapshots_v2.sql','027_device_account_capabilities_v2.sql','029_usage_accounting_corrections_v1.sql'])
+  for(const name of ['023_device_accounts_v2.sql','024_profile_accounts_v2.sql','026_profile_account_snapshots_v2.sql','027_device_account_capabilities_v2.sql','029_usage_accounting_corrections_v1.sql','034_effective_web_usage.sql'])
     sql.exec(fs.readFileSync(path.join(root,'workers/migrations',name),'utf8'));
   const control={fail:null,beforeBatch:null};
   function statement(query,args=[]){return {bind(...values){return statement(query,values);},async first(column){

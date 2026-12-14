@@ -1,3 +1,4 @@
+import {projectWeb,effectiveStatsRows} from '../services/effectiveWebUsage';
 // Stats 路由 - 统计上传/查询 (legacy + v1)
 import { json, Env, verifyAccountToken } from '../db/middleware';
 import { normalizeHostname } from '../../../extension/core/domain-semantics.js';
@@ -1493,8 +1494,9 @@ export const statsRouter = {
         first_seen_at: number; last_seen_at: number; updated_at: number;
       }>();
 
-      const corrections = await listUsageAccountingCorrections(env, profileId, { from, to, deviceId: deviceId || undefined });
-      return json({ stats: applyCorrectionsToV1StatsRows(result.results || [], corrections, 'daily_domain'), correctionsApplied: corrections.length });
+      const {corrections,affected,days,revision,missing} = await projectWeb(env,profileId,from,to,deviceId||undefined);
+      if(missing.length||days.some(day=>!day.complete))return json({error:'WEB_EFFECTIVE_INCOMPLETE',effectiveRevision:revision},409);
+      return json({ stats: applyCorrectionsToV1StatsRows(effectiveStatsRows(result.results||[],affected,'daily_domain'), corrections, 'daily_domain'), correctionsApplied: corrections.length,effectiveRevision:revision });
     }
 
     // ═══════════════════════════════════════════════════════════════════════════════
@@ -1531,8 +1533,6 @@ export const statsRouter = {
       const where: string[] = ['profile_id = ?', 'date >= ?', 'date <= ?'];
       const binds: any[] = [profileId, from, to];
       if (deviceId) { where.push('device_id = ?'); binds.push(deviceId); }
-      if (domain) { where.push('domain = ?'); binds.push(domain); }
-
       const result = await env.DB.prepare(
         `SELECT device_id, hour_key, date, hour, timezone, hour_start_ms, hour_end_ms,
                 domain, channel, mode, duration_seconds,
@@ -1542,10 +1542,11 @@ export const statsRouter = {
          ORDER BY hour_key DESC, domain ASC, channel ASC, mode ASC`
       ).bind(...binds).all<any>();
 
-      const corrections = await listUsageAccountingCorrections(env, profileId, { from, to, deviceId: deviceId || undefined });
-      const corrected = applyCorrectionsToV1StatsRows(result.results || [], corrections, 'hourly_domain')
-        .filter((row) => (!channel || row.channel === channel) && (!mode || row.mode === mode));
-      return json({ stats: corrected, correctionsApplied: corrections.length });
+      const {corrections,affected,days,revision,missing} = await projectWeb(env,profileId,from,to,deviceId||undefined);
+      if(missing.length||days.some(day=>!day.complete))return json({error:'WEB_EFFECTIVE_INCOMPLETE',effectiveRevision:revision},409);
+      const corrected = applyCorrectionsToV1StatsRows(effectiveStatsRows(result.results||[],affected,'hourly_domain'), corrections, 'hourly_domain')
+        .filter((row) => (!domain||row.domain===domain)&&(!channel || row.channel === channel) && (!mode || row.mode === mode));
+      return json({ stats: corrected, correctionsApplied: corrections.length,effectiveRevision:revision });
     }
 
     // ═══════════════════════════════════════════════════════════════════════════════
@@ -1595,11 +1596,12 @@ export const statsRouter = {
          ORDER BY date DESC, target_key ASC, channel ASC, mode ASC, quota_bucket ASC`
       ).bind(...binds).all<any>();
 
-      const corrections = await listUsageAccountingCorrections(env, profileId, { from, to, deviceId: deviceId || undefined });
-      const corrected = applyCorrectionsToV1StatsRows(result.results || [], corrections, 'daily_target')
+      const {corrections,affected,days,revision,missing} = await projectWeb(env,profileId,from,to,deviceId||undefined);
+      if(missing.length||days.some(day=>!day.complete))return json({error:'WEB_EFFECTIVE_INCOMPLETE',effectiveRevision:revision},409);
+      const corrected = applyCorrectionsToV1StatsRows(effectiveStatsRows(result.results||[],affected,'daily_target'), corrections, 'daily_target')
         .filter((row) => (!targetKey || row.target_key === targetKey) && (!channel || row.channel === channel) &&
           (!mode || row.mode === mode) && (!quotaBucket || row.quota_bucket === quotaBucket));
-      return json({ stats: corrected, correctionsApplied: corrections.length });
+      return json({ stats: corrected, correctionsApplied: corrections.length,effectiveRevision:revision });
     }
 
     // ═══════════════════════════════════════════════════════════════════════════════
@@ -1668,12 +1670,18 @@ export const statsRouter = {
          ORDER BY hour_key DESC, target_key ASC, channel ASC, mode ASC, quota_bucket ASC`
       ).bind(...binds).all<any>();
 
-      const corrections = await listUsageAccountingCorrections(env, profileId, { from, to, deviceId: deviceId || undefined });
-      const corrected = applyCorrectionsToV1StatsRows(result.results || [], corrections, 'hourly_target')
+      const {corrections,affected,revision,missing}=await projectWeb(env,profileId,from,to,deviceId||undefined);
+      if(missing.length||[...affected.values()].some(day=>!day.complete))return json({error:'WEB_EFFECTIVE_INCOMPLETE',effectiveRevision:revision},409);
+      if(deviceHourlyRead){
+        const owner=await verifyDeviceTokenFromRequest(request,env);
+        if(!owner||owner.unbound||owner.deviceId!==deviceId||owner.profileId!==profileId)
+          return json({error:'EFFECTIVE_SCOPE_CHANGED'},409);
+      }
+      const corrected = applyCorrectionsToV1StatsRows(effectiveStatsRows(result.results||[],affected,'hourly_target'), corrections, 'hourly_target')
         .filter((row) => (!targetKey || row.target_key === targetKey) && (!channel || row.channel === channel) &&
           (!mode || row.mode === mode) && (!quotaBucket || row.quota_bucket === quotaBucket));
       const response = json({ stats: corrected, correctionsApplied: corrections.length,
-        ...(deviceHourlyRead ? { profileId, deviceId, date } : {}) });
+        effectiveRevision:revision,...(deviceHourlyRead ? { profileId, deviceId, date } : {}) });
       if (deviceHourlyRead) response.headers.set('Cache-Control', 'no-store');
       return response;
     }
@@ -2117,13 +2125,12 @@ export const statsRouter = {
       const rows = result.results || [];
       const pageRows = rows.slice(0, limit);
       const last = pageRows[pageRows.length - 1];
-      const correctionRows = await listUsageAccountingCorrections(env, profileId, {
-        from: from || undefined,
-        to: to || undefined,
-        deviceId: deviceId || undefined,
-      });
-      const correctionBySegment = new Map(correctionRows.map((row) => [row.segmentId, row]));
+      const dates=pageRows.map(r=>r.date).sort();
+      const effective=dates.length?await projectWeb(env,profileId,dates[0],dates[dates.length-1],deviceId||undefined):null;
+      const correctionBySegment = new Map((effective?.corrections||[]).map((row) => [row.segmentId, row]));
       return json({
+        effectiveRevision:effective?.revision??null,
+        effectiveComplete:!effective?.missing.length&&!effective?.days.some(d=>!d.complete),
         segments: pageRows.map((row) => {
           const correction = correctionBySegment.get(row.id);
           return ({

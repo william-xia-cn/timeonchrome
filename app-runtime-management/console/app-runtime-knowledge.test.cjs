@@ -8,7 +8,8 @@ const K=require('./app-runtime-knowledge');
  assert.doesNotMatch(html,/请先确认产品|不能直接归类/);
  const configured=K.nativeApplicationsHTML(items,[{target:items[0].target,classification:'other',specialApplication:false,dailyQuotaMinutes:null}]);
  assert.match(configured,/value="other" selected/);assert.match(configured,/dynamic-local:sample/);
- assert.doesNotMatch(configured,/<option value=""|<option value="unclassified"/,'已归类对象不能撤销分类');
+ assert.doesNotMatch(configured,/<option value=""/);
+ assert.match(configured,/<option value="unclassified">取消分类，恢复未归类<\/option>/,'已归类对象可明确撤销分类');
 }
 {
   const identified={nativeId:'audit-app-1',name:'<本机名称>',status:'identified',evidence:['os-application-aumid']};

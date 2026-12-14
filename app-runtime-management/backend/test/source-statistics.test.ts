@@ -47,6 +47,17 @@ async function seedPublished(f:Awaited<ReturnType<typeof fixture>>,local:string,
     .bind(f.machine,local,f.account,f.child,date,revision,id,snapshot.manifest.manifestHash,now,options.assignmentVersion??1).run();
   return id;
 }
+// 机器路由测试使用固定北京时间和临时生成的家庭。只允许当前夹具的只读查询。
+function machineEnv(f:Awaited<ReturnType<typeof fixture>>,readWeb?:(request:Request)=>Promise<Response>){
+  const guardian={fetch:async(request:Request)=>{
+    const path=new URL(request.url).pathname;
+    if(path==='/readSourceStatistics'&&readWeb)return readWeb(request);
+    if(path!=='/effectiveGate'||request.method!=='POST')return new Response(null,{status:404});
+    expect(await request.json()).toEqual({accountId:f.account,childId:f.child,activate:false});
+    return Response.json({active:false,ready:false,week:'2026-10-05'});
+  }} as typeof env.GUARDIAN_COMPUTER_USAGE;
+  return {...env,GUARDIAN_COMPUTER_USAGE:guardian};
+}
 const query={source:'application' as const,scope:'all' as const,fromDate:date,toDate:date};
 const bucketsQuery={schemaVersion:2 as const,...query};
 it('current bucket, RPC and public usage exclude old schema2 but retain valid fixed sources and unchanged stored input',async()=>{
@@ -185,14 +196,14 @@ it('other availability distinguishes no source, unreported source, zero and hist
   await env.RUNTIME_DB.prepare('DELETE FROM runtime_user_assignments_v2 WHERE machine_id=?1 AND local_user_id=?2').bind(empty.machine,peer).run();
   const request=()=>new Request(`https://runtime.test/v2/machines/source-statistics?localUserId=${user}&assignmentVersion=1`,{
     method:'POST',headers:{authorization:`Bearer ${empty.token}`,'content-type':'application/json'},body:JSON.stringify(q)});
-  const response=await routeV2(request(),env,now);
+  const response=await routeV2(request(),machineEnv(empty),now);
   expect(response?.headers.get('X-Application-Quota-Source-State')).toBe('available');
   const body=await response!.json() as {days:Array<{complete:boolean;bucketsSeconds:unknown}>};
   expect(body.days[0]).toMatchObject({complete:true,bucketsSeconds:{study:0,composite:0,rest:0}});
   // 其他家庭即使同Child ID、或本家庭其他孩子的设备，均不能污染此来源范围。
   await fixture({account:crypto.randomUUID(),child:empty.child});
   await fixture({account:empty.account,child:crypto.randomUUID()});
-  expect((await routeV2(request(),env,now))?.headers.get('X-Application-Quota-Source-State')).toBe('available');
+  expect((await routeV2(request(),machineEnv(empty),now))?.headers.get('X-Application-Quota-Source-State')).toBe('available');
   // 历史分配后来改绑也仍是该期间的潜在来源；不按最新分配或停用过滤。
   await env.RUNTIME_DB.prepare(`INSERT INTO runtime_user_assignments_v2
     (machine_id,local_user_id,assignment_version,child_id,protected,assignment_source,effective_at_ms,created_at_ms)
@@ -225,7 +236,7 @@ it('quota bucket machine route derives exclusion without cloud self copy or call
   const f=await fixture();await seedPublished(f,peer);
   const request=(patch={})=>new Request(`https://runtime.test/v2/machines/source-statistics?localUserId=${user}&assignmentVersion=1`,{
     method:'POST',headers:{authorization:`Bearer ${f.token}`,'content-type':'application/json'},body:JSON.stringify({...bucketsQuery,scope:'other',...patch})});
-  expect(await (await routeV2(request(),env,now))?.json()).toMatchObject({schemaVersion:2,childId:f.child,
+  expect(await (await routeV2(request(),machineEnv(f),now))?.json()).toMatchObject({schemaVersion:2,childId:f.child,
     days:[{bucketsSeconds:{study:600,composite:0,rest:0},complete:true}]});
   await expect(routeV2(request({ownSourceKeys:['caller']}),env,now)).rejects.toMatchObject({status:400});
   await expect(routeV2(request({childId:'foreign'}),env,now)).rejects.toMatchObject({status:400});
@@ -239,19 +250,19 @@ it('quota bucket web fallback and Service Binding keep authenticated child bound
     days:[{bucketsSeconds:{study:600,composite:0,rest:0}}]});
   expect((await exports.RuntimeComputerUsageService.fetch(call('foreign-account'))).status).toBe(404);
   let rebind=false;
-  const guardian={fetch:async(request:Request)=>{
+  const scoped=machineEnv(f,async request=>{
     expect(await request.json()).toEqual({accountId:f.account,childId:f.child,query:{...bucketsQuery,source:'web'}});
     if(rebind)await env.RUNTIME_DB.prepare(`INSERT INTO runtime_user_assignments_v2
       (machine_id,local_user_id,assignment_version,child_id,protected,assignment_source,effective_at_ms,created_at_ms)
       VALUES(?1,?2,2,'other-child',1,'override',?3,?3)`).bind(f.machine,user,now).run();
     return Response.json({schemaVersion:2,durationUnit:'seconds',source:'web',childId:f.child,fromDate:date,toDate:date,readAtMs:now,
       days:[{date,bucketsSeconds:{study:600,composite:0,rest:0},settledThroughMs:null,complete:true,reasonCodes:[]}]});
-  }} as typeof env.GUARDIAN_COMPUTER_USAGE;
+  });
   const request=()=>new Request(`https://runtime.test/v2/machines/source-statistics?localUserId=${user}&assignmentVersion=1`,{
     method:'POST',headers:{authorization:`Bearer ${f.token}`,'content-type':'application/json'},body:JSON.stringify({...bucketsQuery,source:'web'})});
-  expect(await(await routeV2(request(),{...env,GUARDIAN_COMPUTER_USAGE:guardian},now))?.json()).toMatchObject({schemaVersion:2,source:'web'});
+  expect(await(await routeV2(request(),scoped,now))?.json()).toMatchObject({schemaVersion:2,source:'web'});
   rebind=true;
-  await expect(routeV2(request(),{...env,GUARDIAN_COMPUTER_USAGE:guardian},now)).rejects.toMatchObject({status:409});
+  await expect(routeV2(request(),scoped,now)).rejects.toMatchObject({status:409});
 });
 it('actual Service Binding keeps legacy aggregate and opt-in source details isolated to current trusted scope',async()=>{
   const f=await fixture({account:'rpc-account',child:'rpc-child'});
@@ -423,7 +434,7 @@ it('machine endpoint preserves auth and precise exclusion while refusing retired
   const request=(token:string=f.token,body:unknown={...bucketsQuery,scope:'other'},version=1)=>new Request(
     `https://runtime.test/v2/machines/source-statistics?localUserId=${user}&assignmentVersion=${version}`,
     {method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(body)});
-  expect(await(await routeV2(request(),env,now))?.json()).toMatchObject({schemaVersion:2,childId:f.child,
+  expect(await(await routeV2(request(),machineEnv(f),now))?.json()).toMatchObject({schemaVersion:2,childId:f.child,
     days:[{bucketsSeconds:{study:600,composite:0,rest:0},complete:true}]});
   await expect(routeV2(request('invalid'),env,now)).rejects.toMatchObject({status:401});
   await expect(routeV2(request(f.token,{...bucketsQuery,childId:'caller'}),env,now)).rejects.toMatchObject({status:400});

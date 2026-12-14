@@ -241,6 +241,69 @@ let secondsFailureCalls=0;
 const secondsFailureReader=view.create(secondsHost,async()=>{secondsFailureCalls++;return {...computerSeconds,reasonCodes:['APPLICATION_STATISTICS_UNAVAILABLE']};});
 await secondsFailureReader.load();await secondsFailureReader.load();
 assert.equal(secondsFailureCalls,2,'seconds source failures are not cached as a current success');
+// 主站与独立 Runtime 均消费对象小时拆分，保留管理标签、主量及网页框。
+// The source parity assertion above also covers the main console renderer.
+{
+  const renderer=view;
+  const date=computerSeconds.fromDate,start=Date.parse(date+'T00:00:00+08:00');
+  const row=(id,duration,rest,other,specialSeconds=0)=>({kind:'subject',hour:1,
+    subjectKey:id,target:target(id),displayName:id,classifications:['blocked'],duration,
+    effectiveUsage:{buckets:{study:0,composite:0,rest,other},specialSeconds}});
+  const rows=[row('a',60,30,30),row('b',50,0,0,50),row('c',20,10,0,10)];
+  const policy={version:3,nativeApplications:[{target:target('a'),specialApplication:true}]};
+  function batchFor(hours){
+    return {...computerSeconds,totals:{computer:63,web:3,application:80,specialIncluded:20},
+      applicationSnapshot:{complete:true,fromDate:date,toDate:date,days:[{date,hours}],
+        applications:hours.map(({target,subjectKey,displayName,classifications,duration})=>
+          ({target,subjectKey,displayName,classifications,duration}))}};
+  }
+  const options=batch=>({now:start+4*3600000,isCurrent:()=>true,
+    readPolicy:async()=>policy,readRange:async(fromDate,toDate)=>({...batch,fromDate,toDate}),
+    readWeb:async()=>({daily:[],hourly:[]})});
+  const batch=batchFor(rows),before=JSON.stringify(batch);
+  const html=renderer.applicationDistribution({...batch.applicationSnapshot,
+    applicationDisplay:{policy:new Map([[JSON.stringify(['machine','a']),policy.nativeApplications[0]]])}},start+4*3600000);
+  assert.equal((html.match(/data-app-hour-object="a"/g)||[]).length,2);
+  assert.match(html,/app-usage-mark rest[^>]*a · 0分 30秒 · 休息/);
+  assert.match(html,/app-usage-mark other[^>]*a · 0分 30秒 · 其他/);
+  assert.match(html,/app-usage-mark special[^>]*b · 0分 50秒 · 特殊应用（已核实）/);
+  const appNotes=async application=>{
+    const snapshot={...slotData,...application};
+    const applicationDisplay=await renderer.readApplicationDisplay(snapshot,{...options(batch),
+      readRange:async(fromDate,toDate)=>({...snapshot,fromDate,toDate})});
+    return renderer.independentSummary({...snapshot,applicationDisplay});
+  };
+  const notes=await appNotes(batch.applicationSnapshot);
+  for(const label of ['已核实普通用量','已核实特殊用量','含已核实的普通和特殊用量'])
+    assert.ok(notes.includes(label));
+  assert.doesNotMatch(notes,/特殊应用（当前）/);
+  const model=await renderer.readComputerDisplay(batch,options(batch));
+  const summary=renderer.summary({...batch,computerDisplay:model});
+  assert.match(summary,/明细展示普通应用和网页/);assert.doesNotMatch(summary,/小时按当前特殊设置展示/);
+  assert.deepEqual(model.slots[1].marks.map(m=>[m.key,m.seconds,m.color]),
+    [['app:a',30,'rest'],['app:a',30,'other'],['app:c',10,'rest']]);
+  assert.deepEqual(model.applications.map(x=>[x.subjectKey,x.duration,x.classifications]),
+    [['app:a',60,['blocked']],['app:c',10,['blocked']]]);
+  assert.equal(model.totalDuration,63);
+  assert.equal(model.slots[1].total,70);
+  const missingPolicy=await renderer.readComputerDisplay(batch,{...options(batch),readPolicy:async()=>null});
+  assert.deepEqual(missingPolicy.applications,model.applications);
+  assert.equal(JSON.stringify(batch),before);
+  for(const invalid of [null,row('a',60,31,30).effectiveUsage,row('a',60,-1,61).effectiveUsage,
+    row('a',60,29.5,30.5).effectiveUsage,{buckets:{study:60},specialSeconds:0}]){
+    const bad=batchFor([{...rows[0],effectiveUsage:invalid}]);
+    assert.match(renderer.applicationDistribution(bad.applicationSnapshot,start+4*3600000),
+      /app-usage-mark neutral[^>]*a · 1分 0秒 · 有效用量待核实/);
+    const pending=await appNotes(bad.applicationSnapshot);
+    assert.match(pending,/data-label="用量说明"><span>有效用量待核实/);
+    assert.doesNotMatch(pending,/特殊应用（当前）/);
+    const incomplete=await renderer.readComputerDisplay(bad,{...options(bad),readPolicy:async()=>({version:3,nativeApplications:[]})});
+    assert.equal(incomplete.partial,true);
+    assert.deepEqual(incomplete.applications,[]);
+    assert.equal(incomplete.slots[1].marks.length,0);
+    assert.equal(incomplete.totalDuration,63);
+  }
+}
 // 同日相同名称不提供关联依据。日总量、小时明细和容器扣除分别读取。
 {
   const date='2026-10-05',start=Date.parse(date+'T00:00:00+08:00');

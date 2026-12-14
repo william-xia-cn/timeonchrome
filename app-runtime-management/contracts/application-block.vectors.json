@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 3,
+  "sequence": 42,
+  "users": [
+    {
+      "localUserId": "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu",
+      "assignmentVersion": 1,
+      "configurationVersion": 7,
+      "items": [
+        {
+          "nativeId": "test-app-0",
+          "state": "unlinked",
+          "resultId": null
+        },
+        {
+          "nativeId": "test-app-1",
+          "state": "conflict",
+          "resultId": null
+        },
+        {
+          "nativeId": "test-app-2",
+          "state": "ready",
+          "resultId": null
+        },
+        {
+          "nativeId": "test-app-3",
+          "state": "revoked",
+          "resultId": null
+        },
+        {
+          "nativeId": "test-app-4",
+          "state": "terminated",
+          "resultId": "44444444444444444444444444444444"
+        },
+        {
+          "nativeId": "test-app-5",
+          "state": "failed",
+          "resultId": "55555555555555555555555555555555"
+        },
+        {
+          "nativeId": "test-app-6",
+          "state": "exit_unconfirmed",
+          "resultId": "66666666666666666666666666666666"
+        }
+      ]
+    }
+  ]
+}
