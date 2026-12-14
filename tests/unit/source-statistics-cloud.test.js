@@ -26,7 +26,11 @@ function load(file,deps={}){
  await assert.rejects(()=>reader.readSourceStatisticsResponse(new Response('x'.repeat(65537))));
  // 实际device入口，身份/范围由既有鉴权解析，重绑期间响应拒绝。
  let identity={profileId:'child',deviceId:'self'},rebind=false,peerReads=0,verifiedScope=null,proofReads=0;
+ // 两个实际入口都要检查本周是否待采用。保留待核拒绝路径，测试不触及真实分配或配置。
+ let pending=false;
+ const effectiveGate={webPending:async(_env,child)=>{assert.equal(child,'child');return pending;}};
  const router=load('workers/src/routes/device.ts',{
+  '../services/effectiveGate':effectiveGate,
   '../db/middleware':{json:(body,status=200)=>Response.json(body,{status})},
   '@timeonchrome/app-runtime-contracts/source-statistics':contract,
   '../services/sharedWebSourceBinding':{readApplicationSourceForDevice:async(_env,scope,proof)=>{
@@ -39,6 +43,13 @@ function load(file,deps={}){
  const env={DB:{prepare(sql){assert.equal(sql,'SELECT account_id FROM profiles WHERE id=?');return{bind(child){assert.equal(child,'child');return{first:async()=>({account_id:'account'})};}};}}};
  const request=(body={...query,scope:'all'},token='fixture')=>new Request('https://guardian.test/device/source-statistics',{
   method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});
+ pending=true;
+ for(const source of ['web','application']){
+  const blocked=await router.handle(request({...query,source,scope:'all'}),env);
+  assert.equal(blocked.status,409);assert.deepEqual(await blocked.json(),{code:'SOURCE_STATISTICS_UNAVAILABLE'});
+ }
+ assert.equal(peerReads,0,'pending activation blocks the device before reading statistics');
+ pending=false;
  assert.equal((await router.handle(request(),env)).status,200);
  assert.equal((await router.handle(request(query,'bad'),env)).status,401);
  assert.equal((await router.handle(request({...query,childId:'caller'}),env)).status,400);
@@ -84,6 +95,7 @@ function load(file,deps={}){
    quotaProjection:{activeSeconds:n,byQuotaBucket:[{quotaBucket:'study',durationSeconds:n}],byDomain:[]}}));
  const frozen=JSON.stringify(accounts);let snapshotReads=0,pageReads=0,inventoryAvailable=true,webFailure=false;
  const reused=load('workers/src/services/sourceStatistics.ts',{
+  './effectiveGate':effectiveGate,
   '@timeonchrome/app-runtime-contracts/source-statistics':contract,
   '../../../extension/core/quota-read-model-v2.js':quotaModel,
   '../../../extension/core/profile-account-v2.js':calendar,
@@ -98,6 +110,10 @@ function load(file,deps={}){
  });
  const noSql={DB:{prepare(){throw Error('quota adapter must delegate existing snapshot instead of duplicating SQL');}}};
  const bucketQuery={schemaVersion:2,...query,scope:'all'};
+ pending=true;
+ await assert.rejects(reused.readWebQuotaBuckets(noSql,'child',bucketQuery,undefined,now),/SOURCE_STATISTICS_UNAVAILABLE/);
+ assert.equal(snapshotReads,0);
+ pending=false;
  const bucketRead=await reused.readWebQuotaBuckets(noSql,'child',bucketQuery,undefined,now);
  assert.deepEqual(bucketRead.days[0].bucketsSeconds,{study:1000,composite:0,rest:0});
  assert.equal(bucketRead.days[0].complete,true);assert.equal(snapshotReads,1);assert.equal(pageReads,2);
