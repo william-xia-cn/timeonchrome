@@ -1,5 +1,16 @@
 # TASK_BOARD
 
+## 2026-12-16 Guardian V2 能力登记缺版本覆盖（standard-cloud，本地隔离）
+
+Scope-Exception: tests/unit/device-account-v2-worker.test.js | 仅 Guardian V2 能力登记的已有路由夹具、内存 SQLite 和撤销触发器回归
+
+- 基线 35d7028 与当前 Server 6f66214 的 Git 树完全相同。生产回执为同一绑定心跳有版本、连续三次快照无版本且能力表版本为空。旧登记在冲突时以 NULL 覆盖版本，034 的版本变化触发器继而删除已采用记录。心跳仅刷新在线时间，不从心跳、其他设备或审计日志推测版本。
+- 仅 workers/src/routes/deviceAccountsV2.ts、上述定向测试和任务板。先复现，再对同一档案、设备、当前凭据与 bound 状态原子登记。缺头、空白和无效输入不能提供新版本，只允许保留当前绑定已有可靠值。按现有创建、恢复和解绑时间核对绑定边界，凭据轮换旧请求不得登记。明确新旧版本均按报文更新，沿用 034 撤销，保留 capability_version 原有高水位。不直接写采用记录、挑战、有效期、门槛或账本。
+- 变更为 Guardian 单模块修复。内存 SQLite 实际路由覆盖三次快照、未知主体、异常输入、版本变化、重绑、同档案隔离、跨档案及并发。最小验证 device-account-v2-worker、guardian-effective-web --gate-only、Guardian typecheck 和职责 diff。无线上 CI、发布 smoke、迁移、终端改动、配置/原账写入、推送或部署。
+
+- 隔离复现和结果。旧版首次缺头快照即把 1.7.68 置空。新版本使用实际身份校验、V2 路由、内存 SQLite 027 与 034 的采用表和触发器，模拟快照内容和网页待核判断。连续三次缺头、空白、重复头、非法后缀和超范围输入均不改变现有版本、挑战、签发和采用时间；未知设备无版本，明确升降级均撤销，同档案不同设备、跨档案、失效凭据、解绑、鉴权后轮换及并发覆盖通过。device-account-v2-worker 原 25 项、guardian-effective-web --gate-only、npm run typecheck、git diff --check 通过。
+- 当前四条凭据轮换路径均同步记录 last_recovered_at。绑定时间无法严格区分（含同毫秒）时不沿用旧版本。能力表无凭据代次，绕过现有路径直接改凭据又不记录恢复时间的数据库操作不在本次保证内。已为空的版本不回填，须由当前绑定的有效 V2 版本头重新登记。未验证生产、终端联调和本周实际生效。
+
 ## 2026-12-16 首次启用叠加上周补记（standard-cloud，隔离验证）
 
 - 基线 d053ede，七日同源、每轮 175 ms 时 17 个串行窗口共 3132 / 3140 ms。目标连续三次低于 3000 ms，争取留 400 ms。Runtime backend/src/{auth,v2Routes,effectiveGate}.ts 将 GET 末尾与 ACK 读完请求体后的凭据复核合入既有条件查询，沿用机器、账号、当前受保护分配、孩子、版本、修订与撤销核对。不改变任何写入值、次序、一次性挑战或有效期。无可签发或未消费时保留独立复核及原有错误区分。仅在待补路径评估 applicationStatisticsNative.ts 的清单预取与补记并行，仍以补记后的周视图为准，不复用补记前的修订、启用状态、决定与历史就绪。
