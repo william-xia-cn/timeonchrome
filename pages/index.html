@@ -7616,31 +7616,9 @@ function cloudMediaCategory(row = {}) {
   return row.mode === 'pip' ? 'pip' : 'backgroundAudio';
 }
 
-async function fetchCloudTargetRows(from, to, options = {}) {
-  const params = new URLSearchParams({ from, to });
-  if (options.deviceId) params.set('deviceId', options.deviceId);
-  const result = await api(`/profiles/${currentProfileId}/target-stats/v1?${params.toString()}`);
-  const rows = normalizeCloudTargetRows(result.stats || []);
-  rows.effectiveRevision=result.effectiveRevision;
-  return rows;
-}
-
-async function fetchCloudHourlyTargetRows(from, to, options = {}) {
-  const params = new URLSearchParams({ from, to });
-  if (options.deviceId) params.set('deviceId', options.deviceId);
-  const result = await api(`/profiles/${currentProfileId}/hourly-target-stats/v1?${params.toString()}`);
-  const rows = normalizeCloudTargetRows(result.stats || []);
-  rows.effectiveRevision=result.effectiveRevision;
-  return rows;
-}
-
-async function fetchCloudDomainFallbackRows(from, to, options = {}) {
-  const params = new URLSearchParams({ from, to });
-  if (options.deviceId) params.set('deviceId', options.deviceId);
-  const result = await api(`/profiles/${currentProfileId}/stats/v1?${params.toString()}`);
-  const rows = normalizeCloudDomainRows(result.stats || []);
-  rows.effectiveRevision=result.effectiveRevision;
-  return rows;
+function normalizedWebDisplay(data){
+  if(!data)return null;
+  return {...data,daily:normalizeCloudTargetRows(data.daily),hourly:normalizeCloudTargetRows(data.hourly)};
 }
 
 async function fetchCloudMediaRows(from, to, options = {}) {
@@ -7853,7 +7831,7 @@ function sumCloudSeries(series = []) {
   return totals;
 }
 
-async function buildCloudUsageView() {
+async function buildCloudUsageView(preview) {
   if (!currentProfileId) return;
   const devices = await ensureCloudDevices();
   renderCloudDeviceOptions('cloud-usage-device');
@@ -7867,7 +7845,7 @@ async function buildCloudUsageView() {
   const selectedKeys = cloudDateKeysBetween(range.from, range.to);
   const options = { deviceId: cloudUsageState.deviceId || '' };
   const isMediaUsage = cloudUsageState.ledger === 'media';
-  let source = 'target-v1';
+  let source = 'target-v2';
   let selectedRows = [];
   let todayRows = [];
   let weekRows = [];
@@ -7918,30 +7896,22 @@ async function buildCloudUsageView() {
       pendingRows: [],
     };
   }
-  try {
-    [selectedRows, todayRows, weekRows, hourlyRows] = await Promise.all([
-      fetchCloudTargetRows(range.from, range.to, options),
-      fetchCloudTargetRows(todayKey, todayKey, options),
-      fetchCloudTargetRows(weekKeys[0], weekKeys[weekKeys.length - 1], options),
-      fetchCloudHourlyTargetRows(range.from, range.to, options).catch(() => []),
-    ]);
-    if (selectedRows.length === 0 && todayRows.length === 0 && weekRows.length === 0) {
-      source = 'domain-v1';
-      [selectedRows, todayRows, weekRows] = await Promise.all([
-        fetchCloudDomainFallbackRows(range.from, range.to, options),
-        fetchCloudDomainFallbackRows(todayKey, todayKey, options),
-        fetchCloudDomainFallbackRows(weekKeys[0], weekKeys[weekKeys.length - 1], options),
-      ]);
-    }
-  } catch (e) {
-    source = 'domain-v1';
-    selectedRows = await fetchCloudDomainFallbackRows(range.from, range.to, options);
-    todayRows = await fetchCloudDomainFallbackRows(todayKey, todayKey, options);
-    weekRows = await fetchCloudDomainFallbackRows(weekKeys[0], weekKeys[weekKeys.length - 1], options);
+  const requests=new Map();
+  function web(from,to,show){
+    const key=from+'/'+to;
+    if(!requests.has(key))requests.set(key,readCloudUsageBatch({...options,web:true,
+      preview:show?result=>preview?.(result,range):undefined,revalidate:true},{from,to}).then(result=>result.value));
+    return requests.get(key);
   }
-  const versions=[selectedRows,todayRows,weekRows,hourlyRows].filter(rows=>rows.length||rows.effectiveRevision!==undefined)
-    .map(rows=>rows.effectiveRevision);
-  if(new Set(versions).size>1)throw new Error('本周网页统计已更新，请刷新后重试');
+  const [selected,today,week]=await Promise.all([web(range.from,range.to,true),
+    web(todayKey,todayKey,false),web(weekKeys[0],weekKeys.at(-1),false)]);
+  if(new Set([selected,today,week].map(item=>item.effectiveRevision)).size>1||
+    (range.from===range.to&&week.webDayVersions?.[range.from]!==selected.webDayVersions?.[range.from]))
+    throw new Error('本周网页统计已更新，请刷新后重试');
+  selectedRows=selected.daily;
+  todayRows=today.daily;
+  weekRows=week.daily;
+  hourlyRows=selected.hourly;
   selectedRows = selectedRows.filter(isCloudWebUsageRow);
   todayRows = todayRows.filter(isCloudWebUsageRow);
   weekRows = weekRows.filter(isCloudWebUsageRow);
@@ -8517,12 +8487,27 @@ async function renderStatsPage() {
   document.getElementById('cloud-usage-device').disabled=computer||application;
   document.getElementById('cloud-usage-device').hidden=computer||application;
   document.getElementById('cloud-usage-device').closest('label').hidden=computer||application;
+  const status=document.getElementById('cloud-usage-sync-label');
+  if(computer||application)status.textContent='统计截止见下方';
   if(computer){await cloudComputerReader.load();return;}
   if(application){await cloudApplicationReader.load();return;}
+  cloudUsageLastView=null;
+  document.getElementById('cloud-usage-total').textContent='—';
+  document.getElementById('cloud-usage-range-label').textContent=cloudUsageRange().label;
+  status.textContent='正在读取…';
+  for(const id of ['cloud-usage-main-chart','cloud-usage-week-chart','cloud-usage-legend','cloud-usage-detail'])
+    document.getElementById(id)?.replaceChildren();
   const table = document.getElementById('cloud-usage-table');
   if (table) table.innerHTML = '<div class="usage-empty">加载中...</div>';
   try {
-    const view = await buildCloudUsageView();
+    const view = await buildCloudUsageView(({value,cached,readAtMs},range)=>{
+      if(requestVersion!==cloudStatsRequestVersion)return;
+      document.querySelector('#page-stats .usage-total-label').textContent='网页使用时间';
+      const total=value.daily.filter(isCloudWebUsageRow).reduce((n,row)=>n+row.duration,0);
+      document.getElementById('cloud-usage-total').textContent=fmtSec(total);
+      document.getElementById('cloud-usage-range-label').textContent=range.label;
+      document.getElementById('cloud-usage-sync-label').textContent=(cached?'正在更新 · 上次读取于 ':'正在加载图表 · 读取于 ')+new Date(readAtMs).toLocaleTimeString('zh-CN');
+    });
     if(requestVersion!==cloudStatsRequestVersion)return;
     renderCloudUsageView(view);
     if (view?.kind === 'web' && view?.range?.mode === 'day') {
@@ -8534,17 +8519,36 @@ async function renderStatsPage() {
   } catch (e) {
     console.warn('[Pages] cloud usage analysis unavailable:', e);
     if(requestVersion!==cloudStatsRequestVersion)return;
+    status.textContent='读取未完成，请刷新重试';
+    if(cloudUsageState.ledger==='web'){
+      if([401,403].includes(e?.status)||e?.code==='AUTH_RECOVERY_FAILED')document.getElementById('cloud-usage-total').textContent='—';
+    }
     if (table) table.innerHTML = '<div class="usage-empty">部分数据暂时不可用</div>';
   }
 }
 const cloudUsageSession=ComputerUsageView.createUsageReadSession();
+async function readStatsPolicy(child){
+  try{return await api('/app-runtime/manage/v1/app-policy?childId='+encodeURIComponent(child));}
+  catch(error){
+    if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')cloudUsageSession.clear();
+    throw error;
+  }
+}
 async function readCloudUsageBatch(options={},requestedRange=cloudUsageRange()){
   const selected=currentProfileId,generation=accountSessionGeneration,range=cloudUsageRange();
-  const {from,to}=requestedRange,scope={childId:selected,from,to,accountGeneration:generation};
+  const {from,to}=requestedRange,scope={childId:selected,from,to,accountGeneration:generation,deviceId:options.deviceId||''};
   const params=new URLSearchParams({from,to,detail:'summary',durationUnit:'seconds'});
-  const result=await cloudUsageSession.read(scope,()=>api(`/profiles/${encodeURIComponent(selected)}/computer-usage/v1?${params}`),options);
+  params.set('view','display');
+  if(options.application){params.set('source','application');params.set('model','program-instance-v1');}
+  if(options.web){params.set('source','web');if(scope.deviceId)params.set('deviceId',scope.deviceId);}
+  const result=await cloudUsageSession.read(scope,async()=>{
+    const data=await api(`/profiles/${encodeURIComponent(selected)}/computer-usage/v1?${params}`);
+    if(options.web)return normalizedWebDisplay(data);
+    return options.application?data:{...data,webDisplay:normalizedWebDisplay(data.webDisplay)};
+  },options);
   const current=cloudUsageRange();
   if(generation!==accountSessionGeneration||selected!==currentProfileId||range.from!==current.from||range.to!==current.to)throw new Error('SELECTION_CHANGED');
+  options.preview?.(result);
   return result;
 }
 const cloudComputerReader=ComputerUsageView.create(document.getElementById('cloud-computer-usage'),async(query,options)=>{
@@ -8554,18 +8558,8 @@ const cloudComputerReader=ComputerUsageView.create(document.getElementById('clou
     const batch=(await readCloudUsageBatch(options)).value;
     const computerDisplay=await ComputerUsageView.readComputerDisplay(batch,{
       isCurrent,
-      readRange:async(from,to)=>(await readCloudUsageBatch(options,{from,to})).value,
-      readPolicy:()=>api('/app-runtime/manage/v1/app-policy?childId='+encodeURIComponent(child)),
-      readWeb:async(from,to)=>{
-        if(!isCurrent())throw new Error('SELECTION_CHANGED');
-        const [daily,hourly]=await Promise.all([fetchCloudTargetRows(from,to),
-          from===to?fetchCloudHourlyTargetRows(from,to).catch(error=>{
-            if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')throw error;
-            return null;
-          }):null]);
-        if(hourly&&daily.effectiveRevision!==hourly.effectiveRevision)throw new Error('本周网页统计已更新，请刷新后重试');
-        return {daily,hourly};
-      },
+      readRange:async(from,to)=>(await readCloudUsageBatch({refresh:options.refresh,revalidate:true},{from,to})).value,
+      readPolicy:()=>readStatsPolicy(child),
     });
     return {...batch,computerDisplay};
   }
@@ -8582,12 +8576,12 @@ const cloudComputerReader=ComputerUsageView.create(document.getElementById('clou
 });
 
 // ── Stats reconciliation ─────────────────────────────────────
-const cloudApplicationReader=ComputerUsageView.createIndependent(document.getElementById('cloud-application-usage'),async({refresh}={})=>{
+const cloudApplicationReader=ComputerUsageView.createIndependent(document.getElementById('cloud-application-usage'),async({refresh,preview}={})=>{
   const scope=cloudApplicationScope(),selected=currentProfileId;
-  const result=await readCloudUsageBatch({refresh,application:true});
+  const result=await readCloudUsageBatch({refresh,application:true,preview});
   const applicationDisplay=await ComputerUsageView.readApplicationDisplay(result.value,{
-    readRange:async(from,to)=>(await readCloudUsageBatch({refresh,application:true},{from,to})).value,
-    readPolicy:()=>api('/app-runtime/manage/v1/app-policy?childId='+encodeURIComponent(selected)),
+    readRange:async(from,to)=>(await readCloudUsageBatch({refresh,revalidate:true,application:true},{from,to})).value,
+    readPolicy:()=>readStatsPolicy(selected),
     isCurrent:()=>scope===cloudApplicationScope(),
   });
   return {...result.value,applicationDisplay,readDisplay:`${result.cached?'缓存 · ':''}读取于 ${new Date(result.readAtMs).toLocaleTimeString('zh-CN')}（手动刷新可重新读取）`};

@@ -260,20 +260,31 @@ async function readApplicationDisplay(snapshot,{readRange,readPolicy,isCurrent=(
     return already.get(key);
   };
   const policyRead=Promise.resolve().then(()=>{requireCurrent();return readPolicy();}).then(applicationPolicyEntries,
-    error=>{if(error?.status===401||error?.code==='AUTH_RECOVERY_FAILED')throw error;return null;});
-  const daily=new Map();
-  let next=0;
-  const fill=async()=>{
-    while(next<dates.length){
-      const date=dates[next++];
-      if(date<=today)daily.set(date,await optional(date));
-    }
-  };
-  const [policy,day,week]=await Promise.all([policyRead,
-    dayDate<=today?optional(dayDate):null,optional(dates[0],dates.at(-1)),fill(),fill()]);
+    error=>{if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')throw error;return null;});
+  // 每日明细属于同一份周发布，禁止按七个日期回查或从小时图重算。
+  const [policy,week,outside]=await Promise.all([policyRead,optional(dates[0],dates.at(-1)),
+    !dates.includes(dayDate)&&dayDate<=today?optional(dayDate):null]);
   requireCurrent();
-  return {policy,day,week,dayDate,today,weekDays:dates.map(date=>({date,
-    value:daily.get(date)||null,future:date>today}))};
+  const application=week?.applicationSnapshot||week;
+  const selected=hourly?(snapshot.applicationSnapshot||snapshot).days?.find(d=>d.date===dayDate):null;
+  const peer=application?.days?.find(d=>d.date===dayDate);
+  const mismatch=hourly&&week&&(
+    (selected?.display?.revision!==peer?.display?.revision)||
+    (snapshot.webDisplay&&week.webDisplay&&snapshot.webDisplay.effectiveRevision!==week.webDisplay.effectiveRevision)||
+    (snapshot.webDayVersions&&week.webDayVersions&&snapshot.webDayVersions[dayDate]!==week.webDayVersions[dayDate]));
+  function inWeek(date){
+    if(hourly&&date===dayDate)return snapshot;
+    if(!week||mismatch)return null;
+    const record=application?.days?.find(d=>d.date===date);
+    const display=record?.display;
+    const totals=week.daily?.[date];
+    const app=display?{...display,fromDate:date,toDate:date,days:[record],complete:record.complete,
+      totalDuration:record.complete?record.totalDuration:null,availableTotalDuration:record.totalDuration}:null;
+    return totals?{...totals,fromDate:date,toDate:date,applicationSnapshot:app}:app;
+  }
+  const weekDays=dates.map(date=>({date,value:date>today?null:inWeek(date),future:date>today}));
+  return {policy,day:outside||weekDays.find(d=>d.date===dayDate)?.value||null,
+    week:mismatch?null:week,dayDate,today,weekDays,mismatch};
 }
 
 function applicationSpecial(entries,key){
@@ -552,6 +563,7 @@ function applicationSummary(snapshot){
   const noRecords=days.filter(day=>(day.reasonCodes||[]).includes('APPLICATION_V3_RECORDS_NOT_AVAILABLE')).map(day=>day.date);
   return usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">应用使用'+(partial?'已知小计':'时间')+'</div><div class="usage-total-value"><strong>'+durationSeconds(total)+'</strong></div></div><div class="usage-date-nav computer-toolbar"><span>'+esc(applicationDateLabel(snapshot))+'</span></div></div>'+
     applicationCutoff(snapshot)+
+    (snapshot.applicationDisplay?.mismatch?'<p>本周数据正在更新，请刷新后查看周图。</p>':'')+
     (snapshot.displayStatus?'<p role="status">'+esc(snapshot.displayStatus)+'</p>':'')+
     (partial?'<p>统计不完整；保留已有有效读数，缺失不代表零用量。</p>':'')+
     (snapshot.productStatus?.complete===false?'<p>应用明细尚不完整；'+(hasTotal?'基础用量仍有效。':'基础用量尚不可用。')+'</p>':'')+
@@ -673,11 +685,18 @@ async function readComputerDisplay(snapshot,{readWeb,readRange,readPolicy,isCurr
   const {fromDate:from,toDate:to}=snapshot;
   const ranges=await readApplicationDisplay(snapshot,{readRange,readPolicy,isCurrent,now,withinWeek:true});
   const {policy,dayDate,weekDays}=ranges,first=weekDays[0].date,last=weekDays.at(-1).date;
-  async function websites(start,end){
-    try{return webDisplayRows(await readWeb(start,end),start,end);}
+  async function websites(start,end,batch){
+    try{
+      if(!batch)return null;
+      if(Object.hasOwn(batch,'webDisplay'))return webDisplayRows(batch.webDisplay,start,end);
+      return webDisplayRows(await readWeb(start,end),start,end);
+    }
     catch(error){if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED')throw error;return null;}
   }
-  const [weekly,daily]=await Promise.all([websites(first,last),dayDate<=ranges.today?websites(dayDate,dayDate):null]);
+  const weekly=await websites(first,last,ranges.week);
+  const daily=from===to?await websites(dayDate,dayDate,ranges.day):
+    weekly?.independent?webDisplayRows(ranges.day?.webDisplay,dayDate,dayDate):
+    weekly?webDisplayRows(weekly,dayDate,dayDate):null;
   if(!isCurrent())throw new Error('SELECTION_CHANGED');
   function project(batch,web){
     if(!batch)return null;
@@ -842,6 +861,7 @@ return '<style>.computer-view{display:grid;gap:16px}.computer-view button,.compu
 '<style>.computer-view button,.computer-view select{min-height:44px;padding:9px 14px;border:1px solid #c9ddd6;border-radius:10px;background:#fff;color:inherit;font:inherit;line-height:1.4}.computer-view button{cursor:pointer}.computer-view button:hover{background:#edf7f3}.computer-view button:disabled{opacity:.55;cursor:default}.computer-view button:focus-visible,.computer-view select:focus-visible{outline:2px solid #168d72;outline-offset:2px}.computer-view summary{cursor:pointer;min-height:44px;display:list-item;padding:10px 0}</style>'+
 usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">'+(seconds&&!snapshot.complete?'电脑已知小计（来源累计）':'电脑使用时间')+'</div><div class="usage-total-value">'+format(computer)+'</div></div><div class="usage-date-nav computer-toolbar"><span>'+esc(applicationDateLabel(snapshot))+'</span></div></div>'+
 (!snapshot.complete?'<p>来源未齐，当前仅显示可用部分，不是完整合计。</p>':'')+
+(model?.applicationDisplay?.mismatch?'<p>本周数据正在更新，请刷新后查看周图。</p>':'')+
 (model?applicationCutoff(snapshot.applicationSnapshot||{}).replace('统计截止','应用统计截止')+computerCharts(model):applicationStamp(snapshot.applicationSnapshot))+
 bucketSummary(snapshot.displayBuckets||{values:null,complete:false},model?'网页 '+format(web)+' ＋ 应用 '+format(application)+' − 特殊应用 '+format(special)+'。明细展示普通应用和网页。各项用量可能重叠，不能相加作为总量。':'网页桶与非特殊应用桶的已知用量；总量沿用原统计，不从四桶反推。当前没有电脑小时分布。',true)+'</section>'+
 '<section class="usage-analysis-card">'+(model?computerObjects(model)+'<details class="usage-secondary-details"><summary>来源明细</summary>':'<div class="usage-list-toolbar"><h3>来源明细</h3><button data-computer-retry>刷新</button></div>')+'<table class="usage-source-table"><thead><tr><th>来源</th><th>使用时间</th></tr></thead><tbody><tr><td>网页主用量</td><td>'+format(web)+'</td></tr><tr><td>应用主用量</td><td>'+format(application)+'</td></tr><tr><td>'+container+' 容器扣除</td><td>'+format(special)+'</td></tr></tbody></table>'+
@@ -874,7 +894,8 @@ const readView=(query,refresh=false)=>cache.read(JSON.stringify([getScope?.()??n
 async function load({refresh=false}={}){
 const currentScope=getScope?.();if(currentScope!==scope){scope=currentScope;snapshot=null;lastMarkup='';}
 const token=++generation;bindComputer(null);host.innerHTML='<p>正在读取云端电脑使用…</p>';
-try{const result=await read({detail:'summary',durationUnit:'seconds'},{refresh});if(token!==generation||currentScope!==getScope?.())return;
+const preview=result=>{if(token===generation&&currentScope===getScope?.())host.innerHTML=summaryPreview(result);};
+try{const result=await read({detail:'summary',durationUnit:'seconds'},{refresh,preview});if(token!==generation||currentScope!==getScope?.())return;
 const markup=summary(result);snapshot=result;host.classList.add('computer-view');
 if(result.computerDisplay)host.classList.add('usage-application-view','computer-combined');
 host.innerHTML=markup;bindComputer(result.computerDisplay);
@@ -920,21 +941,77 @@ return result;
 pending.set(key,request);return request;
 }};
 }
-// One read batch for the two unfiltered views. No local persistence or cross-child reuse.
-function createUsageReadSession(options={}){
-  const cache=createReadCache({ttlMs:Infinity,...options,shouldCache:value=>value.complete===true});
-  return {clear:()=>cache.clear(),async read(scope,loader,{refresh=false,application=false}={}){
-    const result=await cache.read(JSON.stringify(scope),async()=>{
-      const bundle=await loader(),source=bundle.applicationSnapshot;
-      if(bundle.fromDate!==scope.from||bundle.toDate!==scope.to)throw new Error('SELECTION_CHANGED');
-      if(source&&(source.childId!==scope.childId||source.fromDate!==scope.from||source.toDate!==scope.to
-        ||source.revision!==bundle.sourceVersions?.application))throw new Error('APPLICATION_SOURCE_VERSION_MISMATCH');
-      return bundle;
-    },{refresh});
-    const bundle=result.value,source=bundle.applicationSnapshot;
-    if(application&&(!source||!validSeconds(source.totalDuration??source.availableTotalDuration)))throw new Error('APPLICATION_SOURCE_UNAVAILABLE');
-    return {...result,value:application?source:bundle};
-  }};
+// 只在当前授权会话中复用已验证的结果。预览不阻止后台核对，迟到响应不能覆盖新版本。
+function createUsageReadSession({now=Date.now,maxEntries=24,ttlMs=30000}={}){
+  const entries=new Map(),pending=new Map();
+  let epoch=0,sequence=0;
+  function clear(){epoch++;entries.clear();pending.clear();}
+  function save(key,value,id,readAtMs){
+    if(entries.get(key)?.id>id)return;
+    entries.delete(key);
+    if(value?.complete===true){
+      entries.set(key,{value,readAtMs,id});
+      while(entries.size>maxEntries)entries.delete(entries.keys().next().value);
+    }
+  }
+  async function read(scope,loader,{refresh=false,application=false,web=false,preview,revalidate=false}={}){
+    const base=JSON.stringify([scope.accountGeneration,scope.childId,scope.from,scope.to,scope.deviceId||'',scope.filters||'']);
+    const kind=web?'web':application?'application':'computer',key=base+kind;
+    const cached=entries.get(key);
+    if(!refresh&&cached){
+      const result={...cached,cached:true};
+      if(preview)preview(result);
+      else if(!revalidate&&now()-cached.readAtMs<ttlMs)return result;
+    }
+    if(!refresh&&pending.has(key))return pending.get(key);
+    const id=++sequence,start=epoch;
+    const request=Promise.resolve().then(loader).then(value=>{
+      if(epoch!==start||pending.get(key)!==request)throw Error('SELECTION_CHANGED');
+      if(value.fromDate!==scope.from||value.toDate!==scope.to)throw Error('SELECTION_CHANGED');
+      const source=application?value:value.applicationSnapshot;
+      if(application&&value.model!=='program-instance-v1')throw Error('APPLICATION_MODEL_INVALID');
+      if(web&&(!value.complete||!value.revision||!Array.isArray(value.daily)||!Array.isArray(value.hourly)))
+        throw Error('WEB_STATISTICS_UNAVAILABLE');
+      if(source&&(source.childId!==scope.childId||source.fromDate!==scope.from||source.toDate!==scope.to||
+        !source.revision||(!application&&source.revision!==value.sourceVersions?.application)))
+        throw Error('APPLICATION_SOURCE_VERSION_MISMATCH');
+      if(application&&(!validSeconds(source.totalDuration??source.availableTotalDuration)||source.durationUnit!=='seconds'))
+        throw Error('APPLICATION_SOURCE_UNAVAILABLE');
+      const readAtMs=now();
+      if(kind==='computer'){
+        if(entries.get(base+'application')?.id>id&&entries.get(base+'application').value.revision!==value.sourceVersions?.application||
+          entries.get(base+'web')?.id>id&&entries.get(base+'web').value.revision!==value.sourceVersions?.web)
+          throw Error('SELECTION_CHANGED');
+        save(base+'application',source,id,readAtMs);
+        if(value.webDisplay?.daily)save(base+'web',{...value.webDisplay,fromDate:scope.from,toDate:scope.to,
+          complete:true,revision:value.sourceVersions.web},id,readAtMs);
+        else if(!value.webDisplay)save(base+'web',null,id,readAtMs);
+      }else{
+        const computer=entries.get(base+'computer');
+        if(computer&&computer.id<id&&computer.value.sourceVersions[kind]!==value.revision)entries.delete(base+'computer');
+      }
+      save(key,value,id,readAtMs);
+      return {value,readAtMs,cached:false};
+    }).catch(error=>{
+      if(start===epoch&&pending.get(key)===request)entries.delete(key);
+      if(start===epoch&&([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED'))clear();
+      throw error;
+    }).finally(()=>{if(pending.get(key)===request)pending.delete(key);});
+    pending.set(key,request);
+    return request;
+  }
+  return {read,clear};
+}
+
+function summaryPreview({value,readAtMs,cached}){
+  const computer=value.schemaVersion===2&&value.totals;
+  const total=computer?value.totals.computer:value.totalDuration??value.availableTotalDuration;
+  const label=(computer?'电脑':'应用')+(value.complete?'使用时间':'已知小计');
+  return usageStyle()+'<section class="usage-analysis-card"><div class="usage-card-head"><div><div class="usage-total-label">'+
+    label+'</div><div class="usage-total-value">'+durationSeconds(total)+'</div></div><span>'+esc(applicationDateLabel(value))+
+    '</span></div><p role="status">'+(cached?'正在更新，显示上次读取结果':'正在加载图表和明细')+' · 读取于 '+
+    esc(new Date(readAtMs).toLocaleTimeString('zh-CN'))+'</p>'+
+    (computer?applicationCutoff(value.applicationSnapshot||{}).replace('统计截止','应用统计截止'):applicationCutoff(value))+'</section>';
 }
 function independentSummary(snapshot){
 if(snapshot.source==='application'&&snapshot.durationUnit==='seconds')return applicationSummary(snapshot);
@@ -974,11 +1051,12 @@ const application=createApplicationPresentation(host,{onRange});
 async function load(refresh=false){
 const currentScope=getScope?.();if(currentScope!==scope){scope=currentScope;lastMarkup='';snapshot=null;application.clear();}
 const token=++generation;host.innerHTML='<p>正在读取独立使用统计…</p>';
-try{const result=await read({refresh});if(token===generation&&currentScope===getScope?.()){snapshot=result;if(result.source==='application'&&result.durationUnit==='seconds')application.update(result,currentScope);else{application.clear();host.innerHTML=independentSummary(result);if(onRange)host.querySelector('.computer-toolbar')?.insertAdjacentHTML('beforeend','<button data-independent-period="previous" aria-label="上一周期">‹</button><button data-independent-period="today">今天</button><button data-independent-period="next" aria-label="下一周期">›</button>');}lastMarkup=result.source==='application'?host.innerHTML:'';}}
-catch(error){if(token===generation&&currentScope===getScope?.()){if(error?.status===401||error?.status===403){lastMarkup='';snapshot=null;application.clear();}if(snapshot?.source==='application'&&snapshot.durationUnit==='seconds'){application.update({...snapshot,displayStatus:'更新失败，显示上次有效统计；请刷新重试。'+(error?.code||'SOURCE_UNAVAILABLE')},currentScope);}else host.innerHTML=lastMarkup?lastMarkup+'<section><p>更新失败，以下为上次有效统计，不代表当前已同步；截止见来源信息。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>':'<section><h3>使用统计暂不可用</h3><p>其他统计和设备管理不受影响。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>';}}
+const preview=result=>{if(token===generation&&currentScope===getScope?.())host.innerHTML=summaryPreview(result);};
+try{const result=await read({refresh,preview});if(token===generation&&currentScope===getScope?.()){snapshot=result;if(result.source==='application'&&result.durationUnit==='seconds')application.update(result,currentScope);else{application.clear();host.innerHTML=independentSummary(result);if(onRange)host.querySelector('.computer-toolbar')?.insertAdjacentHTML('beforeend','<button data-independent-period="previous" aria-label="上一周期">‹</button><button data-independent-period="today">今天</button><button data-independent-period="next" aria-label="下一周期">›</button>');}lastMarkup=result.source==='application'?host.innerHTML:'';}}
+catch(error){if(token===generation&&currentScope===getScope?.()){if(error?.status===401||error?.status===403||error?.code==='AUTH_RECOVERY_FAILED'){lastMarkup='';snapshot=null;application.clear();}if(snapshot?.source==='application'&&snapshot.durationUnit==='seconds'){application.update({...snapshot,displayStatus:'更新失败，显示上次有效统计；请刷新重试。'+(error?.code||'SOURCE_UNAVAILABLE')},currentScope);}else host.innerHTML=lastMarkup?lastMarkup+'<section><p>更新失败，以下为上次有效统计，不代表当前已同步；截止见来源信息。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>':'<section><h3>使用统计暂不可用</h3><p>其他统计和设备管理不受影响。</p><small>'+esc(error?.code||'SOURCE_UNAVAILABLE')+'</small><button data-independent-retry>重试</button></section>';}}
 }
 host.addEventListener('click',event=>{if(event.target.closest('[data-independent-retry]'))void load(true);const direction=event.target.closest('[data-independent-period]')?.dataset.independentPeriod;if(direction&&onRange)onRange(direction);});
 return{load,invalidate(){generation++;lastMarkup='';snapshot=null;application.clear();host.innerHTML='';}};
 }
-const api={readComputerDisplay,webDisplayRows,create,createIndependent,createApplicationPresentation,createReadCache,createUsageReadSession,readApplicationDisplay,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
+const api={summaryPreview,readComputerDisplay,webDisplayRows,create,createIndependent,createApplicationPresentation,createReadCache,createUsageReadSession,readApplicationDisplay,applicationStamp,summary,independentSummary,detailRows,duration,applicationBuckets,bucketSummary,timeDistribution,applicationDistribution,applicationRows,usageStyle};if(typeof module==='object')module.exports=api;else root.ComputerUsageView=api;
 })(typeof globalThis==='object'?globalThis:this);

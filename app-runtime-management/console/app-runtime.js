@@ -79,15 +79,28 @@
   const childFromIndex = (value) => state.children[Number(value)] || null;
   const range = () => AppRuntimeTime.beijingRange(state.period, state.offset);
   state.usageKind='web';
-  const applicationReadCache=ComputerUsageView.createReadCache();
+  const applicationReadCache=ComputerUsageView.createUsageReadSession();
   const usageReadSession=ComputerUsageView.createUsageReadSession();
+  async function readStatsPolicy(child){
+    try{return await runtime('/v2/module/app-policy?childId='+encodeURIComponent(child));}
+    catch(error){
+      if([401,403].includes(error?.status)||error?.code==='AUTH_RECOVERY_FAILED'){
+        usageReadSession.clear();applicationReadCache.clear();
+      }
+      throw error;
+    }
+  }
   async function readUsageBatch(options={},requestedRange){
     const selected=state.childId,period=range(),date=ms=>new Date(ms+8*3600000).toISOString().slice(0,10);
     const scope={childId:selected,...(requestedRange||{from:date(period.from),to:date(period.to-1)})};
     const params=new URLSearchParams({...scope,detail:'summary',durationUnit:'seconds'});
-    const result=await usageReadSession.read(scope,()=>runtime(`/v2/module/computer-usage?${params}`),options);
+    const appParams=new URLSearchParams({childId:selected,view:'display',
+      fromMs:String(Date.parse(scope.from+'T00:00:00+08:00')),toMs:String(Date.parse(scope.to+'T00:00:00+08:00')+86400000)});
+    const path=options.application?`/v2/module/program-instance-usage?${appParams}`:`/v2/module/computer-usage?${params}`;
+    const result=await usageReadSession.read(scope,()=>runtime(path),options);
     const current=range();
     if(selected!==state.childId||period.from!==current.from||period.to!==current.to)throw new Error('SELECTION_CHANGED');
+    options.preview?.(result);
     return result;
   }
   const computerReader=ComputerUsageView.create($('#runtime-computer-usage'),async(query,options)=>{
@@ -97,9 +110,8 @@
       const batch=(await readUsageBatch(options)).value;
       const computerDisplay=await ComputerUsageView.readComputerDisplay(batch,{
         isCurrent,
-        readRange:async(from,to)=>(await readUsageBatch(options,{from,to})).value,
-        readPolicy:()=>runtime('/v2/module/app-policy?childId='+encodeURIComponent(childId)),
-        readWeb:(from,to)=>runtime('/v2/module/computer-usage?'+new URLSearchParams({childId,from,to,source:'web'})),
+        readRange:async(from,to)=>(await readUsageBatch({refresh:options.refresh,revalidate:true},{from,to})).value,
+        readPolicy:()=>readStatsPolicy(childId),
       });
       return {...batch,computerDisplay};
     }
@@ -283,7 +295,10 @@
       return;
     }
     const usage = state.usage || {};
-    if(state.usageLoading)$('#application-read-note').textContent+=' · 正在刷新，显示上次有效统计';
+    if(state.usageLoading&&seconds){
+      $('#runtime-application-overview').innerHTML=ComputerUsageView.summaryPreview(state.usageReadInfo);
+      return;
+    }
     else if(state.usageError)$('#application-read-note').textContent+=` · ${state.usageError}；保留上次有效统计，截止见下方，点击刷新重试`;
     if(usage.durationUnit==='seconds'){renderSecondsUsage(usage);return;}
     $('#outside-window-summary').textContent = `本周期时段外使用 ${duration(usage.outsideTimeWindows?.durationMs || 0)}`;
@@ -780,19 +795,34 @@
       const filtered=['machineId','userId','platform'].some(key=>query.has(key));
       const session=state.session;
       const isCurrent=()=>live()&&requestVersion===usageRequestVersion&&state.usageKind==='application'&&session===state.session;
-      const read=filtered?await applicationReadCache.read(requestKey,()=>runtime(requestKey),{refresh}):await readUsageBatch({refresh,application:true});
+      const preview=result=>{
+        if(!isCurrent())return;
+        state.usage=AppRuntimeTime.applicationIdentityView(result.value);
+        state.usageReadInfo=result;state.usageResultKey=requestKey;
+        renderUsage();
+      };
+      const readFiltered=(path,params,show=false)=>{
+        const date=ms=>new Date(ms+28800000).toISOString().slice(0,10);
+        const scope={childId:query.get('childId'),filters:path,from:date(Number(params.get('fromMs'))),
+          to:date(Number(params.get('toMs'))-1)};
+        return applicationReadCache.read(scope,()=>runtime(path),{application:true,refresh,revalidate:true,
+          preview:show?preview:undefined});
+      };
+      const read=filtered?await readFiltered(requestKey,query,true):
+        await readUsageBatch({refresh,application:true,preview});
+      if(filtered)preview(read);
       if(!isCurrent())return;
       const value=AppRuntimeTime.applicationIdentityView(read.value);
       value.applicationDisplay=await ComputerUsageView.readApplicationDisplay(read.value,{
         isCurrent,
-        readPolicy:()=>runtime('/v2/module/app-policy?childId='+encodeURIComponent(query.get('childId'))),
+        readPolicy:()=>readStatsPolicy(query.get('childId')),
         readRange:async(from,to)=>{
-          if(!filtered)return (await readUsageBatch({refresh,application:true},{from,to})).value;
+          if(!filtered)return (await readUsageBatch({refresh,revalidate:true,application:true},{from,to})).value;
           const parameters=new URLSearchParams(query);
           parameters.set('fromMs',String(Date.parse(from+'T00:00:00+08:00')));
           parameters.set('toMs',String(Date.parse(to+'T00:00:00+08:00')+86400000));
           const path='/v2/module/program-instance-usage?'+parameters;
-          return (await applicationReadCache.read(path,()=>runtime(path),{refresh})).value;
+          return (await readFiltered(path,parameters)).value;
         },
       });
       if(isCurrent()){state.usage=value;state.usageReadInfo=read;state.usageResultKey=requestKey;}

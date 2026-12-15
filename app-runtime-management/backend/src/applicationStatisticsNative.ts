@@ -6,7 +6,9 @@ import type {ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effe
 import { isReadableApplicationAccountSnapshot } from './applicationAccountPublication';
 import { readApplicationLedgerRetirement, isV3OnlyApplicationManifest } from './applicationLedgerRetirement';
 import {nativeApplicationManagementTargetKey,type NativeApplicationManagementTarget} from '@timeonchrome/app-runtime-contracts/native-application-identification';
-type Filters={machineId?:string;localUserId?:string;platform?:string;fixedIdentityOnly?:boolean;emptyAsZero?:boolean;
+type Publication={date:string;manifest_id:string;revision:number;machine_id:string;local_user_id:string;
+  assignment_version:number;manifest_json:string;manifest_hash:string};
+type Filters={display?:boolean;machineId?:string;localUserId?:string;platform?:string;fixedIdentityOnly?:boolean;emptyAsZero?:boolean;
   effective?:{result?:Projection;post?:ApplicationEvidence;accepted?:boolean};
   groupStatus?:Map<string,boolean>;
   quotaRead?:boolean;onlySource?:{machineId:string;localUserId:string;assignmentVersion:number};
@@ -71,27 +73,31 @@ async function groupReady(db:D1Database,account:string,child:string,date:string,
   return true;
 }
 
-/** 持久化来源统计读取；不加载原账，不调用云端统计重算器。 */
-export async function readNativeApplicationStatisticsSeconds(db:D1Database,account:string,child:string,date:string,filters:Filters={}) {
-  const retirement=await readApplicationLedgerRetirement(db,account);
-  const initialRevision=filters.effective?null:await effectiveRevision(db,account,child);
-  let hasEffective=false;
-  const heads=await db.prepare(`SELECT p.manifest_id,p.revision,p.machine_id,p.local_user_id,p.assignment_version,
+async function readPublications(db:D1Database,account:string,child:string,date:string,to:string,filters:Filters){
+  return db.prepare(`SELECT p.date,p.manifest_id,p.revision,p.machine_id,p.local_user_id,p.assignment_version,
       snapshot.manifest_json,snapshot.manifest_hash FROM runtime_application_account_publications_v1 p
     JOIN runtime_application_account_manifests_v1 snapshot ON snapshot.id=p.manifest_id
     JOIN runtime_machines_v2 machine ON machine.id=p.machine_id
-    WHERE p.account_id=?1 AND p.child_id=?2 AND p.date=?3 AND machine.account_id=?1
-      AND snapshot.account_id=?1 AND snapshot.child_id=?2 AND snapshot.date=?3
+    WHERE p.account_id=?1 AND p.child_id=?2 AND p.date BETWEEN ?3 AND ?10 AND machine.account_id=?1
+      AND snapshot.account_id=?1 AND snapshot.child_id=?2 AND snapshot.date=p.date
       AND snapshot.machine_id=p.machine_id AND snapshot.local_user_id=p.local_user_id
       AND snapshot.assignment_version=p.assignment_version AND snapshot.revision=p.revision
       AND (?4 IS NULL OR p.machine_id=?4) AND (?5 IS NULL OR p.local_user_id=?5)
       AND (?6 IS NULL OR machine.platform=?6)
       AND (?7 IS NULL OR (p.machine_id=?7 AND p.local_user_id=?8 AND p.assignment_version=?9))
-    ORDER BY p.machine_id,p.local_user_id,p.assignment_version LIMIT 101`)
+    ORDER BY p.date,p.machine_id,p.local_user_id,p.assignment_version LIMIT ?11`)
     .bind(account,child,date,filters.machineId??null,filters.localUserId??null,filters.platform??null,
-      filters.onlySource?.machineId??null,filters.onlySource?.localUserId??null,filters.onlySource?.assignmentVersion??null)
-    .all<{manifest_id:string;revision:number;machine_id:string;local_user_id:string;assignment_version:number;
-      manifest_json:string;manifest_hash:string}>();
+      filters.onlySource?.machineId??null,filters.onlySource?.localUserId??null,filters.onlySource?.assignmentVersion??null,to,date===to?101:701)
+    .all<Publication>();
+}
+
+/** 持久化来源统计读取；不加载原账，不调用云端统计重算器。 */
+export async function readNativeApplicationStatisticsSeconds(db:D1Database,account:string,child:string,date:string,filters:Filters={},
+  batch?:{heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>}) {
+  const retirement=batch?batch.retirement:await readApplicationLedgerRetirement(db,account);
+  const initialRevision=filters.effective||batch?null:await effectiveRevision(db,account,child);
+  let hasEffective=false;
+  const heads=batch?{results:batch.heads}:await readPublications(db,account,child,date,date,filters);
   if(heads.results.length>100)throw new HttpError(503,'APPLICATION_STATISTICS_SOURCE_LIMIT','统计来源超过单次读取限制。');
   const merged=new Map<string,StatisticsRow>(),references:Array<{manifestId:string;revision:number;hash:string;settledThroughMs:number|null}>=[];
   let count=0,legacySourceCount=0;
@@ -206,11 +212,18 @@ export async function readNativeApplicationStatisticsRangeSeconds(db:D1Database,
     throw new HttpError(400,'INVALID_RANGE','秒统计仅支持最多七个北京时间完整日期。');
   const clock=await effectiveRevision(db,account,child);
   const groupStatus=new Map<string,boolean>();
+  // 展示读取只查询一次范围索引。逐日清单、分块、哈希、有效更正校验不变。
+  const dateKey=(ms:number)=>new Date(ms+OFFSET).toISOString().slice(0,10);
+  const last=Math.min(toMs-1,Date.now());
+  const publications=filters.display?(last<fromMs?[]:
+    (await readPublications(db,account,child,dateKey(fromMs),dateKey(last),filters)).results):null;
+  if(publications&&publications.length>700)throw new HttpError(503,'APPLICATION_STATISTICS_SOURCE_LIMIT','统计来源超过单次读取限制。');
   const days:Array<{date:string;snapshot:Awaited<ReturnType<typeof readNativeApplicationStatisticsSeconds>>}>=[];
   for(let cursor=fromMs;cursor<toMs;cursor+=DAY){
     const date=new Date(cursor+OFFSET).toISOString().slice(0,10);
     try {
-      days.push({date,snapshot:await readNativeApplicationStatisticsSeconds(db,account,child,date,{...filters,groupStatus})});
+      days.push({date,snapshot:await readNativeApplicationStatisticsSeconds(db,account,child,date,{...filters,groupStatus},
+        publications?{heads:publications.filter(head=>head.date===date),retirement}:undefined)});
     } catch(error) {
       if(error instanceof HttpError&&(/CHILD_SCOPE_MISMATCH$/.test(error.code)
         ||/_(SOURCE_LIMIT|ROW_LIMIT|DURATION_OVERFLOW)$/.test(error.code)))throw error;
@@ -243,7 +256,12 @@ export async function readNativeApplicationStatisticsRangeSeconds(db:D1Database,
     applicationUsage,
     availableTotalDuration:availableTotal,
     categories:rows.filter(row=>row.kind==='category'),products:rows.filter(row=>row.kind==='subject'),
-    days:days.map(({date,snapshot})=>({date,complete:snapshot?.complete===true,
+    days:days.map(({date,snapshot})=>({date,
+      ...(filters.display?{display:{revision:snapshot.revision,applicationUsage:snapshot.applicationUsage,
+        applications:snapshot.rows.filter(row=>row.kind==='subject'&&row.hour===null).map(row=>({
+          subjectKey:row.subjectKey!,target:row.target,displayName:row.displayName!,duration:row.duration,
+          classifications:row.classifications!,identified:true}))}}:{}),
+      complete:snapshot?.complete===true,
       reasonCodes:!snapshot?[retirement?'APPLICATION_V3_RECORDS_NOT_AVAILABLE':'APPLICATION_STATISTICS_NOT_AVAILABLE']:
         [...new Set([...snapshot.reasonCodes,...(snapshot.legacySourceCount>0?['LEGACY_STATISTICS_UNIT']:[])])].sort(),
       totalDuration:snapshot?.rows.find(row=>row.kind==='total'&&row.hour===null)?.duration??null,

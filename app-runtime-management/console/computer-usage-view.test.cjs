@@ -17,9 +17,9 @@ assert.equal(members('special').length,1);assert.deepEqual(members('unclassified
 assert.equal(raw,fs.readFileSync(path.join(__dirname,'../../pages/computer-usage-view.js'),'utf8').replace("require('../app-runtime-management/console/web-usage-buckets.js')","require('./web-usage-buckets.js')"),'both cloud pages use identical readonly renderer');
 const mainPage=fs.readFileSync(path.join(__dirname,'../../pages/index.html'),'utf8');
 const applicationRead=mainPage.slice(mainPage.indexOf('const cloudApplicationReader='),mainPage.indexOf('const cloudApplicationReader=')+1200);
-assert.ok(applicationRead.includes('readCloudUsageBatch({refresh,application:true})'),'application extracts the same read batch as computer');
+assert.ok(applicationRead.includes('readCloudUsageBatch({refresh,application:true,preview})'),'application extracts the same read batch as computer');
 assert.ok(mainPage.includes("detail:'summary',durationUnit:'seconds'"),'shared batch explicitly selects seconds');
-assert.ok(controller.includes('await readUsageBatch({refresh,application:true})'),'independent Runtime reuses the same unfiltered batch');
+assert.ok(controller.includes('await readUsageBatch({refresh,application:true,preview})'),'independent Runtime reuses the same unfiltered batch');
 const identityHtml=view.independentSummary({model:'program-instance-v1',source:'application',durationUnit:'seconds',
   fromDate:'2026-10-09',toDate:'2026-10-09',complete:true,totalDuration:60,availableTotalDuration:60,
   categories:[],applications:[],buckets:[],productStatus:{complete:false},
@@ -120,10 +120,7 @@ async function checkApplicationDisplay(){
       {target:target('mixed'),specialApplication:false,dailyQuotaMinutes:null},
     ]}),
   });
-  assert.deepEqual(new Set(requests.map(row=>row.join('/'))),new Set([
-    '2026-12-07/2026-12-13','2026-12-07/2026-12-07','2026-12-08/2026-12-08','2026-12-09/2026-12-09',
-  ]),'reuse selected day and avoid future requests');
-  assert.equal(requests.length,4);
+  assert.deepEqual(requests,[['2026-12-07','2026-12-13']],'week provides daily breakdown without daily requests');
   assert.equal(result.weekDays.find(day=>day.date==='2026-12-08').value,null);
   assert.equal(result.weekDays.find(day=>day.date==='2026-12-11').future,true);
   const snapshot={...primary,applicationDisplay:result};

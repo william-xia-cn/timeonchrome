@@ -8,18 +8,20 @@ test('same batch binds application seconds, cutoff and version; refresh can decr
   const session=view.createUsageReadSession({now:()=>now}),scope={childId:'isolated-child',from:'2026-10-21',to:'2026-10-21'};
   let reads=0,seconds=10423,cutoff=1792524655722;
   const loader=async()=>{reads++;const applicationSnapshot={...scope,childId:scope.childId,fromDate:scope.from,toDate:scope.to,
-    revision:'rev-'+seconds,totalDuration:seconds,statistics:{settledThroughByDate:[{date:scope.from,settledThroughMs:cutoff}]}};
+    model:'program-instance-v1',complete:true,durationUnit:'seconds',revision:'rev-'+seconds,totalDuration:seconds,statistics:{settledThroughByDate:[{date:scope.from,settledThroughMs:cutoff}]}};
     return {fromDate:scope.from,toDate:scope.to,complete:true,sourceVersions:{application:applicationSnapshot.revision},applicationSnapshot,totals:{application:seconds}};};
   const computer=await session.read(scope,loader),application=await session.read(scope,loader,{application:true});
   assert.equal(reads,1);assert.equal(computer.value.totals.application,application.value.totalDuration);
   assert.equal(application.value.statistics.settledThroughByDate[0].settledThroughMs,1792524655722);
   seconds=10913;cutoff=1792525145724;
   now=60000;
-  assert.equal((await session.read(scope,loader,{application:true})).value.totalDuration,10423,'tab switching does not silently advance the batch cutoff');
-  const next=await session.read(scope,loader,{refresh:true,application:true});
+  const standalone=async()=>(await loader()).applicationSnapshot;
+  const previews=[];
+  const next=await session.read(scope,standalone,{application:true,preview:entry=>previews.push(entry.value.totalDuration)});
+  assert.deepEqual(previews,[10423]);
   assert.equal(next.value.totalDuration-application.value.totalDuration,490);
   assert.equal((await session.read(scope,loader)).value.totals.application,10913);
-  seconds=10000;assert.equal((await session.read(scope,loader,{refresh:true,application:true})).value.totalDuration,10000);
+  seconds=10000;assert.equal((await session.read(scope,standalone,{refresh:true,application:true})).value.totalDuration,10000);
   session.clear();
   await assert.rejects(session.read(scope,async()=>({...computer.value,applicationSnapshot:{...application.value,childId:'other'}})),/VERSION_MISMATCH/);
   assert.equal((await session.read(scope,loader)).value.totals.application,10000,'invalid response did not poison cache');
