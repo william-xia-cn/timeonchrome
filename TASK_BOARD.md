@@ -1,5 +1,11 @@
 # TASK_BOARD
 
+- [x] **P0-1 / P0-2 · Runtime 与 Mac 0.1.99 日周实机对账通过，两天应用恢复计入 28,805 秒。Windows 2.6.76 待受信签名。** [原机两轮](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7748681247)与[04:31 现场复核](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7748963374)均显示 12 月 14、15 日本机应用被排除，16 日正常。Server 核对 Runtime 35d7028 与 Guardian bcb0826，本周未开启整周改类、无逐日更正，ACK 成功不代表每一天已确认。Mac 0.1.98（32491f5）用整日对象集比较首段与后续分类，任一变化即使恢复也可能令整日 Pending，周汇总跳过后仍就绪。较早冻结记录支持 359→361、366→367→368 两组触发条件，精确首次观测时间仍需本机证据。[原任务对账](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7749058277)按 269/233 还原前两轮，246 于 04:16:49 后替换 233，04:31 已对齐两日应用截止，仍排除。三版共 72 个小时格核对通过，分别核算受限娱乐漏计、旧路径未计非特殊禁止用量和迟到增量。网页快照 183 逐日吻合，网页真实结算截止未提供。D-076 已逐项批准。Server 修复 9631f89，配额按来源和日期取非特殊禁止与受限娱乐并集，重叠不明时保留可证下界并标待核。机器 all 读取前后复核采用版本。Runtime 72 项通过，追加来源组 25 项复核通过（不累加）。Windows 3eb2634 上六文件补丁 0245e698，Service 至双来源与撤销确认等 10/10。Architect 以真实路由隔离响应和脱敏数字复核 269/233→269/246，应用 28,655→28,805 秒（23,219 + 5,586），网页 12,886 仅计一次，合计 41,541→41,691，重复读取不增加。Guardian 失联或缺证展示余额待核。小规模枚举 65,536 种重叠输入，30,208 项可确证均与并集相符，其余保持待核，未高估。[Mac 初验](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7749711427)仅周路径合格，已由[日周补验](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7750053806)替代。Mac 基线 c39abb6 累计补丁 40e7937a，arm64 Release 五入口通过，最终配额 42/42、动作替身 7/7。较大批次曾有临时 SQLite I/O 错误，不记全量通过。两端日周余额、共享提醒和限制只用已确认的 application/all、web/all，换版先撤销旧读数，缺历史日不出周余额，完整日可用。Mac 同数复核各轮一致，另加当日云端 7 + 11 秒只增 18 秒，未上传 20 秒、peer 500 秒及 other 均未再加。Architect 独立回放与 Windows 相同的四份输入，6 项专项通过，Guardian、Windows、Mac 源码本地隔离副本在合成周预算 800 分钟时剩余 6,459→6,309 秒。复核索引见 81a1 工作树 .tmp/architect-p0-20261216/reconciled.json，独立副本不作为交付版本。交付源码已核对远端。Server [#340](https://github.com/william-xia-cn/timeonchrome/pull/340) 合入 master `0da5e43387b8ed43227a3e772f86c785511d1e0f`（8 文件），Windows [#15](https://github.com/william-xia-cn/TimeWhereNative/pull/15) 合入 main `6730c7a5d569c994fd458c175a0d156269f8d9d9`（7 文件），[Mac 原交付线](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7750262795) codex/macos-session-signals 快进到 `f1f7f713f17894843b8d56f57c2471a10ea25fde`（10 文件）。两端本批唯一重合文件 QuotaBucketsReader.cs 保留各自实现，Windows 读取器校验修订与来源摘要，Mac 服务校验修订并隔离诊断缓存。两端契约锁与包同为 1.60.1，包 SHA-256 `3d4b5a455591fbbf7fd06e6ac3a24170b2a4ecd2ef088aeac0de4470b85675c3`。三端推送后 CI 通过。[生产清单](https://github.com/william-xia-cn/timeonchrome/actions/runs/49651791518) 2026-12-16 05:29 仅更新 Runtime Worker 至 `07a2babe-586c-42e6-a767-da2fe7935b13`，契约 1.60.1，健康与未认证 401 通过，Guardian、页面、迁移及准备操作均未执行。Windows 2.6.76 私有候选复核 MSI 491 个文件、11 个组件、Burn 三项和哈希，校验记录见 Native `.tmp/windows-p0-delivery-2.6.76/package-verification.json`。两包 NotSigned，按 PO 决定保留 2.6.75，待受信签名后再安装验收。[Mac 原机交付](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7750464573)已交接。05:33 生产只读基线仍为 Mac 0.1.98，采用修订 102，策略 210，日 180 分、周 1260 分。应用 269/246、网页快照 183，14 日合计 23,594 秒，15 日 18,097 秒，16 日应用 r76 与网页休息均为 0，周已用推算 41,691 秒、剩余 33,909 秒。网页账户原始事实和统计摘要核对一致，web/all 无真实结算截止，不能以提交时间替代。[Mac 签名安装及实测](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7750772980) ZIP SHA-256 `19a575559abb0b3541979bd8ff8ef77be46e7b7639877970163b0d2a43324fea`，264 文件、27 签名项及五入口核验，原机配置逐字节一致。05:40:03 与 05:41:01 两轮 GET/ACK 200、采用 103、日周四路 cloud-all。Server 05:43:36 核实 0.1.99.0 心跳，05:43:27 最新 ACK 与有效修订均为 103。应用 r269/246/78 截止相符，网页快照 183 有效期覆盖两轮，逐日修订 102/80/5，合计 12,886 秒一次。应用两天 28,805 秒，16 日休息增量 0，休息日已用/额度/剩余 0/10,800/10,800 秒，周 41,691/75,600/33,909 秒。[联合验收](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7750859552)按同版逐日核对通过。2026-12-16 PO 确认关闭网页真实结算截止事项，不要求两来源同毫秒结算，不新增截止字段。Mac 待同步状态另列普通体验优化，不阻塞 P0 收口。未公开发布，未开整周计划，未改原账和配置。
+
+- [x] **Mac 余额对账已完成，网页真实结算截止事项关闭。** 以[两轮实机回执](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7750772980)和[生产复核](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7750859552)为准，按同一范围和对应来源版本逐日核对，不用快照生成或提交时间代替真实结算截止。
+
+- [ ] **普通体验优化 · Mac Native 应用用量同步状态（已登记，未实施）。** 在 Mac 管理器当日应用用量旁显示「已同步」「有更新待同步」或「同步状态未知」。复用本机当日统计版本、冻结上传状态和发布确认，独立于周额度是否就绪。仅当前分配、日期及版本有对应发布确认且无后续更新时显示已同步。确认有新版本待处理或待上传时提示待同步，证据缺失或矛盾时显示未知。验收覆盖旧版已发布后又有更新、新版发布完成、缺少回执及周额度不可用。无需计算待同步秒数，不以队列为空推断已同步，不改变原账、云端接口、上传或额度判定。
+
 ## 2026-12-16 P0 应用周额度两项单独批准（standard-cloud，隔离验证）
 
 - P0-1 核对机器 source-statistics 的 application/all 能在无整周改类时返回已发布的完整应用日桶。沿用作用域、修订、截止、确认及缺证保护，不伪造 correction，不将本机或 other 重复叠加。
@@ -7301,10 +7307,16 @@ Checklist：
   - Escalate only for product model, architecture, storage/cloud/stats/permissions, release blocker disputes, role conflicts, suspected scope violations, or Product Owner second opinion
 
 ## Product Design Drafts（2026-08-03）
-- [ ] [Spec Draft] 日历例程管理规格
-  - 文档：`docs/specs/SPEC-001-CALENDAR-ROUTINE-MANAGEMENT.md`
-  - 状态：Draft 已建立，等待 Product Owner 审核；获批前不进入代码、schema、API 或迁移设计。
-  - 核心：固定自然时间内的常态内容策略；支持周期与一次性例程；任一时刻最多一个有效日历例程。
+- [ ] **SPEC-001 日历例程管理**（2026-12-16 更新） · 常规周计划与本周调整的产品范围已确认，跨端架构待评估，暂不进入开发。
+  - [x] [产品设计总入口](docs/ACCESS_CONTROL_AND_AUTONOMY.md)已整理。[复合缓冲与自动借用](docs/TIME_MANAGEMENT.md#borrowing)归时间计量，正常进入娱乐确认归提醒。保留[原规格草案](docs/specs/SPEC-001-CALENDAR-ROUTINE-MANAGEMENT.md)作为背景，完整周期性日历、跨周有效期和系列编辑暂缓。
+  - [x] [例程](docs/USAGE_MANAGEMENT.md#routines)、[预算](docs/USAGE_MANAGEMENT.md#budgets)及[自主计划配置](docs/USAGE_MANAGEMENT.md#autonomy)阶段性定稿。家长配置权限，孩子仅可调整今天至本周日的授权内容。保留强行使用，配置可见、暂时禁止修改，现有执行逻辑保持稳定。
+  - [ ] R-01 按指定日期生效。现有规则仅按星期执行，无法区分本次调整与每周重复。
+  - [ ] R-02 区分全天开放和全天关闭。现有空时段表示全天开放，取消最后一个开放时段可能反向放行。
+  - [ ] R-03 独立控制其他时间。现有公共时段仅覆盖学习、复合、休息。
+  - [ ] [本周调整与授权评估](docs/USAGE_MANAGEMENT.md#assessment)。核对指定日期与当次例程的归类权限，日、周预算分别授权和限幅，编辑联动后结果独立。核对授权撤销、家长改动、跨周自动恢复及离线兼容，避免修改常规配置。
+  - [ ] [孩子侧时间管理模块](docs/USAGE_MANAGEMENT.md#child-time)另行设计。将使用分析与预算、例程调整结合，区分实际余额和预计影响。本轮仅确定定位。
+  - 评估范围包括家长主控制台、Guardian、Runtime、Chrome 控件、Windows 和 Mac。实施前须明确旧配置等价转换、新旧版本兼容、离线失效与恢复、跨日与时区、四类时段的验证方案。
+  - 本次只登记。未冻结契约，未授权开发、迁移或发布。
 - [ ] [Approved / Integration in progress] 任务管理 V1
   - 产品规格：`docs/specs/SPEC-002-TASK-MANAGEMENT.md`
   - 技术设计：`docs/specs/SPEC-002-TASK-MANAGEMENT-TECHNICAL-DESIGN.md`
