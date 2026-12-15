@@ -2191,6 +2191,7 @@ async function renderRuntimeManagement(view) {
 let profiles = [];
 let remoteConfig = null; // 当前 profile 的配置
 let remoteConfigVersion = null; // 与 remoteConfig 同次读取的云端版本，用于乐观并发
+let savedSiteAccessConfig = null; // 上次回读的名单与审批规则，独立于可变的编辑草稿
 let quotaWeeklyRestUsageSeconds = 0;
 let quotaWeeklyRestUsageLoaded = false;
 let quotaCloudAccountSnapshotV2 = null;
@@ -2529,6 +2530,7 @@ async function selectProfile(id) {
   cloudUsageState.detail = null;
   window.resetCompositeReviews?.();
   remoteConfigVersion = null;
+  savedSiteAccessConfig = null;
   profileNotificationSettingsState = { profileId: null, loading: false, settings: null };
   rulesSitePolicyState.usedUnclassified = [];
   rulesSitePolicyState.usedUnclassifiedLoadedForProfileId = null;
@@ -2973,24 +2975,30 @@ function getSiteAccessListsForValidation(config = remoteConfig, defaults = siteA
   return entries;
 }
 
-function findSiteAccessExactConflicts(config = remoteConfig, defaults = siteAccessDefaults || {}) {
+function findSiteAccessExactConflicts(config = remoteConfig, defaults = siteAccessDefaults || {}, ignoreUnchanged = false) {
+  // 只有移动和局部保存可以保留旧冲突。导入仍做全量预检。
+  const previous = ignoreUnchanged && savedSiteAccessConfig
+    ? findSiteAccessExactConflicts(savedSiteAccessConfig, defaults) : [];
+  const known = new Set(previous.map(item => item.pair));
   const seen = new Map();
   const conflicts = [];
   for (const entry of getSiteAccessListsForValidation(config, defaults)) {
     const key = normalizeSiteAccessHostKey(entry.value);
     if (!key) continue;
-    const existing = seen.get(key) || [];
-    const conflict = existing.find(item => item.category !== entry.category);
-    if (conflict) {
+    const existing = seen.get(key) || new Map();
+    if (existing.has(entry.category)) continue;
+    for (const conflict of existing.values()) {
+      const pair = JSON.stringify([key, ...[conflict.category, entry.category].sort()]);
+      if (known.has(pair)) continue;
       conflicts.push({
-        key,
+        key, pair,
         value: entry.value,
         label: entry.label,
         existingLabel: conflict.label,
         existingValue: conflict.value,
       });
     }
-    existing.push(entry);
+    existing.set(entry.category, entry);
     seen.set(key, existing);
   }
   return conflicts;
@@ -4014,7 +4022,7 @@ function moveCustomSiteToPolicy(value, policy) {
     toast(formatProtectedSiteAccessScopeMessage(protectedScope, def), false);
     return false;
   }
-  const conflicts = findSiteAccessExactConflicts(nextConfig);
+  const conflicts = findSiteAccessExactConflicts(nextConfig, undefined, true);
   if (conflicts.length > 0) {
     toast(formatSiteAccessConflict(conflicts[0]), false);
     return false;
@@ -5869,7 +5877,7 @@ async function saveSiteAccessConfig() {
   const profileId = currentProfileId;
 
   const payload = buildCustomSiteAccessPayload(remoteConfig);
-  const conflicts = findSiteAccessExactConflicts({ ...remoteConfig, ...payload });
+  const conflicts = findSiteAccessExactConflicts({ ...remoteConfig, ...payload }, undefined, true);
   if (conflicts.length > 0) {
     toast(formatSiteAccessConflict(conflicts[0]), false);
     return;
@@ -10488,6 +10496,13 @@ async function api(path, method='GET', body=null, conditionalHeaders=null) {
 
 function applyProfileConfigResponse(result) {
   remoteConfig = result?.data || {};
+  // 默认名单在档案之后加载，比较两侧时再套用同一份默认值。
+  savedSiteAccessConfig = {};
+  for (const key of ['customStudyList', 'customCompositeList', 'customRestrictedEntertainmentList', 'customBlockedSites',
+    'studyList', 'compositeList', 'restrictedEntertainmentList', 'unsafeList', 'siteClassificationRulesV1']) {
+    if (Array.isArray(remoteConfig[key])) savedSiteAccessConfig[key] = remoteConfig[key].map(item =>
+      item && typeof item === 'object' ? { ...item } : item);
+  }
   const version = Number(result?.version);
   remoteConfigVersion = Number.isInteger(version) && version >= 0 ? version : null;
   return remoteConfig;

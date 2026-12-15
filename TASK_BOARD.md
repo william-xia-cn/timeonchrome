@@ -1,5 +1,12 @@
 # TASK_BOARD
 
+## 2026-12-15 网站分类局部保存（standard-cloud，本地隔离验证通过，已批准发布）
+
+- Guardian 档案保存与主控制台移动、保存预检按相同系统默认值比较新旧冲突。仅在比较时把同目标的 rejected 与 restricted 视为受限娱乐，允许原样保留的旧冲突，拒绝新增、替换和扩大冲突。不改变审批语义、运行分类、历史账或导入预检。
+- 范围限 workers/src/routes/profiles.ts、pages/index.html、tests/unit/profile-config-concurrency.test.js、tests/unit/pages-site-classification-edit.test.js 及本条。定向验证真实路由与模拟页面改类、同数量冲突替换、父域与精确 URL、非目标规则、权限和 409。PO 追加批准验证后部署，仅发布 Guardian Worker 和主控制台 Pages。PR 与合并后的主线按现有检查执行，生产工作流核验迁移状态，保留未授权访问保护和页面回读。不开启其他发布项，不执行迁移，不写家庭配置或历史账。
+- 控制台 15/15。真实主站页面接本地 Guardian 路由和内存 SQLite，模拟 v204 → v205，目标 msn.yidianzixun.com 两处学习配置移除，回读为受限娱乐，仅新增目标分类决定。回读截图目视 Matched。旧版本 409，新增、同数量替换和扩大冲突均 400，版本未再增长。独立构造 47 组等价审批验证系统默认值、权限、精确 URL、导入、清除后重引入均通过，未使用生产档案。
+- 修正测试夹具对派生名单、跨环境数组及 SQLite 编号参数的处理后，重跑 profile-config-concurrency.test.js 通过。真实档案路由验证了同目标审批等价、旧冲突保留、新增与替换拦截、精确 URL 保护、权限、409 和单目标分类决定。未改共享分类器或线上档案。
+
 ## 2026-12-15 云端生产发布检查补齐
 
 - Runtime 同文件测试共享隔离库。缺表用例结束后恢复表，避免后续四种 Windows 和 Mac 禁止、撤销及断联组合受到前一测试污染。

@@ -49,6 +49,7 @@ function page(config = base(), defaults = {}) {
   const calls = [], toasts = [];
   let stored = clone(config), version = 8;
   const context = vm.createContext({ URL, console, currentProfileId: 'isolated-child', remoteConfig: clone(config),
+    savedSiteAccessConfig: null,
     confirm:()=>false,pendingSiteResets:new WeakMap(),protectedSystemSiteClassification:()=>null,
     remoteConfigVersion: version, siteAccessDefaults: clone(defaults), window: {},
     rulesSitePolicyState: { usedUnclassified: [] }, systemAccessCanWrite: false,
@@ -73,10 +74,47 @@ function page(config = base(), defaults = {}) {
   });
   vm.runInContext(defs.getText(ast) + '\n' + names.map(n => functions.get(n)).join('\n')
     + '\n' + ['window.deleteRulesCustomSite', 'window.classifyRulesSiteEntry'].map(n => assignments.get(n)).join('\n'), context);
+  context.applyProfileConfigResponse({ data: clone(config), version });
   return { context, calls, toasts, stored: () => clone(stored), bump: () => version++ };
 }
 
 async function run() {
+  await test('移动与保存只移除目标两处学习配置，保留等价审批、未改的跨类冲突和精确网址', async () => {
+    const target = 'msn.yidianzixun.com';
+    const keep = [hostRule('games.test', 'reject'), hostRule('sibling.yidianzixun.com', 'study'),
+      { targetType: 'url', normalizedValue: 'https://' + target + '/article', decision: 'study' }];
+    const original = { ...base(), customStudyList: [target, 'legacy.test'], customCompositeList: ['legacy.test'],
+      customRestrictedEntertainmentList: ['games.test'], siteClassificationRulesV1: [hostRule(target, 'study'), ...keep] };
+    const p = page(original);
+    assert.equal(p.context.findSiteAccessExactConflicts().length, 1, '导入预检仍能看见旧冲突');
+    assert.equal(p.context.moveCustomSiteToPolicy(target, 'restricted'), true);
+    await p.context.saveSiteAccessConfig();
+    assert.deepEqual(p.calls.map(c => c.method), ['PUT', 'GET']);
+    assert.equal(p.calls[0].body.sourceAction, 'site_access_save');
+    assert.deepEqual(p.stored(), { ...original, customStudyList: ['legacy.test'],
+      customRestrictedEntertainmentList: ['games.test', target], siteClassificationRulesV1: keep });
+    assert.equal(classify(p.stored(), target), 'restricted');
+    assert.equal(classify(p.stored(), 'sibling.yidianzixun.com'), 'study');
+    assert.equal(classify(p.stored(), 'games.test'), 'rejected');
+  });
+  await test('同数量替换、扩大旧冲突或制造新冲突均在 PUT 前拒绝，重新回读后刷新比较基线', async () => {
+    const initial = { ...base(), customStudyList: ['old.test'], customCompositeList: ['old.test', 'other.test'],
+      siteClassificationRulesV1: [] };
+    const p = page(initial);
+    p.context.remoteConfig.customStudyList[0] = 'other.test';
+    assert.equal(p.context.moveCustomSiteToPolicy('free.test', 'study'), false);
+    await p.context.saveSiteAccessConfig();
+    p.context.remoteConfig.customStudyList = ['old.test'];
+    p.context.remoteConfig.customBlockedSites.push('old.test');
+    await p.context.saveSiteAccessConfig();
+    p.context.remoteConfig.customStudyList = [];
+    await p.context.saveSiteAccessConfig();
+    p.context.applyProfileConfigResponse({ data: { ...initial, customStudyList: [] }, version: 9 });
+    p.context.remoteConfig.customStudyList.push('old.test');
+    await p.context.saveSiteAccessConfig();
+    assert.equal(p.calls.length, 0);
+    assert.equal(p.toasts.filter(([message]) => message.includes('不能同时加入')).length, 5);
+  });
   await test('仅确认后明确撤销，保留其他修改并按真实主机而非界面索引保存',async()=>{
     const p=page();
     const entry={source:'custom',classification:'composite',value:'127.0.0.1'};

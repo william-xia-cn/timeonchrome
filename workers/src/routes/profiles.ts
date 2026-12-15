@@ -223,6 +223,78 @@ function buildSchemaDefaults(): object {
   };
 }
 
+// 用同一份系统默认名单还原写入前后两份档案，旧档案仍从 effective 反推 custom。
+function rebuildProfileSiteLists(mergedConfig: Record<string, unknown>, siteAccessDefaults: SystemAccessConfig, compositeSystemDefaults: string[]) {
+  if (!mergedConfig.customStudyList && Array.isArray(mergedConfig.studyList)) {
+    const defaultSet = new Set(siteAccessDefaults.defaultStudySites.map(d => d.toLowerCase()));
+    mergedConfig.customStudyList = (mergedConfig.studyList as string[]).filter(
+      d => !defaultSet.has(d.toLowerCase())
+    );
+  }
+  if (!mergedConfig.customRestrictedEntertainmentList && Array.isArray(mergedConfig.restrictedEntertainmentList)) {
+    const defaultSet = new Set(siteAccessDefaults.defaultRestrictedEntertainmentSites.map(d => d.toLowerCase()));
+    mergedConfig.customRestrictedEntertainmentList = (mergedConfig.restrictedEntertainmentList as string[]).filter(
+      d => !defaultSet.has(d.toLowerCase())
+    );
+  }
+  if (!mergedConfig.customBlockedSites && Array.isArray(mergedConfig.unsafeList)) {
+    const defaultSet = new Set(siteAccessDefaults.defaultBlockedSites.map(d => d.toLowerCase()));
+    mergedConfig.customBlockedSites = (mergedConfig.unsafeList as string[]).filter(
+      d => !defaultSet.has(d.toLowerCase())
+    );
+  }
+  if (!mergedConfig.customCompositeList && Array.isArray(mergedConfig.compositeList)) {
+    const defaultSet = new Set(compositeSystemDefaults.map(d => d.toLowerCase()));
+    mergedConfig.customCompositeList = (mergedConfig.compositeList as string[]).filter(
+      d => !defaultSet.has(d.toLowerCase())
+    );
+  }
+
+  // 重新计算 effective 字段（系统配置 + 家长自定义）
+  if (Array.isArray(mergedConfig.customStudyList)) {
+    mergedConfig.studyList = mergeWithDefaults(
+      mergedConfig.customStudyList as string[],
+      siteAccessDefaults.defaultStudySites
+    );
+  }
+  if (Array.isArray(mergedConfig.customCompositeList)) {
+    mergedConfig.compositeList = mergeWithDefaults(
+      mergedConfig.customCompositeList as string[],
+      compositeSystemDefaults
+    );
+  }
+  if (Array.isArray(mergedConfig.customRestrictedEntertainmentList)) {
+    mergedConfig.restrictedEntertainmentList = mergeWithDefaults(
+      mergedConfig.customRestrictedEntertainmentList as string[],
+      siteAccessDefaults.defaultRestrictedEntertainmentSites
+    );
+  }
+  if (Array.isArray(mergedConfig.customBlockedSites)) {
+    mergedConfig.unsafeList = mergeWithDefaults(
+      mergedConfig.customBlockedSites as string[],
+      siteAccessDefaults.defaultBlockedSites
+    );
+  }
+}
+
+// 仅比较管理分类，不改共享读取器返回的审批状态、优先级或持久化规则。
+function profileSiteConflictPairs(config: Record<string, unknown>) {
+  const category = (value: string) => value === 'rejected' ? 'restricted' : value;
+  const { conflicts } = validateSiteAccessConfig(config);
+  const pairs = new Map<string, typeof conflicts[number]>();
+  for (const conflict of conflicts) {
+    const next = category(conflict.classification);
+    for (const entry of conflict.existing) {
+      const prior = category(entry.classification);
+      if (next === prior) continue;
+      // 必须逐对比较，避免同数量替换、同主机第三类或规则顺序掩盖新冲突。
+      const key = JSON.stringify([conflict.key, ...[prior, next].sort()]);
+      pairs.set(key, { ...conflict, existing: [entry] });
+    }
+  }
+  return pairs;
+}
+
 const SITE_ACCESS_CONFIG_KEYS = new Set([
   'studyList',
   'compositeList',
@@ -992,6 +1064,7 @@ export const profilesRouter = {
             .bind(auditRequest.deviceId, profileId).first();
           if (!auditDevice) return json({ error: 'Audit device not found' }, 404);
         }
+        const sourceAction = normalizeProfileConfigSourceAction(body.sourceAction);
         const shouldValidateSiteAccess = Object.keys(incomingConfig).some((key) => SITE_ACCESS_CONFIG_KEYS.has(key));
         const incomingQuotaValidationError = validateTimeQuota(incomingConfig);
         if (incomingQuotaValidationError) {
@@ -1041,57 +1114,7 @@ export const profilesRouter = {
           return json({ error: forcedUseExecutionError, code: 'FORCED_USE_REQUIRES_V2_ACCOUNTING' }, 400);
         }
 
-        // 3. 懒迁移：旧 Profile 没有 custom 字段时，从 effective 反推
-        if (!mergedConfig.customStudyList && Array.isArray(mergedConfig.studyList)) {
-          const defaultSet = new Set(siteAccessDefaults.defaultStudySites.map(d => d.toLowerCase()));
-          mergedConfig.customStudyList = (mergedConfig.studyList as string[]).filter(
-            d => !defaultSet.has(d.toLowerCase())
-          );
-        }
-        if (!mergedConfig.customRestrictedEntertainmentList && Array.isArray(mergedConfig.restrictedEntertainmentList)) {
-          const defaultSet = new Set(siteAccessDefaults.defaultRestrictedEntertainmentSites.map(d => d.toLowerCase()));
-          mergedConfig.customRestrictedEntertainmentList = (mergedConfig.restrictedEntertainmentList as string[]).filter(
-            d => !defaultSet.has(d.toLowerCase())
-          );
-        }
-        if (!mergedConfig.customBlockedSites && Array.isArray(mergedConfig.unsafeList)) {
-          const defaultSet = new Set(siteAccessDefaults.defaultBlockedSites.map(d => d.toLowerCase()));
-          mergedConfig.customBlockedSites = (mergedConfig.unsafeList as string[]).filter(
-            d => !defaultSet.has(d.toLowerCase())
-          );
-        }
-        if (!mergedConfig.customCompositeList && Array.isArray(mergedConfig.compositeList)) {
-          const defaultSet = new Set(compositeSystemDefaults.map(d => d.toLowerCase()));
-          mergedConfig.customCompositeList = (mergedConfig.compositeList as string[]).filter(
-            d => !defaultSet.has(d.toLowerCase())
-          );
-        }
-
-        // 4. 重新计算 effective 字段（系统配置 + 家长自定义）
-        if (Array.isArray(mergedConfig.customStudyList)) {
-          mergedConfig.studyList = mergeWithDefaults(
-            mergedConfig.customStudyList as string[],
-            siteAccessDefaults.defaultStudySites
-          );
-        }
-        if (Array.isArray(mergedConfig.customCompositeList)) {
-          mergedConfig.compositeList = mergeWithDefaults(
-            mergedConfig.customCompositeList as string[],
-            compositeSystemDefaults
-          );
-        }
-        if (Array.isArray(mergedConfig.customRestrictedEntertainmentList)) {
-          mergedConfig.restrictedEntertainmentList = mergeWithDefaults(
-            mergedConfig.customRestrictedEntertainmentList as string[],
-            siteAccessDefaults.defaultRestrictedEntertainmentSites
-          );
-        }
-        if (Array.isArray(mergedConfig.customBlockedSites)) {
-          mergedConfig.unsafeList = mergeWithDefaults(
-            mergedConfig.customBlockedSites as string[],
-            siteAccessDefaults.defaultBlockedSites
-          );
-        }
+        rebuildProfileSiteLists(mergedConfig, siteAccessDefaults, compositeSystemDefaults);
 
         // 5. 若提交了 timeQuota，尝试无损同步 legacy 配额字段（仅当七天完全一致时）
         syncLegacyQuota(mergedConfig);
@@ -1110,12 +1133,17 @@ export const profilesRouter = {
         }
 
         if (shouldValidateSiteAccess) {
-          const siteAccessValidation = validateSiteAccessConfig(mergedConfig);
-          if (!siteAccessValidation.ok) {
+          const conflicts = profileSiteConflictPairs(mergedConfig);
+          if (conflicts.size && sourceAction === 'site_access_save') {
+            const previous = { ...buildSchemaDefaults(), ...existingConfig };
+            rebuildProfileSiteLists(previous, siteAccessDefaults, compositeSystemDefaults);
+            for (const key of profileSiteConflictPairs(previous).keys()) conflicts.delete(key);
+          }
+          if (conflicts.size) {
             return json({
               error: 'SITE_ACCESS_CONFLICT',
               message: '同一网站不能同时出现在不同归类中',
-              conflicts: siteAccessValidation.conflicts,
+              conflicts: [...conflicts.values()],
             }, 400);
           }
         }
@@ -1147,7 +1175,6 @@ export const profilesRouter = {
         }
 
         const nextVersion = currentVersion + 1;
-        const sourceAction = normalizeProfileConfigSourceAction(body.sourceAction);
         const requestId = profileConfigRequestId(request);
         const auditConfig = canonicalAuditJson(JSON.parse(configStr));
         const auditHash = await sha256Hex(auditConfig);
