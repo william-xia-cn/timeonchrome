@@ -7,7 +7,7 @@ import { mergeComputerUsage, withComputerUsageRevision,
 import type { Env } from '../db/middleware';
 import { readManifestAccountV2 } from './profileAccountsV2';
 import { projectCompositeDailyRows } from './compositePageCorrections';
-import {projectWeb} from './effectiveWebUsage';
+import {projectWeb,effectiveStatsRows} from './effectiveWebUsage';
 import { applyCorrectionsToV1StatsRows } from './usageAccountingCorrections';
 import { generateToken } from '../db/middleware';
 import { statsRouter } from '../routes/stats';
@@ -54,21 +54,60 @@ export function validateComputerUsageRange(from:string,to:string) {
 const classification=(value:unknown)=>({restricted:'restrictedEntertainment',pending_composite:'unclassified',rejected:'blocked'}[String(value)]||String(value||'unknown'));
 
 /** Read authority first; intervals only verify/support display overlap, never replace V2 statistics. */
-export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string,includeIntervals=true):Promise<Array<ComputerWebSource & {quotaRows?:Array<{quotaBucket:unknown;mode?:unknown;duration:number}>}>> {
+type WebDisplay={daily:any[];hourly:any[];effectiveRevision?:number;deviceId?:string};
+type PublishedHead={device_id:string;date:string;manifest_id:string};
+export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string,includeIntervals=true,display?:WebDisplay):Promise<Array<ComputerWebSource & {quotaRows?:Array<{quotaBucket:unknown;mode?:unknown;duration:number}>}>> {
   const {start,end}=validateComputerUsageRange(from,to);
   const devices=await env.DB.prepare('SELECT id,device_name FROM devices WHERE profile_id=? ORDER BY id LIMIT 101')
     .bind(childId).all<{id:string;device_name:string}>();
   if((devices.results?.length??0)>100)throw new Error('COMPUTER_USAGE_SOURCE_LIMIT');
   const sources:Array<ComputerWebSource & {quotaRows?:Array<{quotaBucket:unknown;mode?:unknown;duration:number}>}>=[];
   let projection:Awaited<ReturnType<typeof projectWeb>>|undefined;
+  // 仅云端秒统计走发布索引。旧区间证据接口仍独立，不改变历史账或设备读写。
+  const today=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  const last=to<today?to:today;
+  const readHeads=async()=>{
+    if(from>last)return [];
+    const result=await env.DB.prepare(`SELECT device_id,date,manifest_id FROM device_account_heads_v2
+      WHERE profile_id=? AND date BETWEEN ? AND ? ORDER BY device_id,date LIMIT 701`)
+      .bind(childId,from,last).all<PublishedHead>();
+    if(result.results.length>700)throw new Error('COMPUTER_USAGE_SOURCE_LIMIT');
+    return result.results.filter(row=>!display?.deviceId||row.device_id===display.deviceId);
+  };
+  const registered=new Map(devices.results.map(device=>[device.id,device]));
+  if(display?.deviceId&&!registered.has(display.deviceId))throw new Error('CHILD_NOT_FOUND');
+  const publishedHeads=includeIntervals?null:await readHeads();
+  if(publishedHeads?.some(row=>!registered.has(row.device_id)))throw new Error('WEB_ACCOUNT_SCOPE_CONFLICT');
+  const lookup=new Map(publishedHeads?.map((row,index)=>[row.device_id+'|'+row.date,{...row,index}]));
+  if(publishedHeads){
+    projection=await projectWeb(env,childId,from,to,display?.deviceId);
+    if(display)display.effectiveRevision=projection.revision;
+    if(projection.missing.length)throw new Error('WEB_EFFECTIVE_INCOMPLETE');
+  }
+  // 每次只预取相邻的三个已发布设备日，限制清单和分块同时驻留的数量。
+  const pending=new Map<string,ReturnType<typeof readManifestAccountV2>>();
+  async function publishedAccount(index:number){
+    const heads=publishedHeads!;
+    for(const item of heads.slice(index,index+3)){
+      const id=item.manifest_id;
+      if(pending.has(id))continue;
+      const checked=[...projection!.affected.keys()].find(account=>account.manifestId===id);
+      pending.set(id,checked?Promise.resolve(checked):readManifestAccountV2(env,id).catch(()=>null));
+    }
+    const id=heads[index].manifest_id,account=await pending.get(id);
+    pending.delete(id);
+    return account;
+  }
   let remaining=10000; // Combined with Runtime's 10k budget, never exceeds shared 20k.
   for(const device of devices.results??[])for(let day=start;day<=end;day+=DAY) {
     const date=new Date(day+8*3600000).toISOString().slice(0,10);
+    const indexed=lookup.get(device.id+'|'+date);
+    if(publishedHeads&&!indexed)continue;
     const sourceGroupKey=`web:${await sha(`${accountId}\n${device.id}`)}`,key=`${sourceGroupKey}:${date}`;
     const base={key,sourceGroupKey,computerKey:null,computerName:device.device_name||'网页设备',revision:'missing',correctionRevision:'missing',
       settledAtMs:null,complete:false,statisticsComplete:false,reasons:[] as string[],totalMs:null,categoriesMs:{},intervals:[]};
     try {
-    const head=await env.DB.prepare('SELECT manifest_id FROM device_account_heads_v2 WHERE profile_id=? AND device_id=? AND date=?')
+    const head=indexed??await env.DB.prepare('SELECT manifest_id FROM device_account_heads_v2 WHERE profile_id=? AND device_id=? AND date=?')
       .bind(childId,device.id,date).first<{manifest_id:string}>();
     if(!head){
       // Reuse the existing daily target/domain authority and its approved corrections.
@@ -94,7 +133,7 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
         totalMs:corrected.reduce((sum,row)=>sum+Number(row.duration_seconds)*1000,0),categoriesMs,
         quotaRows:corrected.map(row=>({quotaBucket:row.quota_bucket,mode:row.mode,duration:Number(row.duration_seconds)}))});continue;
     }
-    const account=await readManifestAccountV2(env,head.manifest_id);
+    const account=indexed?await publishedAccount(indexed.index):await readManifestAccountV2(env,head.manifest_id);
     if(!account||account.profileId!==childId||account.deviceId!==device.id||account.date!==date)throw new Error('WEB_ACCOUNT_SCOPE_CONFLICT');
     const effective=projection??=await projectWeb(env,childId,from,to);
     const published=[...effective.affected.keys()].find(a=>a.deviceId===device.id&&a.date===date);
@@ -127,9 +166,18 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
         classification:classification(correctionById.get(row.id)?.effectiveClassification??row.target_classification_at_time),subjectKey,label:row.domain});
     }
     remaining-=intervals.length;
-    const current=await env.DB.prepare('SELECT manifest_id FROM device_account_heads_v2 WHERE profile_id=? AND device_id=? AND date=?')
+    const current=indexed??await env.DB.prepare('SELECT manifest_id FROM device_account_heads_v2 WHERE profile_id=? AND device_id=? AND date=?')
       .bind(childId,device.id,date).first<{manifest_id:string}>();
     if(current?.manifest_id!==head.manifest_id)reasons.push('SOURCE_VERSION_CHANGED');
+    if(display){
+      // 复用目标日/小时的既有更正适配器，限定在本次校验通过的设备日。
+      const days=new Map([[account,day]]);
+      const changes=effective.corrections.filter(c=>c.deviceId===device.id&&c.date===date);
+      const rows=(kind:'daily_target'|'hourly_target')=>applyCorrectionsToV1StatsRows(
+        effectiveStatsRows([],days,kind),changes,kind).filter(row=>row.channel==='active');
+      display.daily.push(...rows('daily_target'));
+      if(from===to)display.hourly.push(...rows('hourly_target'));
+    }
     sources.push({...base,revision:`${account.revision}:${account.statsHash}`,correctionRevision:corrections.revision,
       quotaRows:corrected.filter(row=>row.channel==='active').map(row=>({quotaBucket:row.quotaBucket,mode:row.mode,duration:row.durationSeconds})),
       settledAtMs:account.generatedAt,complete:account.complete&&!account.lossCount&&reasons.length===0,
@@ -137,12 +185,26 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
       reasons,totalMs,categoriesMs,intervals});
     }catch{sources.push({...base,reasons:['WEB_SOURCE_UNAVAILABLE']});}
   }
+  if(publishedHeads){
+    const [after,clock]=await Promise.all([readHeads(),env.DB.prepare(
+      'SELECT revision FROM effective_web_clock_v1 WHERE profile_id=?').bind(childId).first<number>('revision')]);
+    if(JSON.stringify(after)!==JSON.stringify(publishedHeads)||Number(clock??0)!==projection?.revision)
+      throw new Error('WEB_SOURCE_VERSION_CHANGED');
+  }
   return sources;
 }
 
 /** Display-only adapter to the existing web authority; never reads raw intervals. */
-export async function readComputerWebStatisticsSeconds(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string) {
-  const sources=await readComputerWebEvidence(env,accountId,childId,from,to,false);
+export async function readComputerWebStatisticsSeconds(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string,deviceId?:string) {
+  const targets:WebDisplay={daily:[],hourly:[],deviceId};
+  const sources=await readComputerWebEvidence(env,accountId,childId,from,to,false,targets);
+  const summary=await webSummary(sources);
+  const days=await Promise.all([...new Set(sources.map(row=>row.key.slice(-10)))].map(async date=>
+    [date,await webSummary(sources.filter(row=>row.key.endsWith(':'+date)))] as const));
+  return {...summary,targets:{...targets,webDayVersions:Object.fromEntries(days.map(([date,data])=>[date,data.revision]))},
+    days:Object.fromEntries(days)};
+}
+async function webSummary(sources:Awaited<ReturnType<typeof readComputerWebEvidence>>){
   const seconds=(ms:number)=>{
     if(!Number.isSafeInteger(ms)||ms<0||ms%1000)throw new Error('WEB_STATISTICS_UNIT_INVALID');
     return ms/1000;
@@ -166,8 +228,10 @@ export async function readComputerWebStatisticsSeconds(env:ComputerUsageEnv,acco
     displayBuckets:displayBuckets.rowsResult(sources.flatMap(source=>source.quotaRows??[]),complete&&sources.every(source=>Array.isArray(source.quotaRows)))};
 }
 
+type DisplayApplication=ComputerUsageStatisticsSourceV2 & {days?:Array<{date:string;complete:boolean;
+  totalDuration:number|null;display?:{revision:string;applicationUsage:ComputerUsageStatisticsSourceV2['applicationUsage']}}>};
 /** Independent authority reads followed by a display projection; no mixed-source quota query. */
-export async function readComputerUsageStatisticsSummarySeconds(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string) {
+export async function readComputerUsageStatisticsSummarySeconds(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string,mainConsole=false) {
   validateComputerUsageRange(from,to);
   const owned=await env.DB.prepare('SELECT id FROM profiles WHERE id=? AND account_id=?').bind(childId,accountId).first();
   if(!owned)throw new Error('CHILD_NOT_FOUND');
@@ -186,7 +250,24 @@ export async function readComputerUsageStatisticsSummarySeconds(env:ComputerUsag
   ]);
   const summary=projectComputerUsageStatisticsV2({fromDate:from,toDate:to,web,application});
   const result={...summary,reasonCodes:[...new Set([...summary.reasonCodes,...errors])].sort()};
-  return {...result,revision:`computer-v2:${await sha(JSON.stringify({accountId,childId,result}))}`,
+  const daily:Record<string,unknown>={};
+  const empty=await webSummary([]);
+  const appDays=(application as DisplayApplication|null)?.days??[];
+  for(const date of new Set([...appDays.map(day=>day.date),...Object.keys(web?.days??{})])){
+    if(date<from||date>to)continue;
+    const day=appDays.find(entry=>entry.date===date);
+    const source=web?(web.days[date]??empty):null;
+    const app=day?.display?{...application!,...day.display,complete:day.complete,totalDuration:day.complete?day.totalDuration:null,
+      availableTotalDuration:day.totalDuration,categories:[]}:null;
+    const projected=projectComputerUsageStatisticsV2({fromDate:date,toDate:date,web:source,application:app});
+    daily[date]={totals:projected.totals,complete:projected.complete,sourceStatus:projected.sourceStatus,
+      displayBuckets:displayBuckets.combine(source?.displayBuckets,displayBuckets.application(app)),
+      ...(!mainConsole&&web?.complete&&from!==to?{webDisplay:independentDisplay('web',date,date,
+        web.targets.daily.filter(row=>row.date===date),[])}:{})};
+  }
+  const webDisplay=web?.complete?(mainConsole?web.targets:
+    independentDisplay('web',from,to,web.targets.daily,web.targets.hourly)):null;
+  return {...result,daily,webDisplay,webDayVersions:web?.targets.webDayVersions,revision:`computer-v2:${await sha(JSON.stringify({accountId,childId,result}))}`,
     displayBuckets:displayBuckets.combine(web?.displayBuckets,displayBuckets.application(application)),
     applicationSnapshot:application};
 }
@@ -354,24 +435,22 @@ export async function readIndependentUsage(env:ComputerUsageEnv,accountId:string
       if(!env.RUNTIME_COMPUTER_USAGE?.fetch&&!env.RUNTIME_COMPUTER_USAGE?.getApplicationUsage)throw new Error('APPLICATION_RPC_UNAVAILABLE');
       return readRuntime(env,'getApplicationUsage',accountId,childId,from,to,secondsOnly);
     }
+    if(source==='web'){
+      const web=await readComputerWebStatisticsSeconds(env,accountId,childId,from,to);
+      if(!web.complete)throw new Error('WEB_STATISTICS_UNAVAILABLE');
+      return independentDisplay(source,from,to,web.targets.daily,web.targets.hourly);
+    }
     // Invoke the already-authorized read routes in-process. The token never leaves
     // this capability method, and avoids maintaining a second correction algorithm.
     const token=await generateToken({account_id:accountId,exp:Math.floor(Date.now()/1000)+30},env.JWT_SECRET);
-    let webVersion:number|undefined;
     const read=async(path:string)=>{
       const response=await statsRouter.handle(new Request(`https://internal/profiles/${encodeURIComponent(childId)}/${path}/v1?${new URLSearchParams({from,to})}`,{headers:{Authorization:`Bearer ${token}`}}),env);
       if(!response.ok)throw new Error('WEB_STATISTICS_UNAVAILABLE');
-      const data=await response.json() as {stats:Record<string,unknown>[];effectiveRevision?:number};
-      if(source==='web'){
-        if(webVersion!==undefined&&webVersion!==data.effectiveRevision)throw new Error('WEB_EFFECTIVE_SOURCE_CHANGED');
-        webVersion=data.effectiveRevision;
-      }
-      return data.stats;
+      return ((await response.json()) as {stats:Record<string,unknown>[]}).stats;
     };
-    let daily=await read(source==='media'?'media-stats':'target-stats');
-    let domain=false;
-    if(source==='web'&&!daily.length){daily=await read('stats');domain=true;}
-    const hourly=await read(source==='media'?'hourly-media-stats':domain?'hourly-stats':'hourly-target-stats');
+    return independentDisplay(source,from,to,await read('media-stats'),await read('hourly-media-stats'));
+}
+function independentDisplay(source:string,from:string,to:string,daily:Record<string,unknown>[],hourly:Record<string,unknown>[]){
     const relevant=(rows:Record<string,unknown>[])=>source==='media'?rows:rows.filter(row=>row.channel==='active');
     const categories=new Map<string,number>(),products=new Map<string,{displayName:string;classification:string;durationMs:number}>(),buckets=new Map<number,number>();
     let totalDurationMs=0;
@@ -384,7 +463,7 @@ export async function readIndependentUsage(env:ComputerUsageEnv,accountId:string
     if(from===to)for(const row of relevant(hourly)){const start=Date.parse(`${row.date}T${String(row.hour).padStart(2,'0')}:00:00+08:00`);if(Number.isFinite(start))buckets.set(start,(buckets.get(start)??0)+Number(row.duration_seconds)*1000);}
     return {source,fromDate:from,toDate:to,totalDurationMs,
       ...(source==='web'?{quotaRows:relevant(daily).map(row=>({
-        quotaBucket:domain?row.mode:(row.quota_bucket||row.mode),duration:Number(row.duration_seconds)
+        quotaBucket:row.quota_bucket||row.mode,duration:Number(row.duration_seconds)
       }))}:{}),
       categories:[...categories].map(([classification,durationMs])=>({classification,durationMs})),
       buckets:[...buckets].sort((a,b)=>a[0]-b[0]).map(([startAtMs,durationMs])=>({startAtMs,durationMs})),applications:[...products.values()].sort((a,b)=>b.durationMs-a.durationMs)};

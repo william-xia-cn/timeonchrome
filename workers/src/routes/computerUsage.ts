@@ -1,5 +1,5 @@
 import { json,verifyAccountToken } from '../db/middleware';
-import { readComputerUsage,readIndependentUsage,readComputerUsageStatisticsSummarySeconds,type ComputerUsageEnv } from '../services/computerUsage';
+import { readComputerWebStatisticsSeconds,readComputerUsage,readIndependentUsage,readComputerUsageStatisticsSummarySeconds,type ComputerUsageEnv } from '../services/computerUsage';
 import { computerUsageReadPage } from '@timeonchrome/app-runtime-contracts/computer-usage';
 
 export async function handleComputerUsage(request:Request,env:ComputerUsageEnv,childId:string):Promise<Response> {
@@ -14,6 +14,14 @@ export async function handleComputerUsage(request:Request,env:ComputerUsageEnv,c
     const model=url.searchParams.get('model');
     if(model!==null&&(model!=='program-instance-v1'||source!=='application'||unit!=='seconds'))
       return json({code:'INVALID_APPLICATION_MODEL'},400);
+    if(source==='web'&&unit==='seconds'&&url.searchParams.get('view')==='display'){
+      const owned=await env.DB.prepare('SELECT id FROM profiles WHERE id=? AND account_id=?').bind(childId,accountId).first();
+      if(!owned)return json({code:'CHILD_NOT_FOUND'},404);
+      const from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'';
+      const web=await readComputerWebStatisticsSeconds(env,accountId,childId,from,to,url.searchParams.get('deviceId')||undefined);
+      if(!web.complete)return json({code:'WEB_STATISTICS_UNAVAILABLE'},503);
+      return json({...web.targets,fromDate:from,toDate:to,revision:web.revision,complete:true});
+    }
     if(source&&unit==='seconds'&&source!=='application')return json({code:'INVALID_SOURCE'},400);
     if(source)return json(await readIndependentUsage(env,accountId,childId,url.searchParams.get('from')||'',url.searchParams.get('to')||'',source,unit==='seconds',model==='program-instance-v1'));
     const expected=url.searchParams.get('revision');
@@ -25,7 +33,7 @@ export async function handleComputerUsage(request:Request,env:ComputerUsageEnv,c
     const revisionPattern=unit==='seconds'?/^computer-v2:[a-f0-9]{64}$/:/^computer-v1:[a-f0-9]{64}$/;
     if(expected&&!revisionPattern.test(expected)||product&&detail!=='timeline')return json({code:'INVALID_CURSOR'},400);
     if(unit==='seconds'){
-      const snapshot=await readComputerUsageStatisticsSummarySeconds(env,accountId,childId,url.searchParams.get('from')||'',url.searchParams.get('to')||'');
+      const snapshot=await readComputerUsageStatisticsSummarySeconds(env,accountId,childId,url.searchParams.get('from')||'',url.searchParams.get('to')||'',url.searchParams.get('view')==='display');
       if(expected&&expected!==snapshot.revision)return json({code:'COMPUTER_USAGE_VERSION_CHANGED'},409);
       if(detail!=='summary'||offset!==0)return json({code:'COMPUTER_USAGE_DETAIL_NOT_READY'},503);
       return json(snapshot);

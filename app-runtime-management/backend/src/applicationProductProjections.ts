@@ -3,7 +3,7 @@ import {readNativeApplicationStatisticsRangeSeconds} from './applicationStatisti
 /** 两套云端页面共用；累计已物化来源，不在读取时识别或重算实例并集。 */
 export async function readApplicationIdentityUsage(db:D1Database,account:string,child:string,fromMs:number,toMs:number,
   filters:{machineId?:string;localUserId?:string;platform?:string}={}) {
-  const fixed=await readNativeApplicationStatisticsRangeSeconds(db,account,child,fromMs,toMs,{...filters,fixedIdentityOnly:true});
+  const fixed=await readNativeApplicationStatisticsRangeSeconds(db,account,child,fromMs,toMs,{...filters,fixedIdentityOnly:true,display:true});
   const reasons=[...new Set(fixed.days.flatMap(day=>day.reasonCodes))].sort();
   const date=(ms:number)=>new Date(ms+28800000).toISOString().slice(0,10);
   return {model:'program-instance-v1' as const,source:'application' as const,childId:child,

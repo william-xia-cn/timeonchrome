@@ -30,23 +30,30 @@ const app={key:'app:opaque',computerKey:'opaque-computer',computerName:'电脑',
 const fullPolicy=JSON.parse(JSON.stringify(loader()('app-runtime-management/contracts/shared-access.ts').projectSharedAccessPolicyV2(
  {timeQuota:{daily:{friday:{studyMinutes:60,compositeMinutes:30,restMinutes:60}}}},7,0)));
 function fixture({owned=true,appFailure=false,webFailure=false,sharedStateFailure=false,policyChanges=false,policyContentChanges=false,failedDate,legacy=false,appError='private runtime failure',publicStats=[],webDevices=[{id:'browser',device_name:'浏览器设备'}]}={}){
-let reads=0,heads=1,appReads=0;const store=new Map();
+let reads=0,heads=1,appReads=0;const queries=[];const store=new Map();
 let policyReads=0;
 const account={profileId:'child',deviceId:'browser',date,revision:1,statsHash:'hash',generatedAt:start+4000,committedAt:start+5000,complete:true,lossCount:0,rows:authorityRows};
 const db={
-  prepare(sql){return {bind(...params){return {
-    async first(){if(sql.includes('FROM profiles'))return owned?{id:'child'}:null;if(sql.includes('SELECT manifest_id'))return legacy||webDevices.find(device=>device.id===params[1])?.empty?null:{manifest_id:'m'+heads+'|'+params[2]+'|'+params[1]};return {count:1,lastChange:heads};},
-    async all(){if(sql.includes('SELECT device_id,date'))return {results:[{device_id:'browser',date,manifest_id:'m'+heads}]};if(sql.includes('FROM devices'))return {results:webDevices};if(sql.includes('FROM target_stats_v1'))return {results:webDevices.find(device=>device.id===params[1])?.empty?[]:[{date,channel:'active',mode:'study',target_classification_at_time:'study',duration_seconds:5134,last_seen_at:start+5134000}]};if(sql.includes('FROM usage_segments_v1')){reads++;return {results:[{id:'private-segment',start_ms:start+1000,end_ms:start+4000,duration_seconds:3,domain:'learning.example',target_classification_at_time:'study'}]};}return {results:[]};}
+  prepare(sql){queries.push(sql);return {bind(...params){return {
+    async first(){if(sql.includes('FROM effective_web_clock_v1'))return heads;if(sql.includes('FROM profiles'))return owned?{id:'child'}:null;if(sql.includes('SELECT manifest_id'))return legacy||webDevices.find(device=>device.id===params[1])?.empty?null:{manifest_id:'m'+heads+'|'+params[2]+'|'+params[1]};return {count:1,lastChange:heads};},
+    async all(){
+      if(sql.includes('ORDER BY device_id,date LIMIT 701'))return {results:legacy?[]:webDevices.filter(d=>!d.empty)
+        .map(d=>({device_id:d.id,date,manifest_id:'m'+heads+'|'+date+'|'+d.id}))};
+      if(sql.includes('SELECT device_id,date'))return {results:[{device_id:'browser',date,manifest_id:'m'+heads}]};if(sql.includes('FROM devices'))return {results:webDevices};if(sql.includes('FROM target_stats_v1'))return {results:webDevices.find(device=>device.id===params[1])?.empty?[]:[{date,channel:'active',mode:'study',target_classification_at_time:'study',duration_seconds:5134,last_seen_at:start+5134000}]};if(sql.includes('FROM usage_segments_v1')){reads++;return {results:[{id:'private-segment',start_ms:start+1000,end_ms:start+4000,duration_seconds:3,domain:'learning.example',target_classification_at_time:'study'}]};}return {results:[]};}
   };}};},withSession(){return db;}
 };
 const load=loader({'./profileAccountsV2':{readManifestAccountV2:async(_db,manifest)=>{const device=webDevices.find(row=>row.id===manifest.split('|')[2]);if(webFailure||device?.failed||manifest.split('|')[1]===failedDate)throw Error('private DB detail');return {...account,date:manifest.split('|')[1]||date,deviceId:device?.id||'browser',revision:heads,complete:device?.complete??true,lossCount:device?.lossCount??0,rows:device?.zero?[]:authorityRows};}},
 './compositePageCorrections':{readCompositeCorrections:async()=>({revision:'c1',items:[]}),projectCompositeDailyRows:current=>current.rows.filter(row=>row.kind==='daily_target')},
-'./effectiveWebUsage':{projectWeb:async()=>({revision:heads,corrections:[],affected:new Map(),missing:[]})},
+'./effectiveWebUsage':{effectiveStatsRows:(rows,days,kind)=>publicStats.length?
+  publicStats.map(row=>({...row,...(kind==='hourly_target'?{hour:0}:{})})):
+  [...days.keys()].flatMap(day=>day.rows.filter(row=>row.kind===kind).map(row=>({date:day.date,channel:row.channel,
+    duration_seconds:row.durationSeconds,quota_bucket:row.quotaBucket,target_key:row.targetKey,hour:0}))),
+  projectWeb:async()=>({revision:heads,corrections:[],affected:new Map(),missing:[]})},
 './usageAccountingCorrections':{listUsageAccountingCorrections:async()=>[],applyCorrectionsToV1StatsRows:rows=>rows},
 '../db/middleware':{generateToken:async()=> 'test-internal',verifyAccountToken:async request=>request.headers.get('authorization')==='Bearer fixture'?'family':null,json:(body,status=200)=>Response.json(body,{status})},'../routes/stats':{statsRouter:{handle:async request=>Response.json({stats:new URL(request.url).pathname.includes('hourly')?publicStats.map(row=>({...row,hour:0})):publicStats})}},
 '../routes/profiles':{readSharedAccessPolicyV2ForChild:async(_db,accountId,childId)=>accountId==='current-account'&&childId==='current-child'?structuredClone(fullPolicy):null}});
 
-return {load,env:{DB:db,CONFIG_CACHE:{get:async key=>store.has(key)?JSON.parse(store.get(key)):null,put:async(key,value)=>store.set(key,value)},RUNTIME_COMPUTER_USAGE:{applicationEvidenceRevision:async()=>{if(appFailure)throw Error(appError);return 'a1';},readApplicationEvidence:async()=>{appReads++;if(appFailure)throw Error(appError);return [app];}}},store,reads:()=>reads,appReads:()=>appReads,change(){heads++;}};
+return {load,queries,env:{DB:db,CONFIG_CACHE:{get:async key=>store.has(key)?JSON.parse(store.get(key)):null,put:async(key,value)=>store.set(key,value)},RUNTIME_COMPUTER_USAGE:{applicationEvidenceRevision:async()=>{if(appFailure)throw Error(appError);return 'a1';},readApplicationEvidence:async()=>{appReads++;if(appFailure)throw Error(appError);return [app];}}},store,reads:()=>reads,appReads:()=>appReads,change(){heads++;}};
 }
 (async()=>{
 let f=fixture(),service=f.load('workers/src/services/computerUsage.ts');
@@ -56,6 +63,8 @@ secondsFixture.env.RUNTIME_COMPUTER_USAGE.getApplicationIdentityUsage=async(acco
   secondsCalls++;
   assert.equal(accountId,'family');assert.equal(childId,'child');assert.equal(from,date);assert.equal(to,date);
   return {model:'program-instance-v1',childId,revision:'identity-product-r1',source:'application',durationUnit:'seconds',fromDate:from,toDate:to,complete:true,totalDuration:15,availableTotalDuration:15,
+    days:[{date,complete:true,totalDuration:15,display:{revision:'day1',applications:[],applicationUsage:{
+      nonSpecialTotal:10,nonSpecialCategories:{study:10},specialTotal:5,complete:true,reasonCodes:[]}}}],
     categories:[{classification:'study',duration:10},{classification:'other',duration:10}],
     applicationUsage:{nonSpecialTotal:10,nonSpecialCategories:{study:10},specialTotal:5,complete:true,reasonCodes:[]},statistics:{revision:'native-seconds-r1'}};
 };
@@ -66,6 +75,9 @@ const sourceSeconds=await secondsService.readComputerWebStatisticsSeconds(second
 assert.equal(sourceSeconds.totalDuration,3,'web source uses authoritative seconds once');
 assert.equal(secondsFixture.reads(),0,'summary does not load web raw intervals');
 const combinedSeconds=await secondsService.readComputerUsageStatisticsSummarySeconds(secondsFixture.env,'family','child',date,date);
+assert.equal(combinedSeconds.daily[date].totals.computer,13);
+assert.equal(combinedSeconds.webDisplay.source,'web');
+assert.equal(combinedSeconds.webDisplay.daily,undefined,'Runtime receives no raw target keys');
 assert.equal(combinedSeconds.totals.computer,13);assert.equal(combinedSeconds.totals.specialIncluded,5);
 assert.deepEqual(JSON.parse(JSON.stringify(combinedSeconds.displayBuckets)),{values:{study:13,composite:0,rest:0,other:0},complete:true});
 assert.equal(combinedSeconds.applicationSnapshot.totalDuration,combinedSeconds.totals.application);
@@ -110,19 +122,32 @@ for(const failure of [{complete:false},{lossCount:1},{failed:true}]){
   const partial=await failedService.readComputerWebStatisticsSeconds(failedFixture.env,'family','child',date,date);
   assert.equal(partial.complete,false);assert.equal(partial.totalDuration,null);assert.equal(partial.availableTotalDuration,failure.failed?3:6);
 }
-const readFailureFixture=fixture({webDevices:[{id:'browser',device_name:'已上传来源'},...emptyRegistrations]});
-const prepareBeforeFailure=readFailureFixture.env.DB.prepare;
-readFailureFixture.env.DB.prepare=sql=>{const statement=prepareBeforeFailure(sql);return {bind(...params){
-  const bound=statement.bind(...params);
-  if(sql.includes('FROM target_stats_v1')&&params[1]==='old-windows')return {...bound,all:async()=>{throw Error('query failure');}};
-  return bound;
-}};};
-const readFailure=await readFailureFixture.load('workers/src/services/computerUsage.ts').readComputerWebStatisticsSeconds(readFailureFixture.env,'family','child',date,date);
-assert.equal(readFailure.complete,false);assert.equal(readFailure.availableTotalDuration,3,'a failed read is not treated as an empty registration');
+const indexFixture=fixture({webDevices:[{id:'browser'},...emptyRegistrations]});
+const indexService=indexFixture.load('workers/src/services/computerUsage.ts');
+await indexService.readComputerWebStatisticsSeconds(indexFixture.env,'family','child',date,'2026-10-07');
+assert.equal(indexFixture.queries.filter(q=>q.includes('FROM device_account_heads_v2')).length,2);
+assert.equal(indexFixture.queries.some(q=>/FROM (target_stats_v1|stats_v1)/.test(q)),false);
+const original=indexFixture.env.DB.prepare;
+indexFixture.env.DB.prepare=sql=>{
+  if(sql.includes('FROM device_account_heads_v2'))throw Error('query failure');
+  return original(sql);
+};
+await assert.rejects(indexService.readComputerWebStatisticsSeconds(indexFixture.env,'family','child',date,date),/query failure/);
+const changing=fixture(),prepare=changing.env.DB.prepare;let calls=0;
+changing.env.DB.prepare=sql=>{
+  if(sql.includes('FROM device_account_heads_v2')&&++calls===2)changing.change();
+  return prepare(sql);
+};
+await assert.rejects(indexService.readComputerWebStatisticsSeconds(changing.env,'family','child',date,date),/VERSION_CHANGED/);
 const unboundFixture=fixture({webDevices:[{id:'browser',device_name:'有历史统计的解绑来源',status:'unbound'}]}),unboundService=unboundFixture.load('workers/src/services/computerUsage.ts');
 assert.equal((await unboundService.readComputerWebStatisticsSeconds(unboundFixture.env,'family','child',date,date)).totalDuration,3,'unbinding never removes recorded historical usage');
 const route=secondsFixture.load('workers/src/routes/computerUsage.ts').handleComputerUsage;
 const requestSeconds=(extra={},authorized=true)=>new Request('https://fixture/computer-usage?'+new URLSearchParams({from:date,to:date,durationUnit:'seconds',...extra}),{headers:authorized?{authorization:'Bearer fixture'}:{}});
+const displayWeb=await route(requestSeconds({source:'web',view:'display'}),secondsFixture.env,'child');
+assert.equal(displayWeb.status,200);
+const targets=await displayWeb.json();
+assert.equal(targets.daily[0].duration_seconds,3);assert.equal(targets.hourly[0].duration_seconds,3);
+assert.equal((await route(requestSeconds({source:'web',view:'display',deviceId:'other'}),secondsFixture.env,'child')).status,404);
 const publicSecondsResponse=await route(requestSeconds(),secondsFixture.env,'child');
 assert.equal(publicSecondsResponse.status,200);
 const publicSeconds=await publicSecondsResponse.json();
@@ -211,7 +236,9 @@ webMissingFixture.env.RUNTIME_COMPUTER_USAGE.getApplicationIdentityUsage=async()
 const webMissing=await webMissingService.readComputerUsageStatisticsSummarySeconds(webMissingFixture.env,'family','child',date,date);
 assert.equal(webMissing.totals.web,null);assert.equal(webMissing.totals.application,5);assert.equal(webMissing.totals.computer,5);
 const legacySecondsFixture=fixture({legacy:true}),legacySecondsService=legacySecondsFixture.load('workers/src/services/computerUsage.ts');
-assert.equal((await legacySecondsService.readComputerWebStatisticsSeconds(legacySecondsFixture.env,'family','child',date,date)).totalDuration,5134);
+assert.equal((await legacySecondsService.readComputerWebStatisticsSeconds(legacySecondsFixture.env,'family','child',date,date)).totalDuration,0);
+assert.equal(legacySecondsFixture.queries.some(q=>q.includes('FROM target_stats_v1')||q.includes('FROM stats_v1')),false,
+  'only current publications contribute to the display');
 assert.equal(legacySecondsFixture.reads(),0,'legacy statistics also avoid raw intervals');
 const deniedSecondsFixture=fixture({owned:false}),deniedSecondsService=deniedSecondsFixture.load('workers/src/services/computerUsage.ts');
 await assert.rejects(()=>deniedSecondsService.readComputerUsageStatisticsSummarySeconds(deniedSecondsFixture.env,'foreign','child',date,date),/CHILD_NOT_FOUND/);

@@ -98,9 +98,10 @@ async function commitRequest(f:Awaited<ReturnType<typeof fixture>>,id:string){
 }
 it('current page display and RPC preserve fixed statistics without old identity projection queries',async()=>{
   const f=await fixture('windows',{accountId:'rpc-account',child:'rpc-child'});
+  let rangeReads=0;
   const forbidden=/runtime_(application_product_projections|native_application_projections|program_instances|program_observations)/;
   const database=new Proxy(env.RUNTIME_DB,{get(target,property){
-    if(property==='prepare')return(sql:string)=>{if(forbidden.test(sql))throw Error('OLD_PROJECTION_FORBIDDEN');return target.prepare(sql);};
+    if(property==='prepare')return(sql:string)=>{if(sql.includes('SELECT p.date,p.manifest_id'))rangeReads++;if(forbidden.test(sql))throw Error('OLD_PROJECTION_FORBIDDEN');return target.prepare(sql);};
     const value=Reflect.get(target,property);return typeof value==='function'?value.bind(target):value;
   }});
   expect(await readApplicationIdentityUsage(database,f.machine.accountId,f.child,start,start+DAY))
@@ -111,6 +112,13 @@ it('current page display and RPC preserve fixed statistics without old identity 
   const rpc=new RuntimeComputerUsageService({} as ExecutionContext,{...env,RUNTIME_DB:database});
   const snapshot=await rpc.getApplicationIdentityUsage(f.machine.accountId,f.child,'2026-09-27','2026-09-27');
   expect(snapshot).toMatchObject({totalDuration:51,applications:[{displayName:'当前名称',duration:51}],instances:[]});
+  rangeReads=0;
+  const week=await readApplicationIdentityUsage(database,f.machine.accountId,f.child,start-6*DAY,start+DAY);
+  expect(rangeReads).toBe(1);
+  expect(week.days).toHaveLength(7);
+  expect(week.totalDuration).toBe(snapshot.totalDuration);
+  expect(week.days[6].display).toMatchObject({applications:snapshot.applications,applicationUsage:snapshot.applicationUsage});
+  expect(week.days[0].totalDuration).toBe(0);
   const token='test-browser-session-'+crypto.randomUUID().replaceAll('-','');
   await env.RUNTIME_DB.prepare(`INSERT INTO runtime_browser_sessions_v1
     (token_hash,account_id,children_json,created_at_ms,expires_at_ms,last_used_at_ms) VALUES(?1,?2,?3,?4,?5,?4)`)
