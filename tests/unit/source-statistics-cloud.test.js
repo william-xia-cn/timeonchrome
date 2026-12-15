@@ -90,6 +90,29 @@ function load(file,deps={}){
  // 新桶路径复用原账户快照和原配额读取器；不读取新来源head，不另建统计。
  const quotaModel=await import('../../extension/core/quota-read-model-v2.js');
  const calendar=await import('../../extension/core/profile-account-v2.js');
+ // P0 两日网页对照。真实 Guardian 绑定和配额读取器，仅隔离档案归属、门禁与快照存储。
+ const webQuery={...query,scope:'all',fromDate:'2026-12-14',toDate:'2026-12-15'};
+ const webNow=Date.parse('2026-12-16T04:31:00+08:00');
+ const webReader=load('workers/src/services/sourceStatistics.ts',{
+  './effectiveGate':effectiveGate,
+  '@timeonchrome/app-runtime-contracts/source-statistics':contract,
+  '../../../extension/core/quota-read-model-v2.js':quotaModel,
+  '../../../extension/core/profile-account-v2.js':calendar,
+  './profileAccountSnapshotsV2':{
+   createOrReuseProfileAccountSnapshotV2:async()=>({id:'p0-week',page_count:1}),
+   readProfileAccountSnapshotPageV2:async()=>({snapshotId:'p0-week',asOf:webNow,completeness:{complete:true,inventoryAvailable:true},
+    deviceAccounts:[375,12511].map((n,i)=>({deviceId:'synthetic',date:i?webQuery.toDate:webQuery.fromDate,complete:true,
+     quotaProjection:{activeSeconds:n,byQuotaBucket:[{quotaBucket:'rest',durationSeconds:n}],byDomain:[]}}))})
+  }
+ });
+ const p0=load('workers/src/services/computerUsage.ts',{
+  'cloudflare:workers':{WorkerEntrypoint:class{constructor(_ctx,env){this.env=env;}}},
+  '@timeonchrome/app-runtime-contracts/source-statistics':contract,
+  './sourceStatistics':{...webReader,readWebQuotaBuckets:(env,child,q)=>webReader.readWebQuotaBuckets(env,child,q,undefined,webNow)}
+ });
+ const webRaw=await(await new p0.ComputerUsageService({},bindingEnv).fetch(bindingRequest(webQuery))).text();
+ assert.deepEqual(JSON.parse(webRaw).days.map(d=>[d.bucketsSeconds.rest,d.complete,d.settledThroughMs]),[[375,true,null],[12511,true,null]]);
+ if(process.env.TIMEWHERE_P0_VECTORS==='1')console.log('P0-WEB-ALL '+webRaw);
  const period=calendar.getBeijingWeekPeriod(date);
  const accounts=[['self',600],['peer',400]].map(([deviceId,n])=>({deviceId,date,complete:true,
    quotaProjection:{activeSeconds:n,byQuotaBucket:[{quotaBucket:'study',durationSeconds:n}],byDomain:[]}}));

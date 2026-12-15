@@ -1,5 +1,15 @@
 # TASK_BOARD
 
+## 2026-12-16 P0 应用周额度两项单独批准（standard-cloud，隔离验证）
+
+- P0-1 核对机器 source-statistics 的 application/all 能在无整周改类时返回已发布的完整应用日桶。沿用作用域、修订、截止、确认及缺证保护，不伪造 correction，不将本机或 other 重复叠加。
+- P0-1 追加验证机器读取前后 ACK 有效修订与版本一致性、保护未协商旧端。通过 tests/unit/source-statistics-cloud.test.js 调用 Guardian 实际绑定与网页读取器，隔离快照输入，对照 375 + 12511 秒。
+- P0-2 修正 Runtime 休息额度漏掉非特殊 blocked。每来源每日先证明与 restrictedEntertainment 的并集再汇总，证据不足保留可证贡献并标待核。有效投影按原特殊身份和最新有效决定逐组去重。原账、展示分类、配置、发布及激活条件不变。
+- 最小验证限 backend 真实机器路由、隔离 D1、有效投影与统计来源回归和类型检查。对照 269/233 到 269/246 的 28655→28805 秒、特殊排除、重复读、缺证与身份隔离。不做 CI、生产 smoke、安装部署或真实上传。
+- 本地验证通过。Runtime 两组共 72 项，补充读中换修订并重新 ACK、换版删除登记、跨小时与不可信基线后来源组 25 项再通过，backend typecheck 与 Guardian 对照通过。两日应用 23219 + 5436→5586，网页另计 375 + 12511，网页截止为 null。身份、小时分布与非对账项均为合成，不作为生产余额证据。
+- 机器 all 读取复核已有采用记录和云端时钟。新端应复用有效用量 GET 的 X-Effective-Consumer 与 X-Effective-Version 两头，才能在登记被删除时拒绝降级。无登记且无协商头的旧端保留已有读取，不把兼容读当作新端限制凭据。无新 JSON 字段。
+- 重放时在 app-runtime-management/backend 运行 `npx --no-install vitest run test/source-statistics.test.ts test/effective-application.test.ts --reporter=verbose --silent=false`，取 P0-APPLICATION-ALL-r233、r246、partial 后的原文。在仓库根运行 `$env:TIMEWHERE_P0_VECTORS='1'; node tests/unit/source-statistics-cloud.test.js`，取 P0-WEB-ALL 后的原文。
+
 ## 2026-12-16 Guardian V2 能力登记缺版本覆盖（standard-cloud，本地隔离）
 
 Scope-Exception: tests/unit/device-account-v2-worker.test.js | 仅 Guardian V2 能力登记的已有路由夹具、内存 SQLite 和撤销触发器回归

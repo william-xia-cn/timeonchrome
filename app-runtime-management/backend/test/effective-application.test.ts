@@ -97,6 +97,19 @@ async function fixture(activeWeek=true,priorActive=true){
   return {get,request,save,publish,read,scope,accountId,child,token};
 }
 
+it('P0 有效投影中未改类的禁止与改成受限的重叠成员仅入休息一次，特殊独占时段不入桶',async()=>{
+  const {manifest,rows}=await basis('synthetic',date,1,true,'blocked');
+  const rules=[{native_id:'app-b',classification:'restrictedEntertainment',version:2,at_ms:now}];
+  const special=new Set(['app-c']);
+  const request=projectApplication(manifest,rows,rules,undefined,special)!.request!;
+  const result=projectApplication(manifest,rows,rules,{...request,schemaVersion:1,complete:true,reasonCodes:[],groups:mixed},special)!;
+  expect(result.day).toMatchObject({complete:true,totalSeconds:80,specialSeconds:20,buckets:{rest:60,other:0}});
+  expect(result.usage?.nonSpecialCategories.restrictedEntertainment).toBe(60);
+  const changed=projectApplication(manifest,rows,[...rules,{...rules[0],native_id:'app-a',classification:'study',version:3}],
+    {...request,schemaVersion:1,complete:true,reasonCodes:[],groups:mixed},special)!;
+  expect(changed.day.buckets).toMatchObject({study:60,rest:30,other:0});
+});
+
 it('拉黑时间落在小时内，全部时长归休息且不要求退出回执',async()=>{
   const {manifest,rows}=await basis('synthetic',date,1,false,'blocked');
   const original=structuredClone({manifest,rows});

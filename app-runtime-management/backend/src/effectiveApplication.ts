@@ -74,7 +74,9 @@ export function projectApplication(manifest:UsageAccountManifestV2,rows:Row[],ru
       const daily=subjects.get(keyed(null,id))?.classifications;
       if(labels?.length!==1||daily?.length!==1||daily[0]!==labels[0])return unavailable('ORIGINAL_CLASSIFICATION_UNKNOWN');
       const old=original(labels[0]);if(!old)return unavailable('ORIGINAL_BUCKET_UNKNOWN');
-      const next=rule?resolveEffectiveBucket((rule.classification==='restrictedEntertainment'?'restricted':rule.classification) as Decision,false):old;
+      // 变更记录仍以原账桶为起点。未改类的禁止成员也与受限娱乐进入同一休息集合。
+      const next=rule?resolveEffectiveBucket((rule.classification==='restrictedEntertainment'?'restricted':rule.classification) as Decision,false)
+        :labels[0]==='blocked'?'rest':old;
       if(!next)return unavailable('ORIGINAL_BUCKET_UNKNOWN');
       const label=rule?.classification??labels[0];
       oldLabels.add(labels[0]);newLabels.add(label);

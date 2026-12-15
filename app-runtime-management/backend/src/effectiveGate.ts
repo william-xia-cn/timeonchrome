@@ -186,6 +186,31 @@ export async function appQuotaGuard(env:Env,account:string,child:string,now:numb
     throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','跨端统计待核。');
 }
 
+// 机器 all 读取前后复核同一份采用记录。旧端没有协商头和登记行时仍走原门禁。
+// 不延长 adopted，不能把缺记录、过期或换修订的已协商客户端降级为旧端。
+export async function quotaAdoption(db:D1Database,m:Machine,user:string,assignment:number,child:string,request:Request,now:number){
+  const consumer=request.headers.get('X-Effective-Consumer'),version=request.headers.get('X-Effective-Version');
+  const week=beijingWeek(now);
+  const row=await db.prepare(`SELECT c.machine AS registered,c.adopted,c.client_version,c.revision,
+    COALESCE(k.revision,0) AS current_revision,
+    c.assignment=?3 AND c.child=?4 AND c.week=?5 AND c.client_version=m.service_version
+      AND c.adopted<=?6 AND c.adopted>?6-300000 AS valid
+    FROM runtime_machines_v2 m JOIN runtime_user_assignments_v2 a ON a.machine_id=m.id
+    LEFT JOIN effective_app_client_v1 c ON c.machine=m.id AND c.local_user=a.local_user_id
+    LEFT JOIN effective_app_clock_v1 k ON k.account=m.account_id AND k.child=a.child_id
+    WHERE m.id=?1 AND m.account_id=?7 AND m.token_hash=?8 AND m.revoked_at_ms IS NULL
+      AND a.local_user_id=?2 AND a.assignment_version=?3 AND a.child_id=?4 AND a.protected=1 AND a.effective_at_ms<=?6
+      AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=m.id AND n.local_user_id=?2 AND n.assignment_version>?3)
+      AND NOT EXISTS(SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=?7 AND child=?4 AND week=?5)`)
+    .bind(m.machineId,user,assignment,child,week,now,m.accountId,m.tokenHash)
+    .first<{registered:string|null;adopted:number;client_version:string;revision:number;current_revision:number;valid:number}>();
+  const negotiated=consumer!==null||version!==null;
+  if(row&&!row.registered&&!negotiated)return null;
+  if(!row?.valid||row.revision!==row.current_revision||negotiated&&(consumer!==capability||version!==row.client_version))
+    throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','当前应用修订待确认。');
+  return JSON.stringify([row.client_version,row.revision,row.adopted]);
+}
+
 export async function appOffer(env:Env,m:Machine,child:string,user:string,assignment:number,revision:number,request:Request,now:number){
   const version=request.headers.get('X-Effective-Version'),week=beijingWeek(now);
   if(request.headers.get('X-Effective-Consumer')!==capability||!version||!/^\d+(\.\d+){2,3}$/.test(version))return 'pending';
