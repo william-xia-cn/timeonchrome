@@ -33,18 +33,23 @@ async function seedPublished(f:Awaited<ReturnType<typeof fixture>>,local:string,
     await createUsageAccountV2({...base,schemaVersion:2,durationUnit:'seconds',childId:f.child,
       ...(options.usage==='missing'?{}:{applicationUsage:{nonSpecialTotal:special?0:total,nonSpecialCategories:special?{}:{study:total},
         specialTotal:special?total:0,complete:options.usage!=='partial',reasonCodes:options.usage==='partial'?['NATIVE_LEGACY_SELECTION_UNAVAILABLE']:[]}})},rows);
+  return storePublished(f,local,snapshot,date,revision,options.assignmentVersion??1,now);
+}
+async function storePublished(f:Awaited<ReturnType<typeof fixture>>,local:string,
+  snapshot:Awaited<ReturnType<typeof createUsageAccount | typeof createUsageAccountV2>>,
+  date:string,revision:number,assignment:number,now:number){
   const id=crypto.randomUUID();
   await env.RUNTIME_DB.prepare(`INSERT INTO runtime_application_account_manifests_v1
     (id,machine_id,local_user_id,assignment_version,account_id,child_id,date,revision,manifest_hash,manifest_json,state,created_at_ms,received_at_ms)
     VALUES(?1,?2,?3,?11,?4,?5,?6,?7,?8,?9,'received',?10,?10)`)
-    .bind(id,f.machine,local,f.account,f.child,date,revision,snapshot.manifest.manifestHash,JSON.stringify(snapshot.manifest),now,options.assignmentVersion??1).run();
+    .bind(id,f.machine,local,f.account,f.child,date,revision,snapshot.manifest.manifestHash,JSON.stringify(snapshot.manifest),now,assignment).run();
   for(const c of snapshot.chunks)await env.RUNTIME_DB.prepare(`INSERT INTO runtime_application_account_chunks_v1
     (manifest_id,chunk_index,chunk_hash,rows_json) VALUES(?1,?2,?3,?4)`).bind(id,c.chunkIndex,c.chunkHash,JSON.stringify(c.rows)).run();
   await env.RUNTIME_DB.prepare(`INSERT INTO runtime_application_account_publications_v1
     (machine_id,local_user_id,assignment_version,account_id,child_id,date,revision,manifest_id,source_revision,published_at_ms)
     VALUES(?1,?2,?10,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(machine_id,local_user_id,assignment_version,date)
     DO UPDATE SET revision=excluded.revision,manifest_id=excluded.manifest_id,source_revision=excluded.source_revision`)
-    .bind(f.machine,local,f.account,f.child,date,revision,id,snapshot.manifest.manifestHash,now,options.assignmentVersion??1).run();
+    .bind(f.machine,local,f.account,f.child,date,revision,id,snapshot.manifest.manifestHash,now,assignment).run();
   return id;
 }
 // 机器路由测试使用固定北京时间和临时生成的家庭。只允许当前夹具的只读查询。
@@ -58,6 +63,135 @@ function machineEnv(f:Awaited<ReturnType<typeof fixture>>,readWeb?:(request:Requ
   }} as typeof env.GUARDIAN_COMPUTER_USAGE;
   return {...env,GUARDIAN_COMPUTER_USAGE:guardian};
 }
+
+// 使用与生产相同的清单、分块和日发布指针。小时分布与身份合成，逐日分类及截止采用脱敏对账向量。
+it('P0 application/all legacy 两日禁止与受限并集只计一次，替换修订不叠加',async()=>{
+  const f=await fixture({account:'p0-synthetic',child:'child'}),monday='2026-12-14',tuesday='2026-12-15';
+  const clock=Date.parse('2026-12-16T04:31:00+08:00');
+  const guardian={fetch:async(request:Request)=>{
+    expect(new URL(request.url).pathname).toBe('/effectiveGate');
+    expect(await request.json()).toMatchObject({accountId:f.account,childId:f.child});
+    return Response.json({week:monday,active:false,ready:false});
+  }} as typeof env.GUARDIAN_COMPUTER_USAGE;
+  const service='2.6.75.0',capability='effective-usage-1.60.1';
+  await env.RUNTIME_DB.prepare('UPDATE runtime_machines_v2 SET service_version=? WHERE id=?').bind(service,f.machine).run();
+  const headers={authorization:'Bearer '+f.token,'content-type':'application/json',
+    'X-Effective-Consumer':capability,'X-Effective-Version':service};
+  const adopt=async()=>{
+    const call=async(body?:unknown)=>routeV2(new Request('https://test/v2/machines/effective-usage'+
+      (body?'-ack':'')+'/v1?localUserId='+user+'&assignmentVersion=1'+(body?'':'&weekStart='+monday),{
+      method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined}),{...env,GUARDIAN_COMPUTER_USAGE:guardian},clock);
+    const res=(await call())!,challenge=res.headers.get('X-Effective-Offer');
+    const week=await res.json() as {revision:number;days:unknown[]};
+    expect(week.days).toEqual([]);
+    expect(challenge).toMatch(/^[0-9a-f-]{36}$/);
+    const ack=await call({version:service,capability,challenge,revision:week.revision,weekStart:monday});
+    expect(await ack!.json()).toMatchObject({state:'legacy',revision:week.revision});
+  };
+  const read=async(scope='all',version=1,client:Record<string,string>=headers,at=clock)=>{
+    const res=await routeV2(new Request(`https://test/v2/machines/source-statistics?localUserId=${user}&assignmentVersion=${version}`,{
+      method:'POST',headers:client,
+      body:JSON.stringify({...bucketsQuery,scope,fromDate:monday,toDate:tuesday})}),{...env,GUARDIAN_COMPUTER_USAGE:guardian},at);
+    expect(res!.status).toBe(200);
+    expect(res!.headers.get('X-Application-Quota-Source-State')).toBe('available');
+    return res!.text();
+  };
+  const publish=async(revision:number,restrictedEntertainment:number,blocked:number,specialTotal:number,cutoff:string)=>{
+    const d=revision===269?monday:tuesday,settledThroughMs=Date.parse(cutoff+'+08:00');
+    const nonSpecialCategories={restrictedEntertainment,blocked,study:revision===269?632:8031,
+      other:revision===269?942:revision===233?1328:1330,unclassified:revision===269?0:50};
+    const nonSpecialTotal=Object.values(nonSpecialCategories).reduce((n,v)=>n+v,0),rows:UsageAccountRowV2[]=[];
+    const hours=Array<number>(24).fill(0);
+    let hour=0;
+    for(const [label,seconds] of Object.entries({...nonSpecialCategories,other:nonSpecialCategories.other+specialTotal})){
+      const add=(hour:number|null,duration:number)=>{
+        rows.push({kind:'category',hour,duration,category:label,subjectKey:null,displayName:null},
+          {kind:'subject',hour,duration,category:null,subjectKey:label,displayName:label,classifications:[label]});
+      };
+      if(!seconds)continue;
+      add(null,seconds);
+      for(let remaining=seconds;remaining>0;remaining-=3600){
+        hours[hour]=Math.min(remaining,3600);add(hour,hours[hour]);hour++;
+      }
+    }
+    const total=(hour:number|null,duration:number)=>rows.push({kind:'total',hour,duration,category:null,subjectKey:null,displayName:null});
+    total(null,nonSpecialTotal+specialTotal);hours.forEach((s,h)=>total(h,s));
+    const snapshot=await createUsageAccountV2({schemaVersion:2,sourceKind:'application',timezone:'Asia/Shanghai',date:d,revision,
+      childId:f.child,generatedAtMs:settledThroughMs,settledThroughMs,algorithmVersion:APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,
+      policyVersions:[1],associationVersion:null,correctionVersion:0,rawFactCount:hour,rawFactHash:await sha256Hex(d+revision),
+      complete:true,reasonCodes:[],durationUnit:'seconds',applicationUsage:{nonSpecialTotal,nonSpecialCategories,
+        specialTotal,complete:true,reasonCodes:[]}},rows);
+    await storePublished(f,user,snapshot,d,revision,1,clock);
+    return settledThroughMs;
+  };
+  const first=await publish(269,9934,13285,13949,'2026-12-15T00:00:00');
+  const check=async(rev:number,rest:number,cutoff:number)=>{
+    if(rev===233)expect(JSON.parse(await read('all',1,{authorization:headers.authorization,'content-type':'application/json'})).days[0].complete).toBe(true);
+    await expect(read()).rejects.toMatchObject({status:409});
+    await adopt();
+    const raw=await read();
+    expect(await read()).toBe(raw);
+    const body=JSON.parse(raw);
+    const day=(date:string,rest:number,settledThroughMs:number)=>({date,bucketsSeconds:{rest,study:date===monday?632:8031,composite:date===monday?0:50},
+      complete:true,reasonCodes:[],settledThroughMs});
+    expect(body.days).toEqual([day(monday,23219,first),day(tuesday,rest,cutoff)]);
+    expect(body.days[0].bucketsSeconds.rest+body.days[1].bucketsSeconds.rest).toBe(rev===233?28655:28805);
+    console.log('P0-APPLICATION-ALL-r'+rev+' '+raw);
+  };
+  await check(233,5436,await publish(233,5421,15,20579,'2026-12-15T22:58:02.673'));
+  await check(246,5586,await publish(246,5571,15,22471,'2026-12-15T23:52:55.847'));
+  expect(JSON.parse(await read('other')).days.map((d:{bucketsSeconds:{rest:number}})=>d.bucketsSeconds.rest)).toEqual([0,0]);
+  await expect(read('all',2)).rejects.toMatchObject({status:403});
+  const unchanged=await readNativeApplicationStatisticsSeconds(env.RUNTIME_DB,f.account,f.child,tuesday);
+  expect(unchanged.applicationUsage).toMatchObject({nonSpecialCategories:{restrictedEntertainment:5571,blocked:15},specialTotal:22471});
+  expect(unchanged.references.map(r=>r.revision)).toEqual([246]);
+  await expect(read('all',1,headers,clock+300000)).rejects.toMatchObject({status:409});
+  await expect(read('all',1,{...headers,'X-Effective-Version':'2.6.74.0'})).rejects.toMatchObject({status:409});
+  // 同小时 60 秒娱乐和 50 秒禁止。仅此两类时并集可证为 100；多一类学习时只能证明至少 80。
+  for(const [revision,study] of [[247,0],[248,20],[249,20],[250,0]]){
+    const separate=revision===249,invalid=revision===250;
+    const rows:UsageAccountRowV2[]=[];
+    const pair=(category:string|null,duration:number)=>{
+      for(const hour of [null,separate&&category==='blocked'?1:0])
+        rows.push({kind:category?'category':'total',hour,category,subjectKey:null,displayName:null,
+          duration:separate&&category===null&&hour===0?60:duration});
+    };
+    pair(null,separate?110:100);pair('blocked',50);pair('restrictedEntertainment',60);if(study)pair('study',study);
+    for(let h=1;h<24;h++)rows.push({kind:'total',hour:h,category:null,subjectKey:null,displayName:null,duration:separate&&h===1?50:0});
+    const snapshot=await createUsageAccountV2({schemaVersion:2,sourceKind:'application',timezone:'Asia/Shanghai',date:tuesday,
+      revision,childId:f.child,generatedAtMs:clock,settledThroughMs:1797349975847,algorithmVersion:APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,
+      policyVersions:[1],associationVersion:null,correctionVersion:0,rawFactCount:3,rawFactHash:await sha256Hex(tuesday+revision),
+      complete:true,reasonCodes:[],durationUnit:'seconds',applicationUsage:{nonSpecialTotal:separate?110:invalid?90:100,nonSpecialCategories:{blocked:50,restrictedEntertainment:60,study},
+        specialTotal:0,complete:true,reasonCodes:[]}},rows);
+    await storePublished(f,user,snapshot,tuesday,revision,1,clock);
+    await adopt();
+    const raw=await read(),days=JSON.parse(raw).days;
+    expect(days[0]).toMatchObject({complete:true,bucketsSeconds:{rest:23219}});
+    expect(days[1]).toMatchObject({complete:!invalid&&(!study||separate),bucketsSeconds:{rest:invalid?60:separate?110:study?80:100}});
+    if(invalid||study&&!separate){
+      expect(days[1].reasonCodes).toEqual(expect.arrayContaining(['EFFECTIVE_USAGE_INCOMPLETE','APPLICATION_REST_UNION_UNCONFIRMED']));
+      if(!invalid)console.log('P0-APPLICATION-ALL-partial '+raw);
+    }
+  }
+  // 跨服务读取期间替换发布并重新 ACK。结束时的新 ACK 也不能给上一轮响应作证。
+  const web={...bucketsQuery,source:'web',fromDate:monday,toDate:tuesday};
+  const racingGuardian={fetch:async(request:Request)=>{
+    if(new URL(request.url).pathname!=='/readSourceStatistics')return guardian.fetch(request);
+    await publish(251,5571,15,22471,'2026-12-15T23:52:55.847');
+    await adopt();
+    return Response.json({schemaVersion:2,durationUnit:'seconds',source:'web',childId:f.child,
+      fromDate:monday,toDate:tuesday,readAtMs:clock,days:[monday,tuesday].map(date=>({date,complete:true,reasonCodes:[],
+        settledThroughMs:null,bucketsSeconds:{rest:0,study:0,composite:0}}))});
+  }} as typeof env.GUARDIAN_COMPUTER_USAGE;
+  await expect(routeV2(new Request(`https://test/v2/machines/source-statistics?localUserId=${user}&assignmentVersion=1`,
+    {method:'POST',headers,body:JSON.stringify(web)}),{...env,GUARDIAN_COMPUTER_USAGE:racingGuardian},clock))
+    .rejects.toMatchObject({status:409,code:'SOURCE_STATISTICS_CONTEXT_CHANGED'});
+  expect(JSON.parse(await read()).days[1].bucketsSeconds.rest).toBe(5586);
+  // 更换版本触发旧登记删除，协商端仍需重新确认。
+  await env.RUNTIME_DB.prepare("UPDATE runtime_machines_v2 SET service_version='2.6.76.0' WHERE id=?").bind(f.machine).run();
+  await expect(read()).rejects.toMatchObject({status:409});
+});
+
 const query={source:'application' as const,scope:'all' as const,fromDate:date,toDate:date};
 const bucketsQuery={schemaVersion:2 as const,...query};
 it('current bucket, RPC and public usage exclude old schema2 but retain valid fixed sources and unchanged stored input',async()=>{

@@ -1,4 +1,4 @@
-import {appOffer,appAck,appQuotaGuard,reconcileSafety,beijingWeek} from './effectiveGate';
+import {appOffer,appAck,appQuotaGuard,quotaAdoption,reconcileSafety,beijingWeek} from './effectiveGate';
 import { requireAccountModule, requireMachine, requireEffectiveSource, machineTokenHash } from './auth';
 import {readNativeApplicationStatisticsSeconds as effectiveStats,readEffectiveSourceWeek} from './applicationStatisticsNative';
 import {effectiveRevision,pendingGroup,type Projection} from './effectiveApplication';
@@ -673,6 +673,9 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
     if(query.source==='web'&&query.scope!=='all')
       throw new HttpError(403,'SOURCE_STATISTICS_SCOPE_MISMATCH','只能排除本机实际包含的来源。');
     await appQuotaGuard(env,machine.accountId,assignment.child_id,nowMs);
+    const source={...machine,tokenHash:await machineTokenHash(request)};
+    const adoption=()=>quotaAdoption(env.RUNTIME_DB,source,localUserId,assignmentVersion,assignment.child_id,request,nowMs);
+    const before=query.scope==='all'?await adoption():null;
     let value:unknown,sourceState:'none'|'available'|'unknown'|undefined;
     if(query.source==='application'){
       const read=await readApplicationQuotaBucketsWithState(env.RUNTIME_DB,machine.accountId,assignment.child_id,
@@ -692,6 +695,8 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
     const current=await readAssignment();const currentMachine=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
     if(current?.child_id!==assignment.child_id||currentMachine.machineId!==machine.machineId||currentMachine.accountId!==machine.accountId)
       throw new HttpError(409,'SOURCE_STATISTICS_CONTEXT_CHANGED','读取期间孩子分配已变化。');
+    if(query.scope==='all'&&before!==await adoption())
+      throw new HttpError(409,'SOURCE_STATISTICS_CONTEXT_CHANGED','读取期间应用确认已变化。');
     const expected={source:query.source,childId:assignment.child_id,fromDate:query.fromDate,toDate:query.toDate};
     return jsonResponse(validateQuotaBucketsSnapshot(value,expected),
       sourceState?{headers:{[APPLICATION_QUOTA_SOURCE_STATE_HEADER]:sourceState}}:{});

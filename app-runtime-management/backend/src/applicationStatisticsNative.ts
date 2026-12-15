@@ -37,6 +37,30 @@ function mergeHour(prior:StatisticsRow|undefined,current:HourUsage|null|undefine
   return validHour(merged,prior.duration+duration)?merged:null;
 }
 const DAY=86400000,OFFSET=8*3600000;
+// 固定身份统计对每个有普通成员的秒累计一次 nonSpecialTotal，对该秒每个不同普通标签各计一次。
+// 普通标签覆盖全部普通秒。并集至少为普通总秒减去其余标签之和，至多为两标签之和与普通总秒的较小值。
+// 若其他标签也有交叠，小时分类（含特殊，故只作上界）还可约束两标签可能重叠的秒数。
+function originalQuotaUsage(usage:ApplicationUsageSeconds,rows:StatisticsRow[],settled:boolean):ApplicationUsageSeconds{
+  const {blocked=0,restrictedEntertainment:rest=0,...others}=usage.nonSpecialCategories;
+  if(!blocked)return usage;
+  const total=usage.nonSpecialTotal,upper=Math.min(total,rest+blocked);
+  let lower=Math.max(rest,blocked,total-Object.values(others).reduce((n,v)=>n+v,0));
+  if(lower<upper){
+    const r=Array<number>(24).fill(0),b=Array<number>(24).fill(0);
+    for(const row of rows)if(row.kind==='category'&&row.hour!==null){
+      if(row.category==='restrictedEntertainment')r[row.hour]=row.duration;
+      if(row.category==='blocked')b[row.hour]=row.duration;
+    }
+    if(r.reduce((n,v)=>n+v,0)>=rest&&b.reduce((n,v)=>n+v,0)>=blocked)
+      lower=Math.max(lower,rest+blocked-r.reduce((n,v,h)=>n+Math.min(v,b[h]),0));
+  }
+  const valid=settled&&usage.complete&&total+usage.specialTotal===rows.find(r=>r.kind==='total'&&r.hour===null)?.duration
+    &&lower<=upper;
+  const exact=valid&&lower===upper;
+  return {...usage,nonSpecialCategories:{...others,restrictedEntertainment:valid?lower:Math.max(rest,blocked)},
+    ...(!exact&&{complete:false,reasonCodes:[...usage.reasonCodes,'APPLICATION_REST_UNION_UNCONFIRMED','EFFECTIVE_USAGE_INCOMPLETE']})};
+}
+
 function mergeApplicationUsage(values:Array<ApplicationUsageSeconds|undefined|null>):ApplicationUsageSeconds|null {
   const readable=values.filter((value):value is ApplicationUsageSeconds=>!!value);
   if(!readable.length&&values.length)return null;
@@ -242,7 +266,10 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
       complete=false;reasonCodes.add('EFFECTIVE_USAGE_INCOMPLETE');
       for(const code of projection.day.reasonCodes)reasonCodes.add(code);
     }
-    applicationUsage.push(projection?.usage??manifest.applicationUsage);
+    // 有效投影已经按组去重。原分类只在配额读取时逐来源归并，保留统计原值。
+    const original=manifest.applicationUsage;
+    applicationUsage.push(projection?.usage??(filters.quotaRead&&fixedIdentity&&original
+      ?originalQuotaUsage(original,rows,manifest.complete&&manifest.settledThroughMs!==null):original));
     const sourceRows:ProjectedRow[]=projection?.rows??rows;
     for(const row of sourceRows){
       const target=fixedIdentity&&row.kind==='subject'?{machineId:head.machine_id,nativeId:row.subjectKey!}:undefined;
