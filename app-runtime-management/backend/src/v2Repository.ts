@@ -144,6 +144,32 @@ export async function enrollMachine(
   return { machineId, machineToken, platform: input.platform, replayed: false };
 }
 
+// 只用于机器有效用量 GET/ACK。保留未分配机器行，以区分凭据失效与无权读此来源。
+export type EffectiveRead='ack'|'verify'|{week:string};
+export async function authenticateEffectiveSource(db:D1Database,token:string,user:string,version:number,mode:EffectiveRead){
+  const revision=mode==='verify'?'COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=m.account_id AND child=a.child_id),0)':'NULL';
+  // 仅 GET 初次鉴权时合读已授权孩子的待补周，不把补记前的决定或修订用于下发。
+  const get=typeof mode==='object';
+  const scope=db.prepare(`SELECT m.id,m.account_id,m.platform,m.display_name,m.default_child_id,
+      m.desired_policy_version,m.applied_policy_version,m.policy_state,m.revoked_at_ms,a.child_id,
+      ${get?'s.week,MAX(s.version) AS through_version,MAX(s.at_ms) AS last_at,':''}
+      ${revision} AS effective_revision
+    FROM runtime_machines_v2 m LEFT JOIN runtime_user_assignments_v2 a
+      ON a.machine_id=m.id AND a.local_user_id=?2 AND a.assignment_version=?3 AND a.protected=1 AND a.child_id IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=a.machine_id
+        AND n.local_user_id=a.local_user_id AND n.assignment_version>a.assignment_version)
+    ${get?'LEFT JOIN effective_app_safety_pending_v1 s ON s.account=m.account_id AND s.child=a.child_id':''}
+    WHERE m.token_hash=?1 AND m.revoked_at_ms IS NULL
+    ${get?'GROUP BY m.id,a.child_id,s.week ORDER BY (s.week=?4) DESC,s.week LIMIT 4':''}`)
+    .bind(await sha256Hex(token),user,version,...(get?[mode.week]:[]));
+  type Binding=MachineRow&{child_id:string|null;effective_revision:number|null};
+  const rows=get?(await scope.all<Binding&{week:string|null;through_version:number;last_at:number}>()).results:null;
+  const row=rows?rows[0]:await scope.first<Binding>();
+  if(!row)return null;
+  const pending=rows?.flatMap(r=>r.week===null?[]:[{week:r.week,through_version:r.through_version,last_at:r.last_at}]);
+  return {machine:machineResponse(row),child:row.child_id,revision:row.effective_revision,pending};
+}
+
 export async function authenticateMachine(
   database: D1Database,
   token: string,

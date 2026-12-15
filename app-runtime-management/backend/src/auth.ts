@@ -2,7 +2,7 @@ import type { AccountModuleClaims, DeviceSelfResponse, MachineSelfResponse } fro
 import { sha256Hex, timingSafeSecretEquals } from './crypto';
 import { HttpError } from './http';
 import { authenticateDevice } from './repository';
-import { authenticateMachine } from './v2Repository';
+import { authenticateEffectiveSource, authenticateMachine, type EffectiveRead } from './v2Repository';
 import type { ModuleClaims } from './contracts';
 
 export async function requireAdmin(
@@ -127,16 +127,30 @@ export async function requireAccountModule(request: Request, env: Env, nowMs: nu
   return claims as unknown as AccountModuleClaims;
 }
 
+function machineToken(request:Request){
+  const authorization = request.headers.get('authorization') ?? '';
+  const match = /^Bearer ([A-Za-z0-9_-]{32,256})$/u.exec(authorization);
+  if (!match?.[1]) throw new HttpError(401, 'UNAUTHORIZED', 'Runtime machine authentication failed.');
+  return match[1];
+}
+
+export function machineTokenHash(request:Request){
+  return sha256Hex(machineToken(request));
+}
+
+export async function requireEffectiveSource(request:Request,db:D1Database,user:string,version:number,mode:EffectiveRead){
+  const binding=await authenticateEffectiveSource(db,machineToken(request),user,version,mode);
+  if(!binding)throw new HttpError(401,'UNAUTHORIZED','Runtime machine authentication failed.');
+  return binding;
+}
+
 export async function requireMachine(
   request: Request,
   database: D1Database,
   nowMs: number,
   recordActivity = true,
 ): Promise<MachineSelfResponse> {
-  const authorization = request.headers.get('authorization') ?? '';
-  const match = /^Bearer ([A-Za-z0-9_-]{32,256})$/u.exec(authorization);
-  if (!match?.[1]) throw new HttpError(401, 'UNAUTHORIZED', 'Runtime machine authentication failed.');
-  const machine = await authenticateMachine(database, match[1], nowMs, recordActivity);
+  const machine = await authenticateMachine(database, machineToken(request), nowMs, recordActivity);
   if (!machine) throw new HttpError(401, 'UNAUTHORIZED', 'Runtime machine authentication failed.');
   return machine;
 }

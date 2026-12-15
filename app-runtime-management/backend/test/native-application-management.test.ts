@@ -643,7 +643,9 @@ it('R5 断联定时恢复无需重存或打开页面，失败重试、同轮隔�
 
 it('R5 断联安全变更作废已签发的统计挑战，待补期间不签新挑战',async()=>{
  const f=await blockFixture('windows');
- const {machine,childId,localUserId,scopedEnv}=f,version='2.6.75.0',capability='effective-usage-1.60.1';
+ const {childId,localUserId,scopedEnv}=f,version='2.6.75.0',capability='effective-usage-1.60.1';
+ const tokenHash=await db16.prepare('SELECT token_hash FROM runtime_machines_v2 WHERE id=?').bind(f.machine.machineId).first<string>('token_hash');
+ const machine={...f.machine,tokenHash:tokenHash!};
  await db16.prepare('UPDATE runtime_machines_v2 SET service_version=? WHERE id=?').bind(version,machine.machineId).run();
  const offer=()=>appOffer(scopedEnv,machine,childId,localUserId,1,0,new Request('https://fixture/',{
    headers:{'X-Effective-Version':version,'X-Effective-Consumer':capability}}),now);

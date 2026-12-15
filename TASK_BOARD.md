@@ -1,5 +1,43 @@
 # TASK_BOARD
 
+## 2026-12-16 首次启用叠加上周补记（standard-cloud，隔离验证）
+
+- 基线 d053ede，七日同源、每轮 175 ms 时 17 个串行窗口共 3132 / 3140 ms。目标连续三次低于 3000 ms，争取留 400 ms。Runtime backend/src/{auth,v2Routes,effectiveGate}.ts 将 GET 末尾与 ACK 读完请求体后的凭据复核合入既有条件查询，沿用机器、账号、当前受保护分配、孩子、版本、修订与撤销核对。不改变任何写入值、次序、一次性挑战或有效期。无可签发或未消费时保留独立复核及原有错误区分。仅在待补路径评估 applicationStatisticsNative.ts 的清单预取与补记并行，仍以补记后的周视图为准，不复用补记前的修订、启用状态、决定与历史就绪。
+- 局部性能优化。backend/test/effective-application.test.ts、native-application-management.test.ts 和既有 tests/unit/guardian-effective-web.test.js 隔离验证并发换凭据、撤销、换绑、版本变更、缺证、重复挑战、补记与历史准备。运行类型、边界和职责检查，分列 D1、Guardian 等待与传输、投影未验项。无 CI 与线上 smoke。不改客户端、公共接口、原账、网页记账、配置或生产，不推送或部署。
+
+- 同一授权来源七日分块尝试合并一条查询。0013 的主键与 chunk_index 范围确保每清单至多 100 行。仅按已核验清单 ID 加载，仍逐份检查行数、顺序、摘要与缺失，核对跨日缺块和换版。
+
+- 结果。将请求凭据散列的实时比对放入原签发和消费的条件查询，无匹配时仍单独区分 401、409 和 pending。补记与同范围发布索引查询通过 Promise.all 并行，补记后同批读取最新依据与材料，来源、版本、清单原文或表存在性不同即丢弃计划。七份分块合成一条 SQL，未观测到此步单独稳定降低墙钟，保留每次减少六条 SQL 的收益。
+- 同源七日、上周补记叠加首次启用。GET 17 条 SQL / 5 次 D1，ACK 主路径 6 / 5，Runtime 消费者 3 / 1，Guardian 4 次模拟等待，实测与索引查询重叠一次，串行窗口从 17 降至 14。120 / 175 ms 库等待估算 1680 / 2450 ms。每次等待注入 175 ms，真实 Runtime 路由和隔离 D1 返回 active。最终整组样本 2568 ms，另三次独立复测为 959 + 1655 = 2614、963 + 1677 = 2640、971 + 1649 = 2620 ms。3 秒预算余 360–432 ms，未稳定达到额外期望的 400 ms。假设传输共 200 ms，最少余 160 ms 给投影。Guardian 用 SQLite 另验真实入口，计时模拟对应调用，不代表线上、真实网络、本机投影或多周积压。保留各周核实、写入依赖及 Guardian 回调后的复核。
+- 验证通过。effective-application 46 项、native-application-management 的 R5 断联 7 项、guardian-effective-web --gate-only、Runtime typecheck、check:app-runtime-boundaries、git diff --check。覆盖七日响应摘要、跨日缺块、凭据变更不消费、预读换版及失败回退、待补并发保存与一次性挑战。
+
+## 2026-12-16 首次启用、历史准备与安全补记（本地隔离）
+
+Task-Role: standard-cloud
+Scope-Exception: tests/unit/guardian-effective-web.test.js | 仅既有 Guardian 私有激活入口 SQLite 定向回归，验证首次调用顺序，并给直调夹具提供原机器凭据散列
+
+- 以 eba74f8 为基线。限 Runtime backend/src/{effectiveApplicationHistory,effectiveGate,v2Repository,auth,v2Routes,applicationStatisticsNative}.ts、backend/test/effective-application.test.ts、workers/src/services/effectiveGate.ts、tests/unit/guardian-effective-web.test.js 和本板。先测七日正常、首次启用、首次准备与单周补记。只优化授权范围内的读取。Guardian 合读归属、周标记与首次网页预检，保留回调后独立复核。历史版本范围与首批合读，保留分页上限、哈希、顺序、提交时的最新版本判定和下一轮重新采纳。机器 GET 可在认证时取同范围待补周，参数核对后再处理，补记后同一批重新取全部依据与待补标记。并发新增不越过版本上限，旧修订不允许确认。
+- 变更等级为标准云端局部性能优化。仅跑有效用量、R5 断联、Guardian 私有入口、类型、边界及职责检查，比较 120 / 175 ms 隔离预算。分开记录待核、拒绝和 active。API、时限、写入顺序、网页落账不改。不跨请求缓存，不安装、不部署、不推送、不改生产或原账。无线上 CI 或发布 smoke。
+
+- 补充边界样本。验证首次启用叠加上一周待补、核实期间新增安全保存、网页端版本落后时不触发反查。
+
+- 最终两轮，七日同来源，每个串行等待注入 175 ms，Runtime 真实路由、隔离 D1，Guardian 以 SQLite 私有绑定核对顺序，计时中模拟相应等待。已启用周 13 个窗口，2412 / 2422 ms。首次启用 16 → 15，2956 → 2766 / 2777 ms。历史准备 17 → 14，3120 → 2588 / 2586 ms。上一周安全补记 17 → 15，3176 → 2756 / 2773 ms。首次启用叠加补记 17，3132 / 3140 ms。仅库等待按 120 ms 估算，13 / 14 / 15 / 17 个窗口分别为 1560 / 1680 / 1800 / 2040 ms。
+- 历史准备样本推进修订，旧 ACK 按预期拒绝，下次 GET 取得新版七日结果。前述时间只含这一轮，未计后续重新采纳。历史每增加一页最多八个版本需另读；多周补记逐周核验与写入。叠加样本库等待为 2975 ms，不能保证 3 秒。真实网络、本机投影和生产时延未验。
+- 通过 effective-application 42 项、native-application-management 的 R5 断联 7 项、guardian-effective-web（含 --gate-only）、computer-usage-cloud、两端 typecheck、check:app-runtime-boundaries 与 diff 检查。覆盖错版预检、并发保存、旧确认失效、跨页周界和原子回滚。
+
+## 2026-12-16 有效用量高延迟整轮预算（standard-cloud，本地隔离）
+
+- 从 e28af48 接续。基线 GET 13、ACK 6 个模拟等待窗口，未计 Guardian 反查。仅 Runtime backend/src 下 auth、v2Repository、v2Routes 的机器 GET / ACK 授权读取，effectiveGate 的待补复核及终端就绪读取，applicationStatisticsNative、effectiveApplication 及必要的历史/退役读取辅助，backend/test/effective-application.test.ts 定向验证。合读认证与当前分配，不省略请求体后的授权和最终复核；批读周输入，有待补时先处理并丢弃旧依据。逐清单哈希、原策略、证据和逐日结果保持不变。Guardian 反查时保留整周就绪与历史准备条件。
+- 先以隔离 D1 和真实路由验证七日、缺失、待补、撤销、换版、跨用户、并发 ACK 与状态隔离，再核对调用次数和 120 / 175 ms 模拟。分开列出 Guardian 服务和传输预算、本机投影及首次准备的额外成本。仅本地提交，不改网页记账、公共接口或超时，不部署、不推送、不读写生产。
+
+- 初版 175 ms 延迟模拟中 GET + ACK 约 2757 ms，余量 243 ms 尚需覆盖网络和投影。继续优化同一 ACK 私有绑定路径：workers/src/services/computerUsage.ts、effectiveGate.ts 仅将 Runtime 调用 activate=true 时的档案归属与本周标记合成同一授权查询。普通网页门禁与非激活查询保持原顺序；回调之后重新核对网页端的查询不提前。tests/unit/guardian-effective-web.test.js 用原 SQLite 夹具验证实际私有入口、错账户、整周状态及回读次数。绝不改网页原始段、物化、下发、扣费、周启用条件、写入和公开协议。仅源码与隔离验证。
+
+- 兼容复核补项。未参与预取的清单不得复用其他清单的策略版本子集或缺失的周初依据，沿用原逐份校验。混合可选 childId 与不同策略版本，核对账号退役前后的读取。
+
+- 隔离结果（已启用周、七日同来源、无需补证）。相对 e28af48，GET 从 22 条 SQL、22 次 D1 调用、13 个等待窗口降到 19 / 5 / 5，ACK 主路径从 7 / 6 / 6 降到 6 / 5 / 5。另有 Guardian 私有入口两次读和 Runtime 消费者回调 3 条 SQL 同批 1 次，共 13 个串行窗口。120 / 175 ms 等待模型分别耗时 1560 / 2275 ms，仅为库等待。固定七日响应摘要保持不变。
+- 最终源码三次隔离计时（毫秒）。每个窗口注入 175 ms，实际 Runtime GET + ACK 及消费者路由，Guardian 两次读按隔离 SQLite 验证的顺序模拟。954 + 1577 = 2531，939 + 1513 = 2452，942 + 1466 = 2408。余 469–592，假设传输合计预留 200 则投影余 269–392。首次同时启用两端且历史已准备时，额外网页校验和两次周标记写入使库等待估算达 2800 ms。历史准备、安全补记、取证、真实传输和原机投影另验，不能承诺生产 3 秒。
+- 定向验证通过。Runtime effective-application 36 项、native-application-management 的 R5 断联 7 项、application-account-publication 82 项，Guardian 的 guardian-effective-web 与 computer-usage-cloud，双端 typecheck、check:app-runtime-boundaries、git diff --check。机器挑战有效期仍按 GET 和 ACK 请求时刻差不超过 60 秒，消费后重放拒绝。未改客户端、生产或历史账。
+
 ## 2026-12-16 Runtime ACK 只读往返（standard-cloud，限本地源码与隔离验证）
 
 - 基线 01a42a9，七日 GET 22 次 D1 调用、13 个模拟等待窗口，ACK 10 次 D1 和一次 Guardian。仅改 backend/src/effectiveGate.ts 的 ACK 只读部分与 backend/test/effective-application.test.ts。保留机器认证、分配与读取请求体后的所有者复核、原子消费一次性挑战、Guardian 生效调用和所有写入次序。批读待补周与本周启用标记；若补记，丢弃先读标记并在补记后复核。Guardian 可能准备历史并推进修订，完成后同一视图核实修订、采纳记录、本周待补与历史准备。普通门禁、GET、证据与客户端不变。

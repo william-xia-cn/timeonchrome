@@ -1,5 +1,5 @@
-import {appOffer,appAck,appQuotaGuard,reconcileSafety} from './effectiveGate';
-import { requireAccountModule, requireMachine } from './auth';
+import {appOffer,appAck,appQuotaGuard,reconcileSafety,beijingWeek} from './effectiveGate';
+import { requireAccountModule, requireMachine, requireEffectiveSource, machineTokenHash } from './auth';
 import {readNativeApplicationStatisticsSeconds as effectiveStats,readEffectiveSourceWeek} from './applicationStatisticsNative';
 import {effectiveRevision,pendingGroup,type Projection} from './effectiveApplication';
 import {validateEffectiveUsageWeek,type ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
@@ -595,28 +595,33 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
   const evidencePost=url.pathname==='/v2/machines/effective-usage-evidence/v1';
   const receipt=url.pathname==='/v2/machines/effective-usage-ack/v1';
   const effectiveRoute=receipt||evidencePost||url.pathname==='/v2/machines/effective-usage/v1';
-  const machine = await requireMachine(request, env.RUNTIME_DB, nowMs,
+  // 仅合法形状的 GET/ACK 合读来源。错误请求仍按认证、方法、参数、分配的原顺序返回。
+  const user=url.searchParams.get('localUserId')??'',versionText=url.searchParams.get('assignmentVersion')??'';
+  const validSourceKey=/^[A-Za-z0-9_-]{32,128}$/.test(user)&&/^[1-9][0-9]*$/.test(versionText)&&Number.isSafeInteger(Number(versionText));
+  const bound=effectiveRoute&&!evidencePost&&validSourceKey&&request.method===(receipt?'POST':'GET')
+      ?await requireEffectiveSource(request,env.RUNTIME_DB,user,Number(versionText),receipt?'ack':{week:beijingWeek(nowMs)}):null;
+  const machine = bound?.machine??await requireMachine(request, env.RUNTIME_DB, nowMs,
     !effectiveRoute && !dailyRestRequest && url.pathname !== '/v2/machines/heartbeat'
       && url.pathname !== '/v2/machines/source-statistics'
       && !url.pathname.startsWith('/v2/machines/shared-web-source/'));
   if(effectiveRoute||url.pathname==='/v2/machines/source-statistics'){
     const method=effectiveRoute&&!evidencePost&&!receipt?'GET':'POST';
     if(request.method!==method)return methodNotAllowed(method);
-    const localUserId=url.searchParams.get('localUserId')??'',text=url.searchParams.get('assignmentVersion')??'',assignmentVersion=Number(text);
+    const localUserId=user,assignmentVersion=Number(versionText);
     if([...url.searchParams.keys()].some(k=>!['localUserId','assignmentVersion'].includes(k)&&!(method==='GET'&&k==='weekStart'))||url.searchParams.getAll('localUserId').length!==1
-      ||url.searchParams.getAll('assignmentVersion').length!==1||!/^[A-Za-z0-9_-]{32,128}$/.test(localUserId)||!/^[1-9][0-9]*$/.test(text)||!Number.isSafeInteger(assignmentVersion))
+      ||url.searchParams.getAll('assignmentVersion').length!==1||!validSourceKey)
       throw new HttpError(400,'SOURCE_STATISTICS_INVALID','统计范围无效。');
     const readAssignment=()=>env.RUNTIME_DB.prepare(`SELECT a.child_id FROM runtime_user_assignments_v2 a
       WHERE a.machine_id=?1 AND a.local_user_id=?2 AND a.assignment_version=?3 AND a.protected=1 AND a.child_id IS NOT NULL
       AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=a.machine_id AND n.local_user_id=a.local_user_id AND n.assignment_version>a.assignment_version)`)
       .bind(machine.machineId,localUserId,assignmentVersion).first<{child_id:string}>();
-    const assignment=await readAssignment();if(!assignment)throw new HttpError(403,'SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE','当前用户没有有效孩子分配。');
+    const assignment=bound?(bound.child===null?null:{child_id:bound.child}):await readAssignment();
+    if(!assignment)throw new HttpError(403,'SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE','当前用户没有有效孩子分配。');
     if(receipt){
       const body=await readJsonBody(request,1024);
-      const owner=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
-      if(owner.machineId!==machine.machineId||owner.accountId!==machine.accountId)
-        throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','授权已变更。');
-      const value=await appAck(env,machine,assignment.child_id,localUserId,assignmentVersion,body,nowMs);
+      // 请求体读取后，在原子消费条件中重新核对本次请求的凭据和所有者。
+      const source={...machine,tokenHash:await machineTokenHash(request)};
+      const value=await appAck(env,source,assignment.child_id,localUserId,assignmentVersion,body,nowMs);
       if(!value)throw new HttpError(409,'STALE_RECEIPT','确认已过期。');
       return jsonResponse(value,{headers:{'cache-control':'no-store'}});
     }
@@ -627,27 +632,40 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
       const dates=Array.from({length:7},(_,i)=>new Date(monday+i*day).toISOString().slice(0,10));
       if(evidencePost?!dates.includes(post?.date??''):url.searchParams.getAll('weekStart').length!==1||url.searchParams.get('weekStart')!==dates[0])
         throw new HttpError(400,'INVALID_EFFECTIVE_WEEK','仅接受当前北京时间周。');
-      await reconcileSafety(env,machine.accountId,assignment.child_id,nowMs);
-      const clock=()=>effectiveRevision(env.RUNTIME_DB,machine.accountId,assignment.child_id);
-      const revision=await clock(),onlySource={machineId:machine.machineId,localUserId,assignmentVersion};
+      const onlySource={machineId:machine.machineId,localUserId,assignmentVersion};
+      let revision:number,projections:Projection[]=[];
       if(post){
+        await reconcileSafety(env,machine.accountId,assignment.child_id,nowMs);
+        revision=await effectiveRevision(env.RUNTIME_DB,machine.accountId,assignment.child_id);
         const effective:{result?:Projection;post:ApplicationEvidence;accepted?:boolean}={post};
         await effectiveStats(env.RUNTIME_DB,machine.accountId,assignment.child_id,post.date,
           {onlySource,fixedIdentityOnly:true,effective});
         if(!effective.accepted)throw new HttpError(409,'STALE_EVIDENCE','未找到当前来源证据请求。');
+      }else{
+        ({revision,projections}=await readEffectiveSourceWeek(env,machine.accountId,assignment.child_id,dates,onlySource,bound?.pending));
       }
-      const projections=post?[]:await readEffectiveSourceWeek(env.RUNTIME_DB,machine.accountId,assignment.child_id,dates,onlySource);
       const days=projections.map(p=>p.day),evidenceRequests=projections.flatMap(p=>p.request?[p.request]:[]);
-      const readOwner=()=>requireMachine(request,env.RUNTIME_DB,nowMs,false);
-      const [current,owner]=post?[await readAssignment(),await readOwner()]:await Promise.all([readAssignment(),readOwner()]);
-      if(current?.child_id!==assignment.child_id||owner.machineId!==machine.machineId||owner.accountId!==machine.accountId||(!post&&revision!==await clock()))
-        throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
+      const verifyScope=async()=>{
+        const current=post
+          ?{child:(await readAssignment())?.child_id,machine:await requireMachine(request,env.RUNTIME_DB,nowMs,false),revision}
+          :await requireEffectiveSource(request,env.RUNTIME_DB,localUserId,assignmentVersion,'verify');
+        if(current.child!==assignment.child_id||current.machine.machineId!==machine.machineId||
+           current.machine.accountId!==machine.accountId||current.revision!==revision)
+          throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
+      };
+      if(post)await verifyScope();
       const scope={source:'application' as const,childId:assignment.child_id,sourceId:machine.machineId,localUserId,assignmentVersion,weekStart:dates[0]};
       const group=days.some(day=>!day.complete)?days.map(pendingGroup):days;
       const result=post?{ok:true}:validateEffectiveUsageWeek({...scope,schemaVersion:1,revision,days:group,evidenceRequests},scope);
       const headers=new Headers({'cache-control':'no-store'});
-      if(!post)headers.set('X-Effective-Offer',group.every(d=>d.complete)&&!evidenceRequests.length?
-        await appOffer(env,machine,assignment.child_id,localUserId,assignmentVersion,revision,request,nowMs):'pending');
+      if(!post){
+        // 只有签发成功才证明本次凭据、机器、分配、孩子、修订均已在读取后复核。
+        const offer=group.every(d=>d.complete)&&!evidenceRequests.length
+          ?await appOffer(env,{...machine,tokenHash:await machineTokenHash(request)},assignment.child_id,
+            localUserId,assignmentVersion,revision,request,nowMs):'pending';
+        if(offer==='pending')await verifyScope();
+        headers.set('X-Effective-Offer',offer);
+      }
       return jsonResponse(result,{headers});
     }
     let query;try{query=validateQuotaBucketsQuery(await readJsonBody(request,2048));}
