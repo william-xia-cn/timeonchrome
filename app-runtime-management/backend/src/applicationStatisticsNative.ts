@@ -1,7 +1,7 @@
 import {parseUsageAccountRowsV2,verifyUsageAccountManifestV2,validateUsageAccountDimensions,validateUsageAccountDimensionsV2,
   hashUsageAccountValue,APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,type ApplicationUsageSeconds} from '@timeonchrome/app-runtime-contracts/usage-account';
 import {HttpError} from './http';
-import {effectiveApplicationDay,effectiveRevision,pendingGroup,type Projection,type Source,type HourUsage,type ProjectedRow} from './effectiveApplication';
+import {effectiveApplicationDay,effectiveRevision,pendingGroup,type Projection,type EffectiveWeekReads,type Source,type HourUsage,type ProjectedRow} from './effectiveApplication';
 import type {ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
 import { isReadableApplicationAccountSnapshot } from './applicationAccountPublication';
 import { readApplicationLedgerRetirement, isV3OnlyApplicationManifest } from './applicationLedgerRetirement';
@@ -91,9 +91,29 @@ async function readPublications(db:D1Database,account:string,child:string,date:s
     .all<Publication>();
 }
 
+// 入口已经验证北京时间本周、机器与当前受保护分配。仅 GET 使用，证据写入仍单日校验。
+export async function readEffectiveSourceWeek(db:D1Database,account:string,child:string,
+  dates:string[],onlySource:NonNullable<Filters['onlySource']>){
+  const filters={onlySource,fixedIdentityOnly:true};
+  const [retirement,heads]=await Promise.all([readApplicationLedgerRetirement(db,account),
+    readPublications(db,account,child,dates[0],dates[6],filters)]);
+  const reads:EffectiveWeekReads={rules:new Map(),policies:new Map()};
+  // 每天独立验证分块、哈希、原策略和证据。等待全部完成后按日期处理错误与响应。
+  const results=await Promise.allSettled(dates.map(async date=>{
+    const effective:NonNullable<Filters['effective']>={};
+    await readNativeApplicationStatisticsSeconds(db,account,child,date,{...filters,effective},
+      {heads:heads.results.filter(h=>h.date===date),retirement,reads});
+    return effective.result;
+  }));
+  return results.flatMap(result=>{
+    if(result.status==='rejected')throw result.reason;
+    return result.value?[result.value]:[];
+  });
+}
+
 /** 持久化来源统计读取；不加载原账，不调用云端统计重算器。 */
 export async function readNativeApplicationStatisticsSeconds(db:D1Database,account:string,child:string,date:string,filters:Filters={},
-  batch?:{heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>}) {
+  batch?:{reads?:EffectiveWeekReads;heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>}) {
   const retirement=batch?batch.retirement:await readApplicationLedgerRetirement(db,account);
   const initialRevision=filters.effective||batch?null:await effectiveRevision(db,account,child);
   let hasEffective=false;
@@ -137,7 +157,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
     let projection:Projection|null=null,projectionError=false;
     if(fixedIdentity){
       try{
-        projection=await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post);
+        projection=await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post,batch?.reads);
         if(projection)hasEffective=true;
         if(filters.effective&&projection){
           filters.effective.result=projection;

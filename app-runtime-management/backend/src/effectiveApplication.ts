@@ -142,13 +142,15 @@ export function projectApplication(manifest:UsageAccountManifestV2,rows:Row[],ru
 
 // 原策略采用的版本集合来自冻结清单。比对所有正秒对象的原分类，排除不同版本的特殊身份歧义。
 async function originalSpecials(db:D1Database,account:string,child:string,machine:string,
-  versions:number[],rows:Row[]):Promise<Set<string>|null>{
+  versions:number[],rows:Row[],reads?:EffectiveWeekReads):Promise<Set<string>|null>{
   const positive=rows.filter(r=>r.kind==='subject'&&r.hour===null&&r.duration>0);
   const ids=versions.filter(v=>v>0);
-  const policies=ids.length?(await db.prepare(`SELECT version,payload_json,payload_hash
+  const read=async()=>(await db.prepare(`SELECT version,payload_json,payload_hash
     FROM runtime_child_app_policy_versions_v1 WHERE account_id=? AND child_id=?
     AND version IN (SELECT value FROM json_each(?)) ORDER BY version`)
-    .bind(account,child,JSON.stringify(ids)).all<{version:number;payload_json:string;payload_hash:string}>()).results:[];
+    .bind(account,child,JSON.stringify(ids)).all<{version:number;payload_json:string;payload_hash:string}>()).results;
+  const key=JSON.stringify([account,child,ids]);
+  const policies=ids.length?await reuse(reads?.policies,key,read):[];
   if(policies.length!==ids.length)return null;
   let selected:Set<string>|null=null;
   // 未配置条目只可解释为未归类、非特殊，与 NativeApplicationConfiguration.Interpret 一致。
@@ -199,19 +201,42 @@ function evidenceChange(old:ApplicationEvidence,next:ApplicationEvidence):'rejec
   return next.complete&&topology(old.groups)===topology(next.groups)?'replay':'reject';
 }
 
-export async function effectiveApplicationDay(db:D1Database,account:string,child:string,source:Source,
-  manifest:UsageAccountManifestV2,rows:Row[],post?:ApplicationEvidence){
-  const date=Date.parse(manifest.date+'T00:00:00Z');
-  const start=date-((new Date(date).getUTCDay()+6)%7)*dayMs-28800000;
-  const rules=await db.prepare(`SELECT native_id,classification,at_ms,version FROM effective_app_decisions_v1
+// 仅机器 GET 的单次请求持有。复用只读输入，不复用各清单的身份判定、投影或证据。
+export type EffectiveWeekReads={
+  rules:Map<string,ReturnType<typeof readWeekRules>>;
+  policies:Map<string,Promise<Array<{version:number;payload_json:string;payload_hash:string}>>>;
+};
+function reuse<T>(cache:Map<string,Promise<T>>|undefined,key:string,load:()=>Promise<T>){
+  if(!cache)return load();
+  const found=cache.get(key);
+  if(found)return found;
+  const value=load();
+  cache.set(key,value);
+  return value;
+}
+
+async function readWeekRules(db:D1Database,account:string,child:string,source:Source,start:number,parallel:boolean){
+  const loadRules=()=>db.prepare(`SELECT native_id,classification,at_ms,version FROM effective_app_decisions_v1
     WHERE account=? AND child=? AND machine=? AND at_ms>=? AND at_ms<? ORDER BY version,native_id`)
     .bind(account,child,source.machine_id,start,start+7*dayMs).all<Rule>();
   const week=new Date(start+28800000).toISOString().slice(0,10);
-  const baseline=await readPreparedWeek(db,account,child,week)?await readWeekStartBlocks(db,account,child,source.machine_id,start):[];
+  const loadBaseline=async()=>await readPreparedWeek(db,account,child,week)
+    ?readWeekStartBlocks(db,account,child,source.machine_id,start):[];
+  if(!parallel)return {rules:await loadRules(),baseline:await loadBaseline()};
+  const [rules,baseline]=await Promise.all([loadRules(),loadBaseline()]);
+  return {rules,baseline};
+}
+
+export async function effectiveApplicationDay(db:D1Database,account:string,child:string,source:Source,
+  manifest:UsageAccountManifestV2,rows:Row[],post?:ApplicationEvidence,reads?:EffectiveWeekReads){
+  const date=Date.parse(manifest.date+'T00:00:00Z');
+  const start=date-((new Date(date).getUTCDay()+6)%7)*dayMs-28800000;
+  const read=()=>readWeekRules(db,account,child,source,start,!!reads);
+  const {rules,baseline}=await reuse(reads?.rules,JSON.stringify([account,child,source.machine_id,start]),read);
   const decisions=[...baseline,...rules.results];
   const affected=new Set(decisions.map(rule=>rule.native_id));
   const special=affected.size&&rows.some(r=>r.kind==='subject'&&r.duration&&affected.has(r.subjectKey!))
-    ?await originalSpecials(db,account,child,source.machine_id,manifest.policyVersions,rows):new Set<string>();
+    ?await originalSpecials(db,account,child,source.machine_id,manifest.policyVersions,rows,reads):new Set<string>();
   const initial=projectApplication(manifest,rows,decisions,undefined,special);
   if(!initial?.request){
     if(post)throw new HttpError(409,'STALE_EVIDENCE','当前来源没有对应的取证请求。');

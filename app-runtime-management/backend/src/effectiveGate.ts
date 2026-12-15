@@ -1,6 +1,5 @@
 import {prepareApplicationWeek,readPreparedWeek,sameDecisionOnConflict} from './effectiveApplicationHistory';
 import {HttpError} from './http';
-import {effectiveRevision} from './effectiveApplication';
 
 const capability='effective-usage-1.60.1';
 type Machine={accountId:string;machineId:string};
@@ -90,29 +89,51 @@ export async function retrySafetyWeeks(env:Env,now:number) {
 }
 
 // 仅在统计消费路径核实待补周。按可见版本封顶，网络往返期间的新保存留给下一轮。
-export async function reconcileSafety(env:Env,account:string,child:string,now:number) {
-  const db=env.RUNTIME_DB,current=beijingWeek(now);
-  const pending=await db.prepare(`SELECT week,MAX(version) AS through_version,MAX(at_ms) AS last_at
+function pendingWeeks(db:D1Database,account:string,child:string,current:string){
+  return db.prepare(`SELECT week,MAX(version) AS through_version,MAX(at_ms) AS last_at
     FROM effective_app_safety_pending_v1 WHERE account=?1 AND child=?2
     GROUP BY week ORDER BY (week=?3) DESC,week LIMIT 4`)
-    .bind(account,child,current).all<SafetyWeek>();
-  for(const row of pending.results) {
+    .bind(account,child,current);
+}
+
+async function reconcilePending(env:Env,account:string,child:string,pending:SafetyWeek[]){
+  const db=env.RUNTIME_DB;
+  for(const row of pending) {
     try{await settleSafetyWeek(env,account,child,row);}
     catch{
       throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','黑名单统计决定待核。');
     }
   }
-  if(pending.results.length && await db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? LIMIT 1')
+  if(pending.length && await db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? LIMIT 1')
     .bind(account,child).first())throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','统计决定已变更，请重试。');
 }
 
+export async function reconcileSafety(env:Env,account:string,child:string,now:number) {
+  const pending=await pendingWeeks(env.RUNTIME_DB,account,child,beijingWeek(now)).all<SafetyWeek>();
+  await reconcilePending(env,account,child,pending.results);
+}
+
 export async function appGate(env:Env,account:string,child:string,now:number,activate=false){
-  const week=beijingWeek(now);
-  const marked=()=>env.RUNTIME_DB.prepare('SELECT 1 FROM effective_app_week_v1 WHERE account=? AND child=? AND week=?')
-    .bind(account,child,week).first();
+  return resolveGate(env,account,child,now,activate?'activate':'read');
+}
+
+async function resolveGate(env:Env,account:string,child:string,now:number,mode:'read'|'activate'|'ack'){
+  const week=beijingWeek(now),activate=mode!=='read',db=env.RUNTIME_DB;
+  const marker=()=>db.prepare('SELECT 1 FROM effective_app_week_v1 WHERE account=? AND child=? AND week=?')
+    .bind(account,child,week);
   try{
-    await reconcileSafety(env,account,child,now);
-    const sticky=await marked();
+    let sticky:boolean;
+    if(mode==='ack'){
+      const [pending,marked]=await db.batch([pendingWeeks(db,account,child,week),marker()]);
+      // 补记可改周标记和修订。只有无待补周时才复用同一批的启用标记。
+      if(pending.results.length){
+        await reconcilePending(env,account,child,pending.results as SafetyWeek[]);
+        sticky=!!await marker().first();
+      }else sticky=marked.results.length>0;
+    }else{
+      await reconcileSafety(env,account,child,now);
+      sticky=!!await marker().first();
+    }
     const response=await env.GUARDIAN_COMPUTER_USAGE.fetch(new Request('https://guardian-capability/effectiveGate',{
       method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId:account,childId:child,activate})}));
     if(!response.ok)throw Error();
@@ -120,11 +141,12 @@ export async function appGate(env:Env,account:string,child:string,now:number,act
     if(gate.week!==week||typeof gate.active!=='boolean'||typeof gate.ready!=='boolean'||
        (gate.preparing!==undefined&&gate.preparing!==true)||(sticky&&!gate.active))throw Error();
     if(gate.active&&!sticky)await env.RUNTIME_DB.prepare('INSERT OR IGNORE INTO effective_app_week_v1 VALUES(?,?,?)').bind(account,child,week).run();
-    if(await env.RUNTIME_DB.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? AND week=? LIMIT 1')
+    // ACK 在 Guardian 返回及落标后，将此检查和最终采纳复核放在同一读视图。
+    if(mode!=='ack'&&await env.RUNTIME_DB.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? AND week=? LIMIT 1')
       .bind(account,child,week).first())throw Error();
     return gate;
   }catch{
-    return {active:!!await marked(),ready:false,week,unknown:true};
+    return {active:!!await marker().first(),ready:false,week,unknown:true};
   }
 }
 
@@ -171,11 +193,25 @@ export async function appAck(env:Env,m:Machine,child:string,user:string,assignme
     AND revision=COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=?10 AND child=?5),0)`)
     .bind(now,m.machineId,user,assignment,child,week,v.revision,v.version,v.challenge,m.accountId).run();
   if(result.meta.changes!==1)return null;
-  const gate=await appGate(env,m.accountId,child,now,true);
-  if(await effectiveRevision(env.RUNTIME_DB,m.accountId,child)!==v.revision||
-     !await env.RUNTIME_DB.prepare(`SELECT 1 FROM effective_app_client_v1 WHERE machine=? AND local_user=? AND assignment=?
-       AND child=? AND week=? AND revision=? AND client_version=? AND adopted=?`)
-       .bind(m.machineId,user,assignment,child,week,v.revision,v.version,now).first())return null;
-  const active=gate.active&&gate.ready&&!!await readPreparedWeek(env.RUNTIME_DB,m.accountId,child,week);
-  return {state:active?'active':('unknown' in gate||gate.preparing||gate.active)?'pending':'legacy',weekStart:week,revision:v.revision};
+  const gate=await resolveGate(env,m.accountId,child,now,'ack');
+  // Guardian 可能反向准备历史并推进修订。此处必须在返回后读取，不得沿用消费挑战时的值。
+  // 保留原门禁的短路行为。未启用或未就绪时不依赖历史表，门禁失败只能待核。
+  const pending='unknown' in gate?'1':
+    'EXISTS(SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=?9 AND child=?4 AND week=?5)';
+  const prepared=gate.active&&gate.ready
+    ?'EXISTS(SELECT 1 FROM effective_app_week_history_v1 WHERE account=?9 AND child=?4 AND week=?5)':'0';
+  const final=await env.RUNTIME_DB.prepare(`SELECT ${pending} AS pending, ${prepared} AS prepared
+    FROM effective_app_client_v1
+    WHERE machine=?1 AND local_user=?2 AND assignment=?3 AND child=?4 AND week=?5
+      AND revision=?6 AND client_version=?7 AND adopted=?8
+      AND revision=COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=?9 AND child=?4),0)`)
+    .bind(m.machineId,user,assignment,child,week,v.revision,v.version,now,m.accountId)
+    .first<{pending:number;prepared:number}>();
+  if(!final)return null;
+  let state='pending';
+  if(!('unknown' in gate)&&!final.pending){
+    if(final.prepared)state='active';
+    else if(!gate.preparing&&!gate.active)state='legacy';
+  }
+  return {state,weekStart:week,revision:v.revision};
 }
