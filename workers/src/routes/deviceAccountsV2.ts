@@ -94,19 +94,37 @@ function capabilityVersionForExtension(version: string | null): number {
   return numeric >= 1_007_031 ? 2 : 1;
 }
 
+function reportedExtensionVersion(request: Request): string | null {
+  const value = request.headers.get('X-TimeOnChrome-Version')?.trim();
+  // 不截断或提取前缀，重复头、异常值不构成一个新版本。
+  if (!value || !/^(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){2,3}$/.test(value)) return null;
+  const parts = value.split('.').map(Number);
+  return parts.every(part => part <= 65535) && parts.some(part => part > 0) ? value : null;
+}
+
 async function recordDeviceAccountCapability(request: Request, env: Env, device: any): Promise<void> {
-  const extensionVersion = String(request.headers.get('X-TimeOnChrome-Version') || '').trim().slice(0, 32) || null;
+  const extensionVersion = reportedExtensionVersion(request);
   const capabilityVersion = capabilityVersionForExtension(extensionVersion);
+  const token = request.headers.get('Authorization')!.slice(7);
   const now = Date.now();
+  // 同一语句复核当前绑定，避免旧请求覆盖已轮换凭据的设备。恢复时沿用设备 ID，
+  // 缺头只保留绑定边界之后观察到的版本。034 仅在值真正变化时撤销采用。
   await env.DB.prepare(
     `INSERT INTO device_account_capabilities_v2
       (profile_id, device_id, capability_version, extension_version, first_seen_at, last_seen_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+     SELECT d.profile_id, d.id, ?3,
+       COALESCE(?4, CASE WHEN prior.last_seen_at > MAX(d.created_at,
+           COALESCE(d.last_recovered_at, 0), COALESCE(d.unbound_at, 0))
+         THEN prior.extension_version END), ?5, ?5
+       FROM devices d
+       LEFT JOIN device_account_capabilities_v2 prior
+         ON prior.profile_id = d.profile_id AND prior.device_id = d.id
+      WHERE d.profile_id = ?1 AND d.id = ?2 AND d.device_token = ?6 AND COALESCE(d.status, 'bound') = 'bound'
      ON CONFLICT(profile_id, device_id) DO UPDATE SET
        capability_version = MAX(device_account_capabilities_v2.capability_version, excluded.capability_version),
        extension_version = excluded.extension_version,
        last_seen_at = excluded.last_seen_at`
-  ).bind(device.profileId, device.deviceId, capabilityVersion, extensionVersion, now, now).run();
+  ).bind(device.profileId, device.deviceId, capabilityVersion, extensionVersion, now, token).run();
 }
 
 async function readManifest(env: Env, id: string, profileId: string, deviceId: string): Promise<ManifestRow | null> {

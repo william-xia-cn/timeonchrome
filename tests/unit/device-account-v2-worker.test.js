@@ -127,7 +127,7 @@ function makeDb() {
   };
 }
 
-async function loadRouter(shared) {
+async function loadRouter(shared, identity) {
   const source = fs.readFileSync(path.join(__dirname, '..', '..', 'workers', 'src', 'routes', 'deviceAccountsV2.ts'), 'utf8');
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -137,7 +137,8 @@ async function loadRouter(shared) {
     if (id === '../db/middleware') return {
       json: (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }),
     };
-    if (id === './deviceIdentity') return {
+    if (id === '../services/effectiveGate') return { webPending: async () => false };
+    if (id === './deviceIdentity') return identity || {
       verifyDeviceTokenFromRequest: async () => ({ profileId: 'profile-test', deviceId: 'device-test', unbound: false }),
       deviceUnboundResponse: () => new Response('{}', { status: 403 }),
     };
@@ -156,6 +157,106 @@ async function loadRouter(shared) {
   };
   new Function('require', 'module', 'exports', compiled)(routeRequire, routeModule, routeModule.exports);
   return routeModule.exports.deviceAccountsV2Router;
+}
+
+// 真实设备鉴权和 V2 路由，快照内容独立模拟。仅使用内存 SQLite 和现有触发器。
+async function checkVersionBinding(shared) {
+  const assert = require('node:assert/strict');
+  const raw = new (require('node:sqlite').DatabaseSync)(':memory:');
+  const workers = path.resolve(__dirname, '../../workers');
+  const read = name => fs.readFileSync(path.join(workers, name), 'utf8');
+  const identity = { exports: {} };
+  new Function('require', 'module', 'exports', ts.transpileModule(read('src/routes/deviceIdentity.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText)(() => ({ json: (body, status) => Response.json(body, { status }) }), identity, identity.exports);
+  const router = await loadRouter(shared, identity.exports);
+  raw.exec(`CREATE TABLE profiles(id TEXT PRIMARY KEY);
+    INSERT INTO profiles VALUES ('p'),('q');
+    CREATE TABLE devices(id TEXT PRIMARY KEY,profile_id TEXT,device_token TEXT UNIQUE,status TEXT,
+      monitoring_enabled INTEGER,last_seen INTEGER,created_at INTEGER,last_recovered_at INTEGER,unbound_at INTEGER);
+    INSERT INTO devices VALUES ('a','p','a1','bound',1,0,1,NULL,NULL),('b','p','b1','bound',1,0,1,NULL,NULL),
+      ('c','q','c1','bound',1,0,1,NULL,NULL);`);
+  raw.exec(read('migrations/027_device_account_capabilities_v2.sql'));
+  const gate = read('migrations/034_effective_web_usage.sql');
+  raw.exec(gate.slice(gate.indexOf('CREATE TABLE effective_web_client_v1')));
+  let beforeRegister;
+  const DB = { prepare(sql) {
+    const statement = raw.prepare(sql);
+    return { bind(...values) {
+      const args = sql.includes('?1') ? [Object.fromEntries(values.map((v,i) => ['?' + (i+1),v]))] : values;
+      return {
+        first: async () => statement.get(...args) || null,
+        run: async () => {
+          if (beforeRegister && sql.includes('INSERT INTO device_account_capabilities_v2')) {
+            const action = beforeRegister;
+            beforeRegister = null;
+            action();
+          }
+          return statement.run(...args);
+        },
+      };
+    } };
+  } };
+  const snapshot = async (token, version, expected = 200) => {
+    const headers = { authorization: 'Bearer ' + token };
+    if (version !== undefined) headers['X-TimeOnChrome-Version'] = version;
+    const response = await router.handle(new Request('https://worker.test/device/accounts/v2/snapshot', { headers }), { DB });
+    assert.equal(response.status, expected);
+  };
+  const row = (device='a', profile='p') => raw.prepare(
+    'SELECT * FROM device_account_capabilities_v2 WHERE device_id=? AND profile_id=?').get(device,profile);
+  const client = () => raw.prepare("SELECT * FROM effective_web_client_v1 WHERE device_id='a' AND profile_id='p'").get();
+  const enroll = version => raw.prepare("INSERT INTO effective_web_client_v1 VALUES('p','a','2026-12-14',?,4,'sample',111,112)").run(version);
+  await snapshot('a1','1.7.68');
+  assert.equal(row().extension_version,'1.7.68');
+  enroll('1.7.68');
+  const original = client();
+  for (let n=0; n<3; n++) {
+    await snapshot('a1');
+    assert.equal(row().extension_version,'1.7.68');
+    assert.deepEqual(client(),original);
+  }
+  for (const bad of ['', '  ', '1.7.68-beta', '1.7.69, 1.7.68', '2.0.0.'+'7'.repeat(40), '1.7.65536']) {
+    await snapshot('a1',bad);
+    await snapshot('b1',bad);
+    assert.equal(row().extension_version,'1.7.68');
+    assert.equal(row('b').extension_version,null);
+    assert.equal(row('b').capability_version,1);
+    assert.deepEqual(client(),original);
+  }
+  await snapshot('c1');
+  assert.equal(row('c','q').extension_version,null);
+  await snapshot('bad', '9.0.0',401);
+  await snapshot('a1','1.7.68');
+  assert.deepEqual(client(),original);
+  for (const version of ['1.7.69','1.7.30']) {
+    await Promise.all([snapshot('a1'),snapshot('a1',version),snapshot('a1')]);
+    assert.equal(row().extension_version,version);
+    assert.equal(row().capability_version,2);
+    assert.equal(client(),undefined);
+    enroll(version);
+  }
+  beforeRegister = () => raw.prepare("UPDATE devices SET device_token='a2',last_recovered_at=? WHERE id='a'").run(Date.now());
+  await snapshot('a1','1.7.70');
+  assert.equal(row().extension_version,'1.7.30');
+  assert.equal(client(),undefined);
+  await snapshot('a1','1.7.70',401);
+  await snapshot('a2');
+  assert.equal(row().extension_version,null);
+  await snapshot('a2','1.7.68');
+  assert.equal(row().extension_version,'1.7.68');
+  beforeRegister = () => raw.exec("UPDATE devices SET profile_id='q' WHERE id='a'");
+  await snapshot('a2','1.7.71');
+  assert.equal(row().extension_version,'1.7.68');
+  await snapshot('a2');
+  assert.equal(row('a','q').extension_version,null);
+  await snapshot('a2','1.7.68.1');
+  assert.equal(row('a','q').extension_version,'1.7.68.1');
+  raw.exec("UPDATE devices SET status='unbound' WHERE id='a'");
+  await snapshot('a2','1.7.72',403);
+  assert.equal(row('a','q').extension_version,'1.7.68.1');
+  raw.close();
+  console.log('PASS Guardian V2 缺头、三次快照、异常版本、同档案隔离、版本变化撤销、并发恢复与跨档案');
 }
 
 function makeRows(total = 60) {
@@ -198,6 +299,7 @@ function check(label, condition, detail = '') {
 
 (async () => {
   const shared = loadSharedModule();
+  await checkVersionBinding(shared);
   const router = await loadRouter(shared);
   const db = makeDb();
   const rows = sortRows(shared, makeRows());
