@@ -318,6 +318,12 @@ async function checkGate(){
     method:'POST',body:JSON.stringify({childId:'p',accountId,activate:true})}));
   assert.equal((await requestActivation('other')).status,404);
   assert.deepEqual(gateReads,['owner']);
+  gateReads.length=0;
+  // 版本变化会通过触发器作废已采用记录，连同该独立预检场景一起回滚。
+  raw.exec("SAVEPOINT stale_web; UPDATE device_account_capabilities_v2 SET extension_version='1.7.67'");
+  assert.deepEqual(await (await requestActivation('parent')).json(),{active:false,ready:false,preparing:true,week});
+  assert.deepEqual(gateReads,['owner']);
+  raw.exec('ROLLBACK TO stale_web; RELEASE stale_web');
   const native=async(machineId,user,assignment,version,revision=zenVersion())=>{
     const m={accountId:'parent',machineId};
     const challenge=await rt.appOffer(target,m,'p',user,assignment,revision,new Request('https://fixture/',{
@@ -336,13 +342,17 @@ async function checkGate(){
   raw.exec("UPDATE runtime_machines_v2 SET service_version='0.1.92.0' WHERE id='m'");
   const m=await mac();
   await inactive();
+  gateReads.length=0;
   assert.equal(await m.ack(),null);
+  assert.deepEqual(gateReads,['owner','runtime']);
   assert(raw.prepare('SELECT 1 FROM effective_app_week_history_v1 WHERE child=?').get('p'));
   await inactive();
   assert.equal(zenVersion(),1);
   assert.equal((await (await accept((await receipt()))).json()).state,'pending');
   assert.equal((await (await win()).ack()).state,'pending');
+  gateReads.length=0;
   assert.equal((await (await mac()).ack()).state,'active');
+  assert.deepEqual(gateReads,['owner','runtime','devices','other']);
   await active();
   gateReads.length=0;
   const activation=await requestActivation('parent');

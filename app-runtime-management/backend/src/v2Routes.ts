@@ -1,4 +1,4 @@
-import {appOffer,appAck,appQuotaGuard,reconcileSafety} from './effectiveGate';
+import {appOffer,appAck,appQuotaGuard,reconcileSafety,beijingWeek} from './effectiveGate';
 import { requireAccountModule, requireMachine, requireEffectiveSource } from './auth';
 import {readNativeApplicationStatisticsSeconds as effectiveStats,readEffectiveSourceWeek} from './applicationStatisticsNative';
 import {effectiveRevision,pendingGroup,type Projection} from './effectiveApplication';
@@ -599,7 +599,7 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
   const user=url.searchParams.get('localUserId')??'',versionText=url.searchParams.get('assignmentVersion')??'';
   const validSourceKey=/^[A-Za-z0-9_-]{32,128}$/.test(user)&&/^[1-9][0-9]*$/.test(versionText)&&Number.isSafeInteger(Number(versionText));
   const bound=effectiveRoute&&!evidencePost&&validSourceKey&&request.method===(receipt?'POST':'GET')
-      ?await requireEffectiveSource(request,env.RUNTIME_DB,user,Number(versionText)):null;
+      ?await requireEffectiveSource(request,env.RUNTIME_DB,user,Number(versionText),receipt?'ack':{week:beijingWeek(nowMs)}):null;
   const machine = bound?.machine??await requireMachine(request, env.RUNTIME_DB, nowMs,
     !effectiveRoute && !dailyRestRequest && url.pathname !== '/v2/machines/heartbeat'
       && url.pathname !== '/v2/machines/source-statistics'
@@ -643,12 +643,12 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
           {onlySource,fixedIdentityOnly:true,effective});
         if(!effective.accepted)throw new HttpError(409,'STALE_EVIDENCE','未找到当前来源证据请求。');
       }else{
-        ({revision,projections}=await readEffectiveSourceWeek(env,machine.accountId,assignment.child_id,dates,onlySource));
+        ({revision,projections}=await readEffectiveSourceWeek(env,machine.accountId,assignment.child_id,dates,onlySource,bound?.pending));
       }
       const days=projections.map(p=>p.day),evidenceRequests=projections.flatMap(p=>p.request?[p.request]:[]);
       const current=post
         ?{child:(await readAssignment())?.child_id,machine:await requireMachine(request,env.RUNTIME_DB,nowMs,false),revision}
-        :await requireEffectiveSource(request,env.RUNTIME_DB,localUserId,assignmentVersion,true);
+        :await requireEffectiveSource(request,env.RUNTIME_DB,localUserId,assignmentVersion,'verify');
       if(current.child!==assignment.child_id||current.machine.machineId!==machine.machineId||
          current.machine.accountId!==machine.accountId||current.revision!==revision)
         throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');

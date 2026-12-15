@@ -4,7 +4,7 @@ import {HttpError} from './http';
 import {decisionQuery,policyQuery,effectiveApplicationDay,effectiveRevision,pendingGroup,type Projection,type EffectiveWeekReads,type Source,type HourUsage,type ProjectedRow} from './effectiveApplication';
 import type {ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
 import { isReadableApplicationAccountSnapshot } from './applicationAccountPublication';
-import {readSettledApplicationWeek} from './effectiveGate';
+import {readSettledApplicationWeek,type SafetyWeek} from './effectiveGate';
 import {weekStartBlocks,weekStartQuery,type PolicyVersion} from './effectiveApplicationHistory';
 import {retirementTable,retirementRecord,type ApplicationLedgerRetirement,readApplicationLedgerRetirement, isV3OnlyApplicationManifest } from './applicationLedgerRetirement';
 import {nativeApplicationManagementTargetKey,type NativeApplicationManagementTarget} from '@timeonchrome/app-runtime-contracts/native-application-identification';
@@ -105,7 +105,7 @@ function chunkQuery(db:D1Database,id:string){
 
 // 仅机器 GET，调用者已核实当前周与受保护分配。两批查询之间的发布变化由路由末尾复核。
 export async function readEffectiveSourceWeek(env:Env,account:string,child:string,
-  dates:string[],onlySource:NonNullable<Filters['onlySource']>){
+  dates:string[],onlySource:NonNullable<Filters['onlySource']>,pending?:SafetyWeek[]){
   const db=env.RUNTIME_DB,week=dates[0],start=Date.parse(week+'T00:00:00+08:00');
   const filters={onlySource,fixedIdentityOnly:true};
   const [clock,table,heads,decisions,history]=await readSettledApplicationWeek(env,account,child,week,[
@@ -113,7 +113,7 @@ export async function readEffectiveSourceWeek(env:Env,account:string,child:strin
     retirementTable(db),publicationQuery(db,account,child,week,dates[6],filters),
     decisionQuery(db,account,child,onlySource.machineId,start),
     db.prepare('SELECT 1 FROM effective_app_week_history_v1 WHERE account=? AND child=? AND week=?').bind(account,child,week)
-  ]);
+  ],pending);
   const revision=Number((clock.results[0] as {revision:number}|undefined)?.revision??0);
   const publications=heads.results as Publication[];
   if(!publications.length)return {revision,projections:[]};

@@ -46,7 +46,7 @@ export async function effectiveConsumers(db:D1Database,input:Record<string,unkno
   return {week,count:results.length,ok:ready&&prepared,historyReady:prepared};
 }
 
-type SafetyWeek={week:string;through_version:number;last_at:number};
+export type SafetyWeek={week:string;through_version:number;last_at:number};
 async function settleSafetyWeek(env:Env,account:string,child:string,{week,through_version,last_at}:SafetyWeek){
   const db=env.RUNTIME_DB;
   const response=await env.GUARDIAN_COMPUTER_USAGE.fetch(new Request('https://guardian-capability/effectiveGate',{
@@ -103,15 +103,18 @@ function pendingWeeks(db:D1Database,account:string,child:string,current:string){
     .bind(account,child,current);
 }
 
-async function reconcilePending(env:Env,account:string,child:string,pending:SafetyWeek[]){
-  const db=env.RUNTIME_DB;
+async function settlePending(env:Env,account:string,child:string,pending:SafetyWeek[]){
   for(const row of pending) {
     try{await settleSafetyWeek(env,account,child,row);}
     catch{
       throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','黑名单统计决定待核。');
     }
   }
-  if(pending.length && await db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? LIMIT 1')
+}
+
+async function reconcilePending(env:Env,account:string,child:string,pending:SafetyWeek[]){
+  await settlePending(env,account,child,pending);
+  if(pending.length && await env.RUNTIME_DB.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? LIMIT 1')
     .bind(account,child).first())throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','统计决定已变更，请重试。');
 }
 
@@ -120,13 +123,16 @@ export async function reconcileSafety(env:Env,account:string,child:string,now:nu
   await reconcilePending(env,account,child,pending.results);
 }
 
-// GET 的周依据必须来自同一批只读结果。补记会改修订或规则，命中时全部丢弃并复读。
-export async function readSettledApplicationWeek(env:Env,account:string,child:string,week:string,queries:D1PreparedStatement[]){
-  const read=()=>env.RUNTIME_DB.batch([pendingWeeks(env.RUNTIME_DB,account,child,week),...queries]);
-  const [pending,...values]=await read();
-  if(!pending.results.length)return values;
-  await reconcilePending(env,account,child,pending.results as SafetyWeek[]);
-  const [changed,...fresh]=await read();
+// GET 补记后将全范围待补复核与周依据放进同一读视图。未消化的周或新保存留到下一次。
+export async function readSettledApplicationWeek(env:Env,account:string,child:string,week:string,
+  queries:D1PreparedStatement[],pending?:SafetyWeek[]){
+  const db=env.RUNTIME_DB;
+  const weeks=pending??(await pendingWeeks(db,account,child,week).all<SafetyWeek>()).results;
+  await settlePending(env,account,child,weeks);
+  const [changed,...fresh]=await db.batch([
+    db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? LIMIT 1').bind(account,child),
+    ...queries
+  ]);
   if(changed.results.length)throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','统计决定已变更，请重试。');
   return fresh;
 }

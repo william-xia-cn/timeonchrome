@@ -2,7 +2,7 @@ import type { AccountModuleClaims, DeviceSelfResponse, MachineSelfResponse } fro
 import { sha256Hex, timingSafeSecretEquals } from './crypto';
 import { HttpError } from './http';
 import { authenticateDevice } from './repository';
-import { authenticateEffectiveSource, authenticateMachine } from './v2Repository';
+import { authenticateEffectiveSource, authenticateMachine, type EffectiveRead } from './v2Repository';
 import type { ModuleClaims } from './contracts';
 
 export async function requireAdmin(
@@ -134,8 +134,8 @@ function machineToken(request:Request){
   return match[1];
 }
 
-export async function requireEffectiveSource(request:Request,db:D1Database,user:string,version:number,verify=false){
-  const binding=await authenticateEffectiveSource(db,machineToken(request),user,version,verify);
+export async function requireEffectiveSource(request:Request,db:D1Database,user:string,version:number,mode:EffectiveRead){
+  const binding=await authenticateEffectiveSource(db,machineToken(request),user,version,mode);
   if(!binding)throw new HttpError(401,'UNAUTHORIZED','Runtime machine authentication failed.');
   return binding;
 }

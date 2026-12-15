@@ -20,15 +20,20 @@ export async function activeWeb(db:D1Database,child:string,week:string) {
 }
 
 // 从绑定清单出发，不能从本周有流量或已发回执的子集出发。
-async function webStatus(db:D1Database,policy:Rollout,now:number) {
-  const rows=await db.prepare(`SELECT d.id,c.extension_version,v.client_version,v.adopted,v.revision,
+type WebClient={extension_version:string;client_version:string;adopted:number;revision:number;current_revision:number};
+const webClients=`SELECT 1 AS present,d.id,c.extension_version,v.client_version,v.adopted,v.revision,
     COALESCE(k.revision,0) AS current_revision FROM devices d
     LEFT JOIN device_account_capabilities_v2 c ON c.profile_id=d.profile_id AND c.device_id=d.id
-    LEFT JOIN effective_web_client_v1 v ON v.profile_id=d.profile_id AND v.device_id=d.id AND v.week=?
+    LEFT JOIN effective_web_client_v1 v ON v.profile_id=d.profile_id AND v.device_id=d.id AND v.week=?1
     LEFT JOIN effective_web_clock_v1 k ON k.profile_id=d.profile_id
-    WHERE d.profile_id=? AND COALESCE(d.status,'bound')='bound' AND COALESCE(d.monitoring_enabled,1)<>0 LIMIT 129`)
-    .bind(policy.week,policy.childId).all<{extension_version:string;client_version:string;adopted:number;revision:number;current_revision:number}>();
-  return {count:rows.results.length,ok:rows.results.length<=128 && rows.results.every(v=>
+    WHERE d.profile_id=?2 AND COALESCE(d.status,'bound')='bound' AND COALESCE(d.monitoring_enabled,1)<>0`;
+
+async function webStatus(db:D1Database,policy:Rollout,now:number) {
+  const rows=await db.prepare(webClients+' LIMIT 129').bind(policy.week,policy.childId).all<WebClient>();
+  return checkWebClients(rows.results,policy,now);
+}
+function checkWebClients(rows:WebClient[],policy:Rollout,now:number){
+  return {count:rows.length,ok:rows.length<=128 && rows.every(v=>
     v.extension_version===policy.web&&v.client_version===policy.web&&v.adopted>now-lifetime&&v.adopted<=now&&v.revision===v.current_revision)};
 }
 
@@ -41,11 +46,18 @@ export async function webGate(env:ComputerUsageEnv,child:string,now:number,activ
 // 仅 Runtime 私有激活请求。归属和周标记在同一读视图内验证，未授权时不调用终端服务。
 export async function runtimeActivationGate(env:ComputerUsageEnv,child:string,account:string,now:number){
   const week=getBeijingWeekForTimestamp(now).weekStart;
-  const owned=await env.DB.prepare(`SELECT p.account_id,EXISTS(
-      SELECT 1 FROM effective_web_week_v1 w WHERE w.profile_id=p.id AND w.week=?3
-    ) AS active FROM profiles p WHERE p.id=?1 AND p.account_id=?2`)
-    .bind(child,account,week).first<{account_id:string;active:number}>();
+  const policy=plan(env,child,week);
+  // 无归属、无计划或已启用的周不预读设备。LEFT JOIN 的空行不算作设备。
+  const {results}=await env.DB.prepare(`WITH owned AS (
+    SELECT p.account_id,EXISTS(SELECT 1 FROM effective_web_week_v1 w WHERE w.profile_id=p.id AND w.week=?1) AS active
+    FROM profiles p WHERE p.id=?2 AND p.account_id=?3
+  ) SELECT owned.*,clients.* FROM owned LEFT JOIN (
+    ${webClients} AND ?4=1 AND EXISTS(SELECT 1 FROM owned WHERE active=0) LIMIT 129
+  ) clients ON 1`).bind(week,child,account,policy?1:0).all<WebClient&{account_id:string;active:number;present:number|null}>();
+  const owned=results[0];
   if(!owned)return null;
+  if(policy&&!owned.active&&!checkWebClients(results.filter(r=>r.present===1),policy,now).ok)
+    return {active:false,ready:false,week,preparing:true} as Gate;
   return resolveWebGate(env,child,now,true,account,week,!!owned.active,owned.account_id);
 }
 
@@ -58,7 +70,7 @@ async function resolveWebGate(env:ComputerUsageEnv,child:string,now:number,activ
   try{
     const owner=verifiedOwner??await env.DB.prepare('SELECT account_id FROM profiles WHERE id=?').bind(child).first<string>('account_id');
     if(!owner || account!==undefined&&owner!==account || !env.RUNTIME_COMPUTER_USAGE?.fetch)return preparing;
-    if(activate&&!active&&!(await webStatus(env.DB,policy,now)).ok)return preparing;
+    if(activate&&!active&&verifiedOwner===undefined&&!(await webStatus(env.DB,policy,now)).ok)return preparing;
     const response=await env.RUNTIME_COMPUTER_USAGE.fetch(new Request('https://runtime-capability/effectiveConsumers',{
       method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId:owner,childId:child,week,
         windows:policy.windows,macos:policy.macos,...(activate?{prepareHistory:true}:{})})}));

@@ -47,7 +47,7 @@ async function basis(child:string|undefined,d=date,revision=1,combined=true,clas
       specialTotal:combined?20:0,complete:true,reasonCodes:[]}},rows);
 }
 
-async function fixture(activeWeek=true){
+async function fixture(activeWeek=true,priorActive=true){
   const machineId=crypto.randomUUID(),accountId=crypto.randomUUID(),child=crypto.randomUUID(),token=crypto.randomUUID();
   const scope={machineId,localUserId:local,assignmentVersion:1};
   await db.prepare(`INSERT INTO runtime_machines_v2(id,account_id,platform,token_hash,last_seen_at_ms,created_at_ms,updated_at_ms)
@@ -66,7 +66,9 @@ async function fixture(activeWeek=true){
         RUNTIME_DB:db, GUARDIAN_COMPUTER_USAGE:{fetch:async()=>Response.json({
           active:true,ready:true,week:beijingWeek(at)})}
       } as unknown as Env);
-  await save(0,'app-c','other',observed,true);
+  if(priorActive)await save(0,'app-c','other',observed,true);
+  else await putNativeApplicationChanges(db,accountId,child,appPolicyEtag(0),{
+    nativeApplicationChanges:[{target:{machineId,nativeId:'app-c'},classification:'other',specialApplication:true}]},observed);
   // 已启用周的投影用例，首次安全保存不再负责查询周标记。
   if(activeWeek)await db.prepare('INSERT OR IGNORE INTO effective_app_week_v1 VALUES(?,?,?)').bind(accountId,child,week).run();
   async function publish(d=date,rev=1,combined=true,user=local,versions=[1],pairOnly=false,omitChild=false){
@@ -412,6 +414,26 @@ it('R5 断联后首个机器周读补记拉黑，管理明细、周额度与撤�
   expect(await original()).toEqual(frozen);
 });
 
+it('机器 GET 补记仅消费已核实版本，等待期间的撤销留给下一轮',async()=>{
+  const f=await fixture(false);
+  await f.publish(week,1,false);
+  await f.save(1,'app-a','blocked');
+  let lookups=0;
+  const target={RUNTIME_DB:db,GUARDIAN_COMPUTER_USAGE:{fetch:async(req:Request)=>{
+    expect(await req.json()).toEqual({accountId:f.accountId,childId:f.child,lookupWeek:week});
+    if(++lookups===1)await f.save(2,'app-a','study');
+    return Response.json({accountId:f.accountId,childId:f.child,week,activatedAt:dayStart(week),checkedAt:now});
+  }}} as unknown as Env;
+  const get=()=>routeV2(new Request('https://test/v2/machines/effective-usage/v1?localUserId='+local+
+    '&assignmentVersion=1&weekStart='+week,{headers:{authorization:'Bearer '+f.token}}),target,now);
+  await expect(get()).rejects.toMatchObject({code:'SOURCE_STATISTICS_UNAVAILABLE'});
+  const pending=()=>db.prepare('SELECT version FROM effective_app_safety_pending_v1 WHERE child=?').bind(f.child).all();
+  expect((await pending()).results).toEqual([{version:3}]);
+  expect(await (await get())!.json()).toMatchObject({days:[{buckets:{study:60,rest:0}}]});
+  expect(lookups).toBe(2);
+  expect((await pending()).results).toHaveLength(0);
+});
+
 it('R5 首次启用从不可变策略恢复本周 Zen 式拉黑，复用统计和终端证据接口',async()=>{
   const f=await fixture(false);
   const {id}=await f.publish(week,1,false);
@@ -487,6 +509,20 @@ it('周初已有黑名单也按休息投影，撤销只改当周派生桶',async
   expect((await f.get()).days[0]).toMatchObject({buckets:{rest:60,other:0},totalSeconds:60});
   await f.save(2,'app-a','study');
   expect((await f.get()).days[0]).toMatchObject({buckets:{study:60,rest:0},totalSeconds:60});
+});
+
+it('首次准备合读周初与首八个版本，跨页仍验证全部变更',async()=>{
+  const f=await fixture(false);
+  for(let version=1;version<=9;version++)await putNativeApplicationChanges(db,f.accountId,f.child,
+    appPolicyEtag(version),{nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},
+      classification:version%2?'study':'blocked'}]},start+version);
+  const observed=observeEffectiveDb();
+  await prepareApplicationWeek(observed.scoped.RUNTIME_DB,f.accountId,f.child,week,now);
+  expect(observed.counts.calls).toBe(3);
+  const {results}=await db.prepare('SELECT version,at_ms FROM effective_app_decisions_v1 WHERE child=? ORDER BY version')
+    .bind(f.child).all<{version:number;at_ms:number}>();
+  expect(results.filter(r=>r.at_ms<dayStart(week))).toEqual([{version:1,at_ms:dayStart(week)-3600000}]);
+  expect(results.filter(r=>r.at_ms>=dayStart(week)).map(r=>r.version)).toEqual([2,3,4,5,6,7,8,9,10]);
 });
 
 it('R5 首次启用与并发保存核对最新版本，未验证的版本不能获准备标记',async()=>{
@@ -760,30 +796,42 @@ it('GET 未参与预取的清单使用自己的策略版本，退役后仍按原
   expect((await f.get()).days).toEqual([before.days[0]]);
 });
 
-it('整轮高延迟：七日 GET、同一挑战 ACK、已启用周的消费者回调',async()=>{
-  const f=await fixture(),version='0.1.95.0',capability='effective-usage-1.60.1';
+it.each(['active','activate','history','safety','both'])('整轮高延迟：七日 GET 与同一挑战 ACK %s',async scenario=>{
+  const cold=scenario==='history',first=cold||scenario==='activate'||scenario==='both',safety=scenario==='safety'||scenario==='both';
+  const f=await fixture(!first,!safety),version='0.1.95.0',capability='effective-usage-1.60.1';
   for(let i=0;i<7;i++)await f.publish('2026-12-'+(14+i),i+1,false);
-  await f.save(1,'app-a','study');
-  await prepareApplicationWeek(db,f.accountId,f.child,week,now);
+  if(safety)await f.save(1,'app-a','blocked',dayStart(week)-30000);
+  if(first&&!safety)await putNativeApplicationChanges(db,f.accountId,f.child,appPolicyEtag(1),{
+    nativeApplicationChanges:[{target:{machineId:f.scope.machineId,nativeId:'app-a'},classification:'study'}]},now);
+  else if(!safety)await f.save(1,'app-a','study');
+  if(!cold)await prepareApplicationWeek(db,f.accountId,f.child,week,now);
   await db.prepare("UPDATE runtime_machines_v2 SET platform='macos',service_version=? WHERE id=?")
     .bind(version,f.scope.machineId).run();
   await db.prepare('UPDATE runtime_user_assignments_v2 SET protected=0,child_id=NULL WHERE machine_id=? AND local_user_id=?')
     .bind(f.scope.machineId,peer).run();
   const wait=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
-  // 耗时测量只加到测试代理。Guardian 的 2 次查库按当前启用周路由建模，不访问线上。
+  // 耗时测量只加到测试代理。Guardian 按 SQLite 私有入口对应场景的读写顺序建模，不访问线上。
   const latency=175;
   const get=observeEffectiveDb(undefined,latency),ack=observeEffectiveDb(undefined,latency);
   const consumers=observeEffectiveDb(undefined,latency);
   let guardian=0;
-  const guardianRead=async()=>{guardian++;await wait(latency);};
+  const guardianCall=async()=>{guardian++;await wait(latency);};
+  get.scoped.GUARDIAN_COMPUTER_USAGE={fetch:async(req:Request)=>{
+    expect(await req.json()).toEqual({accountId:f.accountId,childId:f.child,lookupWeek:'2026-12-07'});
+    await guardianCall();
+    return Response.json({accountId:f.accountId,childId:f.child,week:'2026-12-07',
+      activatedAt:dayStart('2026-12-07'),checkedAt:now});
+  }} as unknown as Env['GUARDIAN_COMPUTER_USAGE'];
   ack.scoped.GUARDIAN_COMPUTER_USAGE={fetch:async(req:Request)=>{
     expect(await req.json()).toEqual({accountId:f.accountId,childId:f.child,activate:true});
-    await guardianRead(); // 私有绑定的档案归属与本周启用标记
+    await guardianCall(); // 档案归属、周标记和首次启用前检查
     const clients=await effectiveConsumers(consumers.scoped.RUNTIME_DB,{
       accountId:f.accountId,childId:f.child,week,windows:'2.6.75.0',macos:version,prepareHistory:true
     },now);
-    expect(clients).toEqual({week,count:1,ok:true,historyReady:true});
-    await guardianRead(); // 回调之后复核网页端
+    expect(clients).toEqual({week,count:1,ok:!cold,historyReady:!cold});
+    if(!clients.ok)return Response.json({week,active:false,ready:false,preparing:true});
+    await guardianCall(); // 回调之后复核网页端
+    if(first)await guardianCall(); // 启用周标记写入
     return Response.json({week,active:true,ready:clients.ok});
   }} as unknown as Env['GUARDIAN_COMPUTER_USAGE'];
   const call=(body?:unknown)=>routeV2(new Request('https://test/v2/machines/effective-usage'+
@@ -795,18 +843,26 @@ it('整轮高延迟：七日 GET、同一挑战 ACK、已启用周的消费者�
   const res=(await call())!,challenge=res.headers.get('X-Effective-Offer');
   const {revision,days}=await res.json() as {revision:number;days:unknown[]};
   const t1=Date.now();
-  expect(days).toHaveLength(7);
+  expect(days).toHaveLength(cold?0:7);
   expect(challenge).toMatch(/^[0-9a-f-]{36}$/);
-  const accepted=await (await call({version,capability,challenge,revision,weekStart:week}))!.json();
+  const confirm=call({version,capability,challenge,revision,weekStart:week});
+  if(cold)await expect(confirm).rejects.toMatchObject({code:'STALE_RECEIPT'});
+  else expect(await (await confirm)!.json()).toEqual({state:'active',weekStart:week,revision});
   const t2=Date.now();
-  expect(accepted).toEqual({state:'active',weekStart:week,revision});
-  expect(consumers.counts).toMatchObject({calls:1,sql:3,rounds:1});
-  expect(guardian).toBe(2);
+  expect(await readPreparedWeek(db,f.accountId,f.child,week)).toBeTruthy();
+  if(cold){
+    expect(await db.prepare('SELECT 1 FROM effective_app_week_v1 WHERE child=? AND week=?').bind(f.child,week).first()).toBeNull();
+    const next=await f.get();
+    expect(next.revision).toBeGreaterThan(revision);
+    expect(next.days).toHaveLength(7);
+  }
+  if(safety)expect(await db.prepare('SELECT 1 FROM effective_app_decisions_v1 WHERE child=? AND version=2')
+    .bind(f.child).first()).toBeTruthy();
   const windows=get.counts.rounds+ack.counts.rounds+consumers.counts.rounds+guardian;
-  console.log('R5 route delayed',JSON.stringify({windows,getMs:t1-t0,ackMs:t2-t1,totalMs:t2-t0,remaining:3000-(t2-t0),
+  console.log('R5 route delayed',JSON.stringify({scenario,windows,get:get.counts.calls,ack:ack.counts.calls,callback:consumers.counts.calls,guardian,getMs:t1-t0,ackMs:t2-t1,totalMs:t2-t0,remaining:3000-(t2-t0),
     afterNetworkAllowance:3000-(t2-t0)-200}));
   // CI 调度可能影响墙钟，仅锁住数据库轮次和模拟预算，不冒充生产 SLA。
-  expect(windows*latency).toBeLessThanOrEqual(2275);
+  expect(windows).toBe(({active:13,activate:15,history:14,safety:15,both:17})[scenario]);
 },10000);
 
 it('GET 批读仍拒绝有效格式的无效凭据、旧分配和缺失分块',async()=>{

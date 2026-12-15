@@ -44,11 +44,16 @@ export const sameDecisionOnConflict=`ON CONFLICT(account,child,machine,version,n
 export async function prepareApplicationWeek(db:D1Database,account:string,child:string,week:string,now:number):Promise<void> {
   const start=Date.parse(week+'T00:00:00+08:00');
   const end=start+7*86400000;
-  const {head,first}=await db.prepare(`SELECT COALESCE(MAX(version),0) AS head,
-    MIN(CASE WHEN effective_at_ms>=?3 THEN version END) AS first
-    FROM runtime_child_app_policy_versions_v1 WHERE account_id=?1 AND child_id=?2`)
-    .bind(account,child,start).first<{head:number;first:number|null}>() ?? {head:0,first:null};
-
+  // 同一读视图取版本上界、周初基线和首批至多 8 个周内版本。空历史仍返回上界。
+  const {results:initial}=await db.prepare(`WITH bounds AS (
+    SELECT COALESCE(MAX(version),0) AS head,MIN(CASE WHEN effective_at_ms>=?3 THEN version END) AS first
+    FROM runtime_child_app_policy_versions_v1 WHERE account_id=?1 AND child_id=?2
+  ) SELECT b.head,b.first,p.version,p.payload_json,p.payload_hash,p.effective_at_ms
+    FROM bounds b LEFT JOIN runtime_child_app_policy_versions_v1 p
+    ON p.account_id=?1 AND p.child_id=?2 AND p.version>=1
+    AND p.version BETWEEN COALESCE(b.first,b.head+1)-1 AND COALESCE(b.first+7,b.head)
+    ORDER BY p.version`).bind(account,child,start).all<PolicyVersion&{head:number;first:number|null}>();
+  const {head,first}=initial[0]!;
   const firstVersion=first??head+1;
   let previous=new Map<string,Configuration>();
   let previousAt=0;
@@ -56,8 +61,8 @@ export async function prepareApplicationWeek(db:D1Database,account:string,child:
     FROM runtime_child_app_policy_versions_v1 WHERE account_id=?1 AND child_id=?2
     AND version BETWEEN ?3 AND ?4 ORDER BY version`).bind(account,child,from,to).all<PolicyVersion>();
   if(firstVersion>1){
-    const {results:[baseline]}=await readRange(firstVersion-1,firstVersion-1);
-    if(!baseline||baseline.effective_at_ms>=start)throw Error('Missing application policy baseline');
+    const baseline=initial[0]!;
+    if(baseline.version!==firstVersion-1||baseline.effective_at_ms>=start)throw Error('Missing application policy baseline');
     previous=await parseVersion(baseline);
     previousAt=baseline.effective_at_ms;
   }
@@ -65,7 +70,7 @@ export async function prepareApplicationWeek(db:D1Database,account:string,child:
   const decisions:Decision[]=[];
   for(let page=firstVersion;page<=head;page+=8){
     const last=Math.min(page+7,head);
-    const {results}=await readRange(page,last);
+    const results=page===firstVersion?initial.slice(firstVersion>1?1:0):(await readRange(page,last)).results;
     if(results.length!==last-page+1)throw Error('Application policy history is incomplete');
     for(const [index,row] of results.entries()){
       if(row.version!==page+index||row.effective_at_ms<start||row.effective_at_ms>=end||
