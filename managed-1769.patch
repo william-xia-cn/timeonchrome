@@ -1,0 +1,32 @@
+diff --git a/extension/infra/cloud-sync.js b/extension/infra/cloud-sync.js
+index 4a4ca7f..a0550b5 100644
+--- a/extension/infra/cloud-sync.js
++++ b/extension/infra/cloud-sync.js
+@@ -446,9 +446,13 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
+   try {
+     if (signal?.aborted) return { ok: false, errorCode: 'shared_access_cancelled' };
+     const effective = path.startsWith('/device/effective-usage/v1?');
++    const snapshot = path.startsWith('/device/accounts/v2/snapshot?');
++    const clientVersion = effective || snapshot ? getCloudClientVersion() : null;
+     const response = await fetch(`${apiBase}${path}`, {
+       method: body === undefined ? 'GET' : 'POST',
+-      headers: { ...(effective ? { 'X-Effective-Consumer':'effective-usage-1.60.1', 'X-TimeOnChrome-Version':getCloudClientVersion() } : {}), Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
++      headers: { ...(effective ? { 'X-Effective-Consumer':'effective-usage-1.60.1', 'X-TimeOnChrome-Version':clientVersion }
++        : snapshot && clientVersion ? { 'X-TimeOnChrome-Version': clientVersion } : {}),
++        Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+       ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal,
+       redirect: 'error', cache: 'no-store',
+     });
+diff --git a/extension/manifest.json b/extension/manifest.json
+index 6a951a3..e586255 100644
+--- a/extension/manifest.json
++++ b/extension/manifest.json
+@@ -1,7 +1,7 @@
+ {
+   "manifest_version": 3,
+   "name": "TimeOnChrome",
+-  "version": "1.7.68",
++  "version": "1.7.69",
+   "description": "上网时间管理助手 - 学习模式、时长统计、智能提醒",
+   "update_url": "https://timeonchrome-update.pages.dev/timeonchrome/update.xml",
+   "incognito": "split",
