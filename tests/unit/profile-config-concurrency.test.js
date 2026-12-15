@@ -131,6 +131,18 @@ function loadCore(file) {
   return exports;
 }
 const siteCore = loadCore(path.join(root, 'extension/core/site-classification.js'));
+// 仅替换外部依赖，名单合并、派生字段剥离与主机变更计算使用实际实现。
+function loadSiteModule(file) {
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root, 'workers/src', file), 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText, { exports, URL, require: () => ({}) });
+  return exports;
+}
+const systemAccess = loadSiteModule('config/system-access-config.ts');
+const webUsage = loadSiteModule('services/effectiveWebUsage.ts');
+const defaults = { defaultStudySites: [], defaultCompositeSites: [], defaultUserCompositeSites: [],
+  defaultRestrictedEntertainmentSites: [], defaultBlockedSites: [] };
 const workerExports = {};
 vm.runInNewContext(ts.transpileModule(profiles, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
@@ -141,16 +153,12 @@ vm.runInNewContext(ts.transpileModule(profiles, {
       json: (body, status = 200) => Response.json(body, { status }),
       verifyAccountToken: async request => request.headers.get('x-test-account'),
     };
-    if (name === '../services/effectiveWebUsage') return {
-      configuredBlockedHosts: () => [],
-      webDecisionChanges: () => [],
-    };
+    if (name === '../services/effectiveWebUsage') return webUsage;
+    if (name === '../services/effectiveGate') return { webWrites: async () => true };
     if (name.endsWith('/site-classification.js')) return siteCore;
     if (name.endsWith('/downtime-config.js')) return loadCore(path.join(root, 'pages/downtime-config.js'));
     if (name.endsWith('/system-access-config')) return {
-      getSystemAccessConfig: async () => ({ defaultStudySites: [], defaultCompositeSites: [], defaultUserCompositeSites: [], defaultRestrictedEntertainmentSites: [], defaultBlockedSites: [] }),
-      mergeWithDefaults: (custom, defaults) => [...new Set([...custom, ...defaults])],
-      stripDerivedSiteAccessFields: value => value,
+      ...systemAccess, getSystemAccessConfig: async () => defaults,
     };
     return {};
   },
@@ -176,7 +184,10 @@ async function verifyOtherUsageRoute() {
       try {
         const results = statements.map(({ sql, args }) => {
           const before = store.prepare('SELECT total_changes() AS count').get().count;
-          store.prepare(sql).run(...args);
+          // D1 接受位置绑定，node:sqlite 的 ?1 等编号占位符需要按名称绑定。
+          const bindings = sql.includes('?1')
+            ? [Object.fromEntries(args.map((value, index) => ['?' + (index + 1), value]))] : args;
+          store.prepare(sql).run(...bindings);
           return { meta: { changes: store.prepare('SELECT total_changes() AS count').get().count - before } };
         });
         store.exec('COMMIT'); return results;
@@ -187,7 +198,7 @@ async function verifyOtherUsageRoute() {
   const current = () => store.prepare('SELECT config,version FROM profiles WHERE id=?').get('child-a');
   const put = async (data, options = {}) => workerExports.profilesRouter.handle(new Request('https://fixture.test/profiles/child-a/config', {
     method: 'PUT', headers: { 'Content-Type': 'application/json', 'x-test-account': options.account || 'family-a' },
-    body: JSON.stringify({ data, expectedVersion: options.version ?? current().version, sourceAction: 'access_config_import' }),
+    body: JSON.stringify({ data, expectedVersion: options.version ?? current().version, sourceAction: options.action || 'access_config_import' }),
   }), env);
   let response = await workerExports.profilesRouter.handle(new Request('https://fixture.test/profiles/child-a/config', { method: 'PUT' }), env);
   assert.equal(response.status, 401); assert.equal(current().version, 1);
@@ -216,7 +227,10 @@ async function verifyOtherUsageRoute() {
   assert.equal(saved.siteUsageClassificationRulesV1[1].normalizedValue, 'https://other.test/settings');
   assert.equal(saved.siteUsageClassificationRulesV1[1].requestId, undefined);
   assert.match(saved.siteUsageClassificationRulesV1[1].id, /^usage_rule_/);
-  assert.deepStrictEqual(saved.timeQuota, original.timeQuota); assert.deepStrictEqual(saved.studyList, original.studyList);
+  assert.deepStrictEqual(saved.timeQuota, original.timeQuota);
+  assert.equal(saved.studyList, undefined, '真实写入不持久化派生名单');
+  assert.deepStrictEqual(saved.customStudyList, original.studyList);
+  assert.deepStrictEqual(Array.from(systemAccess.mergeWithDefaults(saved.customStudyList, defaults.defaultStudySites)), original.studyList);
   const stableVersion = current().version;
   response = await put({ siteUsageClassificationRulesV1: saved.siteUsageClassificationRulesV1.map(({ classification, targetType, normalizedValue }) => ({ classification, targetType, normalizedValue })) });
   assert.equal(response.status, 200); assert.equal((await response.json()).noChange, true); assert.equal(current().version, stableVersion);
@@ -307,6 +321,58 @@ async function verifyOtherUsageRoute() {
   assert.equal(response.status, 409, 'zero CAS writes must still reject a concurrent version change');
   assert.equal((await response.json()).code, 'PROFILE_CONFIG_VERSION_CONFLICT');
   assert.equal(JSON.parse(current().config).domainQuotas['should-not-apply.test'], undefined);
+  await verifySiteSave(store, current, put);
   store.close(); console.log('[Other Usage Profile Route] owner/version/validation/preserve/replace/delete/audit passed');
+}
+
+async function verifySiteSave(store, current, put) {
+  const target = 'msn.yidianzixun.com';
+  const rule = (normalizedValue, decision, targetType = 'host') => ({ targetType, normalizedValue, decision });
+  const keep = [rule('games.test', 'reject'), rule('sibling.yidianzixun.com', 'study'),
+    rule('https://' + target + '/article', 'study', 'url')];
+  const original = { customStudyList: [target, 'legacy.test'], customCompositeList: [],
+    customRestrictedEntertainmentList: ['games.test'], customBlockedSites: [],
+    siteClassificationRulesV1: [rule(target, 'study'), ...keep] };
+  defaults.defaultUserCompositeSites = ['legacy.test', 'other.test'];
+  store.exec('CREATE TABLE effective_web_decisions_v1(profile_id TEXT, host TEXT, decision TEXT, at_ms INTEGER, profile_version INTEGER)');
+  store.prepare('UPDATE profiles SET config=?,version=version+1 WHERE id=?').run(JSON.stringify(original), 'child-a');
+  const before = current();
+  const action = 'site_access_save';
+  const proposed = { ...original, customStudyList: ['legacy.test'], siteClassificationRulesV1: keep,
+    customRestrictedEntertainmentList: ['games.test', target] };
+  const save = (data, options = {}) => put(data, { action, ...options });
+  assert.equal((await save(proposed, { account: 'family-b' })).status, 404);
+  assert.equal((await save(proposed, { version: before.version - 1 })).status, 409);
+  assert.equal((await put(proposed)).status, 400, '导入不豁免旧冲突');
+  for (const [delta, key] of [
+    [{ customStudyList: ['legacy.test', target] }, 'host:' + target],
+    [{ customStudyList: ['other.test'] }, 'host:other.test'],
+    [{ customStudyList: [], customBlockedSites: ['legacy.test'] }, 'host:legacy.test'],
+    [{ customBlockedSites: ['legacy.test'] }, 'host:legacy.test'],
+    [{ customStudyList: ['legacy.test', 'games.test'] }, 'host:games.test'],
+    [{ siteClassificationRulesV1: [...keep, rule('https://' + target + '/article', 'composite', 'url')] },
+      'url:https://' + target + '/article'],
+  ]) {
+    const rejected = await save({ ...proposed, ...delta });
+    assert.equal(rejected.status, 400);
+    const body = await rejected.json();
+    assert.equal(body.error, 'SITE_ACCESS_CONFLICT');
+    assert.deepEqual([...new Set(body.conflicts.map(c => c.key))], [key]);
+    assert.deepEqual(current(), before);
+  }
+  const accepted = await save(proposed);
+  assert.equal(accepted.status, 200, JSON.stringify(await accepted.clone().json()));
+  assert.equal(current().version, before.version + 1);
+  const stored = JSON.parse(current().config);
+  for (const key of Object.keys(proposed)) assert.deepEqual(stored[key], proposed[key], key);
+  const rows = store.prepare('SELECT host,decision FROM effective_web_decisions_v1').all();
+  assert.deepEqual(rows.map(r => [r.host, r.decision]), [[target, 'restricted']]);
+  assert.equal((await save(original, { version: before.version })).status, 409);
+  // 独立证明等价审批本身无需旧冲突豁免，包括新录入的等价组合。
+  const equivalent = { ...proposed, customStudyList: [], customRestrictedEntertainmentList: [...proposed.customRestrictedEntertainmentList, 'new.test'],
+    siteClassificationRulesV1: [...keep, rule('new.test', 'rejected')] };
+  assert.equal((await save(equivalent)).status, 200);
+  assert.equal((await save(proposed)).status, 400, '清除旧冲突后不能再引入');
+  console.log('[Site Save Profile Route] equivalent/legacy/replacement/expansion/URL/owner/409/isolated decision passed');
 }
 verifyOtherUsageRoute().catch(error => { console.error(error); process.exitCode = 1; });
