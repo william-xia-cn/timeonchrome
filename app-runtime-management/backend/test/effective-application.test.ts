@@ -586,7 +586,7 @@ it('机器 GET 同一来源七日读取保留逐日依据和 ACK，区分 SQL �
   const challenge=res.headers.get('X-Effective-Offer');
   const receipt={version,capability,challenge,revision:result.revision,weekStart:week};
   expect(await (await call(ack.scoped,receipt))!.json()).toMatchObject({state:'active'});
-  expect(ack.counts.gate).toBe(1);
+  expect(ack.counts).toMatchObject({sql:7,calls:6,rounds:6,gate:1});
   const {sourceId,childId,...stable}=result;
   // 同一请求内两天共用策略 1，第三天引用不存在的冻结版本。缺失日期不得补零。
   const sparse=await fixture();
@@ -601,6 +601,10 @@ it('机器 GET 同一来源七日读取保留逐日依据和 ACK，区分 SQL �
   expect(mixedWeek.days.map(day=>day.date)).toEqual([week,date,'2026-12-17']);
   expect(mixedWeek.days[2].reasonCodes).toContain('SPECIAL_MEMBERSHIP_UNKNOWN');
   expect(mixedWeek.evidenceRequests?.map(request=>request.date)).toEqual([date]);
+  const windows=get.counts.rounds+ack.counts.rounds;
+  for(const ms of [120,175]){
+    console.log('R5 route D1 only',JSON.stringify({ms,windows,d1:windows*ms,remaining:3000-windows*ms}));
+  }
   console.log('R5 sparse',JSON.stringify(sample.counts));
   console.log('R5 route',JSON.stringify({get:get.counts,ack:ack.counts,digest:await sha256Hex(JSON.stringify(stable))}));
   expect(get.counts).toMatchObject({table:1,retirement:1,heads:1,chunks:7});
@@ -617,4 +621,118 @@ it('机器 GET 同一来源七日读取保留逐日依据和 ACK，区分 SQL �
   await expect(call(changed.scoped)).rejects.toMatchObject({code:'EFFECTIVE_SCOPE_CHANGED'});
   const revoked=observeEffectiveDb(async()=>{await db.prepare('UPDATE runtime_user_assignments_v2 SET protected=0,child_id=NULL WHERE machine_id=? AND local_user_id=?').bind(f.scope.machineId,local).run();});
   await expect(call(revoked.scoped)).rejects.toMatchObject({code:'EFFECTIVE_SCOPE_CHANGED'});
+});
+
+async function ackFixture(sticky=true,prepared=true){
+  const f=await fixture(sticky),version='0.1.95.0',capability='effective-usage-1.60.1';
+  await db.prepare('UPDATE runtime_machines_v2 SET service_version=? WHERE id=?').bind(version,f.scope.machineId).run();
+  if(prepared)await prepareApplicationWeek(db,f.accountId,f.child,week,now);
+  const target=observeEffectiveDb();
+  const call=(body?:unknown)=>routeV2(new Request('https://test/v2/machines/effective-usage'+
+    (body?'-ack':'')+'/v1?localUserId='+local+'&assignmentVersion=1'+(body?'':'&weekStart='+week),{
+    method:body?'POST':'GET',headers:{authorization:'Bearer '+f.token,'content-type':'application/json',
+      'X-Effective-Version':version,'X-Effective-Consumer':capability},
+    body:body?JSON.stringify(body):undefined}),target.scoped,now);
+  const response=(await call())!;
+  const {revision}=await response.json() as {revision:number};
+  const challenge=response.headers.get('X-Effective-Offer');
+  expect(challenge).toMatch(/^[0-9a-f-]{36}$/);
+  // 以下计数只包含 ACK，排除生成挑战的 GET。
+  const counts=target.counts;
+  counts.sql=counts.calls=counts.gate=0;
+  const ack=async()=>await (await call({version,capability,challenge,revision,weekStart:week}))!.json();
+  const guardian=(reply:(body:Record<string,unknown>)=>Promise<Response>)=>{
+    target.scoped.GUARDIAN_COMPUTER_USAGE={fetch:async(request:Request)=>{
+      target.counts.gate++;
+      const body=await request.json() as Record<string,unknown>;
+      expect(body).toMatchObject({accountId:f.accountId,childId:f.child});
+      return reply(body);
+    }} as unknown as Env['GUARDIAN_COMPUTER_USAGE'];
+  };
+  return {f,ack,guardian,revision,counts:target.counts};
+}
+
+it('ACK 同一挑战并发只有一次采用且只触发一次 Guardian',async()=>{
+  const {ack,counts,revision}=await ackFixture();
+  const results=await Promise.allSettled([ack(),ack()]);
+  expect(results.filter(r=>r.status==='fulfilled')).toEqual([{status:'fulfilled',value:{state:'active',revision,weekStart:week}}]);
+  expect(results.filter(r=>r.status==='rejected')).toMatchObject([{reason:{code:'STALE_RECEIPT'}}]);
+  expect(counts.gate).toBe(1);
+});
+
+it.each(['revision','revoke','assignment','version','safety'])('ACK 等待 Guardian 时 %s 改变须拒绝',async(kind)=>{
+  const {f,ack,guardian,counts}=await ackFixture();
+  let changed=false;
+  guardian(async body=>{
+    expect(body.activate).toBe(true);
+    if(kind==='revision')await f.publish(week,2,false);
+    if(kind==='revoke')await db.prepare('UPDATE runtime_machines_v2 SET revoked_at_ms=? WHERE id=?').bind(now,f.scope.machineId).run();
+    if(kind==='version')await db.prepare("UPDATE runtime_machines_v2 SET service_version='0.1.96.0' WHERE id=?").bind(f.scope.machineId).run();
+    if(kind==='assignment')await db.prepare("INSERT INTO runtime_user_assignments_v2 VALUES(?,?,2,?,1,'override',?,?)")
+      .bind(f.scope.machineId,local,crypto.randomUUID(),now,now).run();
+    if(kind==='safety')await db.prepare("INSERT INTO effective_app_safety_pending_v1(account,child,week,machine,native_id,classification,at_ms,version) VALUES(?,?,?,?,'app-a','blocked',?,1)")
+      .bind(f.accountId,f.child,week,f.scope.machineId,now).run();
+    changed=true;
+    return Response.json({week,active:true,ready:true});
+  });
+  await expect(ack()).rejects.toMatchObject({code:'STALE_RECEIPT'});
+  expect(changed).toBe(true);
+  expect(counts.gate).toBe(1);
+});
+
+it.each([
+  {sticky:false,prepared:false,active:false,ready:false,state:'legacy'},
+  {sticky:false,prepared:false,active:false,ready:false,preparing:true,state:'pending'},
+  {sticky:true,prepared:true,active:false,ready:false,state:'pending'},
+  {sticky:true,prepared:false,active:true,ready:true,state:'pending'},
+  {sticky:true,prepared:true,active:true,ready:false,state:'pending'},
+  {sticky:false,prepared:true,active:true,ready:true,state:'active'},
+])('ACK 本周状态 $state，已标记 $sticky，历史 $prepared，启用 $active，就绪 $ready',async row=>{
+  const {f,ack,guardian,revision,counts}=await ackFixture(row.sticky,row.prepared);
+  guardian(async()=>Response.json({week,active:row.active,ready:row.ready,preparing:row.preparing}));
+  expect(await ack()).toEqual({state:row.state,revision,weekStart:week});
+  expect(counts.gate).toBe(1);
+  if(!row.sticky&&row.active)expect(counts).toMatchObject({sql:8,calls:7});
+  const mark=await db.prepare('SELECT 1 FROM effective_app_week_v1 WHERE account=? AND child=? AND week=?')
+    .bind(f.accountId,f.child,week).first();
+  expect(!!mark).toBe(row.sticky||row.active);
+});
+
+it('ACK Guardian 失败保持 pending，重放拒绝',async()=>{
+  const {ack,guardian,counts}=await ackFixture();
+  guardian(async()=>new Response(null,{status:503}));
+  expect(await ack()).toMatchObject({state:'pending'});
+  await expect(ack()).rejects.toMatchObject({code:'STALE_RECEIPT'});
+  expect(counts.gate).toBe(1);
+});
+
+it('ACK 等待历史准备后可读取刚生成的本周标记',async()=>{
+  const {f,ack,guardian}=await ackFixture(true,false);
+  guardian(async()=>{
+    await prepareApplicationWeek(db,f.accountId,f.child,week,now);
+    return Response.json({week,active:true,ready:true});
+  });
+  expect(await ack()).toMatchObject({state:'active'});
+  expect(await readPreparedWeek(db,f.accountId,f.child,week)).toBeTruthy();
+});
+
+it('ACK 先补记上一周安全决定，修订前进后拒绝旧确认',async()=>{
+  const {f,ack,guardian,counts}=await ackFixture();
+  const last='2026-12-07',at=dayStart(week)-3600000;
+  await db.prepare("INSERT INTO effective_app_safety_pending_v1(account,child,week,machine,native_id,classification,at_ms,version) VALUES(?,?,?,?,'app-a','blocked',?,1)")
+    .bind(f.accountId,f.child,last,f.scope.machineId,at).run();
+  const operations:string[]=[];
+  guardian(async input=>{
+    if(input.lookupWeek===last){
+      operations.push('lookup');
+      return Response.json({accountId:f.accountId,childId:f.child,week:last,activatedAt:dayStart(last),checkedAt:at});
+    }
+    operations.push('activate');
+    return Response.json({week,active:true,ready:true});
+  });
+  await expect(ack()).rejects.toMatchObject({code:'STALE_RECEIPT'});
+  expect(operations).toEqual(['lookup','activate']);
+  expect(counts).toMatchObject({gate:2,sql:12,calls:9});
+  expect(await db.prepare('SELECT 1 FROM effective_app_decisions_v1 WHERE account=? AND child=? AND at_ms=?')
+    .bind(f.accountId,f.child,at).first()).toBeTruthy();
 });

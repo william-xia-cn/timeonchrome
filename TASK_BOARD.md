@@ -1,5 +1,13 @@
 # TASK_BOARD
 
+## 2026-12-16 Runtime ACK 只读往返（standard-cloud，限本地源码与隔离验证）
+
+- 基线 01a42a9，七日 GET 22 次 D1 调用、13 个模拟等待窗口，ACK 10 次 D1 和一次 Guardian。仅改 backend/src/effectiveGate.ts 的 ACK 只读部分与 backend/test/effective-application.test.ts。保留机器认证、分配与读取请求体后的所有者复核、原子消费一次性挑战、Guardian 生效调用和所有写入次序。批读待补周与本周启用标记；若补记，丢弃先读标记并在补记后复核。Guardian 可能准备历史并推进修订，完成后同一视图核实修订、采纳记录、本周待补与历史准备。普通门禁、GET、证据与客户端不变。
+- 定向验证真实路由、隔离 D1、并发重复、等待中修订和授权变化、准备中及未启用、待补与故障。类型检查和 120 / 175 ms 模拟估算，分开记录 SQL、D1 调用与 Guardian。无部署、推送、生产操作、协议或历史账变更。
+
+- 结果：七日正常 GET 保持 22 条 SQL、22 次 D1、13 个模拟窗口及原响应摘要。ACK 从 10 条 SQL、10 次 D1、10 窗口降至 7 条 SQL、6 次 D1、6 窗口，另有 1 次 Guardian。首次落周标记为 8 条 SQL、7 次 D1；上周安全补记样本 12 条 SQL、9 次 D1、2 次 Guardian，修订推进后拒绝旧 ACK。保留串行的认证、分配、请求体后授权复查、单次消费、待补处理和 Guardian 返回后复核。
+- 计时采用隔离 D1 请求并发的 10 ms 模拟窗口，按每轮 120 / 175 ms 估算。正常 GET + ACK 从 23 降至 19 轮，D1 等待 2760 / 4025 ms 降至 2280 / 3325 ms，剩余 720 / −325 ms。实际 Guardian 往返、网络、计算和本机投影未计，未验生产或原机。33 项有效用量及 7 项断联回归通过，类型与差异检查通过。只保留本地提交。
+
 ## 2026-12-16 Runtime 机器有效用量 GET 超时（standard-cloud，限源码与隔离验证）
 
 - 依据 Mac 固定报告 2244fc91b0 和生产基准 43d5a9f，GET、投影和 ACK 共用 3 秒。当前 #334 新增的批读仅在展示路径生效，机器路由仍逐日查退役与发布。先用 backend/test/effective-application.test.ts 真实路由和隔离 D1 复现，再在 backend/src/applicationStatisticsNative.ts 和 v2Routes.ts 复用已授权账户的退役状态和同一来源的当周发布，严格按日期分发。在 effectiveApplication.ts 仅请求内复用同一周决定和同一组原策略读取。并行各日独立读取，按日期排序返回，保留每个清单与取证键。保持逐清单版本、策略与特殊身份、缺失、不完整、证据、挑战和 ACK 校验。回读分配、授权及有效修订。仅请求内有效。
