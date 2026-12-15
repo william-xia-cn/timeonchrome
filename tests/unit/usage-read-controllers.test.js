@@ -131,6 +131,35 @@ test('week uses published daily breakdown and does not combine mismatched day ve
   assert.equal(changed.day,selected);
 });
 
+test('两套页面按周快照的秒单位显示每日应用四桶，不补猜未知单位',async()=>{
+  for(const view of [View,require('../../app-runtime-management/console/computer-usage-view')]){
+    const week=bundle().applicationSnapshot;
+    Object.assign(week,{fromDate:'2026-10-19',toDate:'2026-10-25'});
+    const record=week.days[0];
+    record.totalDuration=week.totalDuration;
+    record.display={revision:week.revision,applications:week.applications,applicationUsage:week.applicationUsage};
+    const render=async durationUnit=>{
+      const snapshot={...week,durationUnit};
+      const display=await view.readApplicationDisplay(snapshot,{
+        now:start,readPolicy:async()=>null,readRange:async()=>assert.fail('不应逐日补查')
+      });
+      const day=display.weekDays[2].value;
+      assert.equal(day.durationUnit,durationUnit);
+      assert.equal(day.totalDuration,record.complete?record.totalDuration:null);
+      return {day,display};
+    };
+    const {day,display}=await render('seconds');
+    assert.deepEqual(view.applicationBuckets(day).values,{study:1200,composite:900,rest:900,other:600});
+    assert.match(view.independentSummary({...week,applicationDisplay:display}),/10-21 · 学习 20分 0秒/);
+    record.complete=false;
+    const partial=await render('seconds');
+    assert.match(view.independentSummary({...week,applicationDisplay:partial.display}),/10-21 · 学习 [^"]*已知部分/);
+    for(const unit of [undefined,'milliseconds']){
+      assert.equal(view.applicationBuckets((await render(unit)).day).values,null);
+    }
+  }
+});
+
 test('filtered Runtime refresh never reuses an unfiltered range or skips revalidation',async()=>{
   const f=runtimeFixture();
   f.filters['#platform-filter']='windows';

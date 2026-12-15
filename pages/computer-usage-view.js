@@ -278,7 +278,7 @@ async function readApplicationDisplay(snapshot,{readRange,readPolicy,isCurrent=(
     const record=application?.days?.find(d=>d.date===date);
     const display=record?.display;
     const totals=week.daily?.[date];
-    const app=display?{...display,fromDate:date,toDate:date,days:[record],complete:record.complete,
+    const app=display?{...display,durationUnit:application.durationUnit,fromDate:date,toDate:date,days:[record],complete:record.complete,
       totalDuration:record.complete?record.totalDuration:null,availableTotalDuration:record.totalDuration}:null;
     return totals?{...totals,fromDate:date,toDate:date,applicationSnapshot:app}:app;
   }
