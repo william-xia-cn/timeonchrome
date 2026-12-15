@@ -3,7 +3,7 @@ import {expect,it} from 'vitest';
 import {createUsageAccountV2,APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,type UsageAccountRowV2 as Row} from '@timeonchrome/app-runtime-contracts/usage-account';
 import {validateEffectiveUsageWeek,type ApplicationEvidence,type EvidenceGroup} from '@timeonchrome/app-runtime-contracts/effective-usage';
 import {prepareApplicationWeek,readPreparedWeek} from '../src/effectiveApplicationHistory';
-import {beijingWeek} from '../src/effectiveGate';
+import {beijingWeek,effectiveConsumers} from '../src/effectiveGate';
 import {appPolicyEtag,putNativeApplicationChanges} from '../src/appPolicy';
 import {receiveNativeApplicationObjects} from '../src/nativeApplicationObjects';
 import {routeV2} from '../src/v2Routes';
@@ -20,7 +20,7 @@ const group=(members:number[],seconds:number,window=0,confirmedTails:number[]=[]
   ({hour:0,window,members,seconds,confirmedTails});
 const mixed=[group([1,2,3],30),group([1],30),group([3],20)];
 
-async function basis(child:string,d=date,revision=1,combined=true,classification='unclassified',policyVersions=[1],pairOnly=false){
+async function basis(child:string|undefined,d=date,revision=1,combined=true,classification='unclassified',policyVersions=[1],pairOnly=false){
   const total=combined?80:60;
   const rows:Row[]=[];
   function pair(kind:'subject'|'category'|'total',key:string,duration:number,label?:string){
@@ -40,7 +40,7 @@ async function basis(child:string,d=date,revision=1,combined=true,classification
     pair('category','other',50);
   }
   return createUsageAccountV2({schemaVersion:2,sourceKind:'application',timezone:'Asia/Shanghai',date:d,revision,
-    childId:child,generatedAtMs:dayStart(d)+3600000,settledThroughMs:dayStart(d)+3600000,
+    ...(child===undefined?{}:{childId:child}),generatedAtMs:dayStart(d)+3600000,settledThroughMs:dayStart(d)+3600000,
     algorithmVersion:APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,policyVersions,associationVersion:null,
     correctionVersion:0,rawFactCount:combined?3:pairOnly?2:1,rawFactHash:await sha256Hex(d+revision),complete:true,reasonCodes:[],
     durationUnit:'seconds',applicationUsage:{nonSpecialTotal:60,nonSpecialCategories:{[classification]:60},
@@ -69,8 +69,8 @@ async function fixture(activeWeek=true){
   await save(0,'app-c','other',observed,true);
   // 已启用周的投影用例，首次安全保存不再负责查询周标记。
   if(activeWeek)await db.prepare('INSERT OR IGNORE INTO effective_app_week_v1 VALUES(?,?,?)').bind(accountId,child,week).run();
-  async function publish(d=date,rev=1,combined=true,user=local,versions=[1],pairOnly=false){
-    const snapshot=await basis(child,d,rev,combined,'unclassified',versions,pairOnly);
+  async function publish(d=date,rev=1,combined=true,user=local,versions=[1],pairOnly=false,omitChild=false){
+    const snapshot=await basis(omitChild?undefined:child,d,rev,combined,'unclassified',versions,pairOnly);
     const id=crypto.randomUUID(),hash=snapshot.manifest.manifestHash;
     await db.prepare(`INSERT INTO runtime_application_account_manifests_v1
       (id,machine_id,local_user_id,assignment_version,account_id,child_id,date,revision,manifest_hash,manifest_json,state,created_at_ms,received_at_ms)
@@ -514,7 +514,7 @@ it('R5 首次启用与并发保存核对最新版本，未验证的版本不能�
     .bind(f.child,dayStart(week)).all()).results).toEqual([{version:2,classification:'blocked'},{version:3,classification:'study'}]);
 });
 
-function observeEffectiveDb(afterHeads?:()=>Promise<void>,timed=false){
+function observeEffectiveDb(afterHeads?:()=>Promise<void>,timed:boolean|number=false){
   const counts={rounds:0,sql:0,calls:0,table:0,retirement:0,heads:0,chunks:0,gate:0};
   // 模拟同一轮内并发发出的 D1 请求共用一个延迟窗口。SQL 和对 D1 的实际调用单独计数。
   let window:Promise<void>|undefined;
@@ -522,9 +522,18 @@ function observeEffectiveDb(afterHeads?:()=>Promise<void>,timed=false){
     if(!timed)return Promise.resolve();
     if(!window){
       counts.rounds++;
-      window=new Promise<void>(resolve=>setTimeout(()=>{window=undefined;resolve();},10));
+      window=new Promise<void>(resolve=>setTimeout(()=>{window=undefined;resolve();},typeof timed==='number'?timed:10));
     }
     return window;
+  }
+  const sqlText=new Map<D1PreparedStatement,string>();
+  async function observe(sql:string){
+    if(sql.includes('sqlite_master')&&sql.includes('ledger_retirements'))counts.table++;
+    if(sql.includes('FROM runtime_application_ledger_retirements_v1'))counts.retirement++;
+    if(sql.includes('FROM runtime_application_account_chunks_v1'))counts.chunks++;
+    if(sql.includes('FROM runtime_application_account_publications_v1 p')){
+      counts.heads++;if(counts.heads===1)await afterHeads?.();
+    }
   }
   const originals=new Map<D1PreparedStatement,D1PreparedStatement>();
   function wrap(statement:D1PreparedStatement,sql:string):D1PreparedStatement{
@@ -532,17 +541,13 @@ function observeEffectiveDb(afterHeads?:()=>Promise<void>,timed=false){
       if(key==='bind')return (...args:unknown[])=>wrap(target.bind(...args),sql);
       if(key==='all'||key==='run'||key==='first'||key==='raw')return async(...args:unknown[])=>{
         counts.sql++;counts.calls++;await latency();
-        if(sql.includes('sqlite_master')&&sql.includes('ledger_retirements'))counts.table++;
-        if(sql.includes('FROM runtime_application_ledger_retirements_v1'))counts.retirement++;
-        if(sql.includes('FROM runtime_application_account_chunks_v1'))counts.chunks++;
         const result=await Reflect.apply(Reflect.get(target,key),target,args);
-        if(sql.includes('FROM runtime_application_account_publications_v1 p')){
-          counts.heads++;if(counts.heads===1)await afterHeads?.();
-        }
+        await observe(sql);
         return result;
       };
       return Reflect.get(target,key);
     }});
+    sqlText.set(wrapped,sql);
     originals.set(wrapped,statement);
     return wrapped;
   }
@@ -550,7 +555,11 @@ function observeEffectiveDb(afterHeads?:()=>Promise<void>,timed=false){
     if(key==='prepare')return (sql:string)=>wrap(conn.prepare(sql),sql);
     if(key==='batch')return (list:D1PreparedStatement[])=>{
       counts.sql+=list.length;counts.calls++;
-      return latency().then(()=>conn.batch(list.map(x=>originals.get(x)??x)));
+      return latency().then(async()=>{
+        const values=await conn.batch(list.map(x=>originals.get(x)??x));
+        for(const item of list)await observe(sqlText.get(item)??'');
+        return values;
+      });
     };
     const fn=Reflect.get(conn,key);
     return typeof fn==='function'?fn.bind(conn):fn;
@@ -586,7 +595,7 @@ it('机器 GET 同一来源七日读取保留逐日依据和 ACK，区分 SQL �
   const challenge=res.headers.get('X-Effective-Offer');
   const receipt={version,capability,challenge,revision:result.revision,weekStart:week};
   expect(await (await call(ack.scoped,receipt))!.json()).toMatchObject({state:'active'});
-  expect(ack.counts).toMatchObject({sql:7,calls:6,rounds:6,gate:1});
+  expect(ack.counts).toMatchObject({sql:6,calls:5,rounds:5,gate:1});
   const {sourceId,childId,...stable}=result;
   // 同一请求内两天共用策略 1，第三天引用不存在的冻结版本。缺失日期不得补零。
   const sparse=await fixture();
@@ -602,6 +611,7 @@ it('机器 GET 同一来源七日读取保留逐日依据和 ACK，区分 SQL �
   expect(mixedWeek.days[2].reasonCodes).toContain('SPECIAL_MEMBERSHIP_UNKNOWN');
   expect(mixedWeek.evidenceRequests?.map(request=>request.date)).toEqual([date]);
   const windows=get.counts.rounds+ack.counts.rounds;
+  expect(windows).toBe(10);
   for(const ms of [120,175]){
     console.log('R5 route D1 only',JSON.stringify({ms,windows,d1:windows*ms,remaining:3000-windows*ms}));
   }
@@ -610,8 +620,8 @@ it('机器 GET 同一来源七日读取保留逐日依据和 ACK，区分 SQL �
   expect(get.counts).toMatchObject({table:1,retirement:1,heads:1,chunks:7});
   // 同一合成七日、未优化路由的完整响应摘要，只去除随机机器与孩子标识。
   expect(await sha256Hex(JSON.stringify(stable))).toBe('43be1df635549fc65cb43219fc7b71a38570e94ef2293937ad36eaaaf3352f77');
-  expect(get.counts.calls).toBeLessThan(30);
-  expect(sample.counts.calls).toBeLessThan(25);
+  expect(get.counts.calls).toBe(5);
+  expect(sample.counts.calls).toBeLessThanOrEqual(6);
   await expect(call(ack.scoped,receipt)).rejects.toMatchObject({code:'STALE_RECEIPT'});
   await db.prepare('INSERT INTO runtime_application_ledger_retirements_v1 VALUES(?,?,?,?)')
     .bind(f.accountId,now,'a'.repeat(64),'[]').run();
@@ -692,7 +702,7 @@ it.each([
   guardian(async()=>Response.json({week,active:row.active,ready:row.ready,preparing:row.preparing}));
   expect(await ack()).toEqual({state:row.state,revision,weekStart:week});
   expect(counts.gate).toBe(1);
-  if(!row.sticky&&row.active)expect(counts).toMatchObject({sql:8,calls:7});
+  if(!row.sticky&&row.active)expect(counts).toMatchObject({sql:7,calls:6});
   const mark=await db.prepare('SELECT 1 FROM effective_app_week_v1 WHERE account=? AND child=? AND week=?')
     .bind(f.accountId,f.child,week).first();
   expect(!!mark).toBe(row.sticky||row.active);
@@ -732,7 +742,82 @@ it('ACK 先补记上一周安全决定，修订前进后拒绝旧确认',async()
   });
   await expect(ack()).rejects.toMatchObject({code:'STALE_RECEIPT'});
   expect(operations).toEqual(['lookup','activate']);
-  expect(counts).toMatchObject({gate:2,sql:12,calls:9});
+  expect(counts).toMatchObject({gate:2,sql:11,calls:8});
   expect(await db.prepare('SELECT 1 FROM effective_app_decisions_v1 WHERE account=? AND child=? AND at_ms=?')
     .bind(f.accountId,f.child,at).first()).toBeTruthy();
+});
+
+it('GET 未参与预取的清单使用自己的策略版本，退役后仍按原范围过滤',async()=>{
+  const f=await fixture();
+  await f.save(1,'app-b','study');
+  await f.publish(week,1,false);
+  await f.publish(date,1,false,local,[2],false,true);
+  await f.save(2,'app-a','study');
+  const before=await f.get();
+  expect(before.days.map(d=>[d.date,d.complete,d.totalSeconds])).toEqual([[week,true,60],[date,true,60]]);
+  await db.prepare('INSERT INTO runtime_application_ledger_retirements_v1 VALUES(?,?,?,?)')
+    .bind(f.accountId,now,'a'.repeat(64),'[]').run();
+  expect((await f.get()).days).toEqual([before.days[0]]);
+});
+
+it('整轮高延迟：七日 GET、同一挑战 ACK、已启用周的消费者回调',async()=>{
+  const f=await fixture(),version='0.1.95.0',capability='effective-usage-1.60.1';
+  for(let i=0;i<7;i++)await f.publish('2026-12-'+(14+i),i+1,false);
+  await f.save(1,'app-a','study');
+  await prepareApplicationWeek(db,f.accountId,f.child,week,now);
+  await db.prepare("UPDATE runtime_machines_v2 SET platform='macos',service_version=? WHERE id=?")
+    .bind(version,f.scope.machineId).run();
+  await db.prepare('UPDATE runtime_user_assignments_v2 SET protected=0,child_id=NULL WHERE machine_id=? AND local_user_id=?')
+    .bind(f.scope.machineId,peer).run();
+  const wait=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
+  // 耗时测量只加到测试代理。Guardian 的 2 次查库按当前启用周路由建模，不访问线上。
+  const latency=175;
+  const get=observeEffectiveDb(undefined,latency),ack=observeEffectiveDb(undefined,latency);
+  const consumers=observeEffectiveDb(undefined,latency);
+  let guardian=0;
+  const guardianRead=async()=>{guardian++;await wait(latency);};
+  ack.scoped.GUARDIAN_COMPUTER_USAGE={fetch:async(req:Request)=>{
+    expect(await req.json()).toEqual({accountId:f.accountId,childId:f.child,activate:true});
+    await guardianRead(); // 私有绑定的档案归属与本周启用标记
+    const clients=await effectiveConsumers(consumers.scoped.RUNTIME_DB,{
+      accountId:f.accountId,childId:f.child,week,windows:'2.6.75.0',macos:version,prepareHistory:true
+    },now);
+    expect(clients).toEqual({week,count:1,ok:true,historyReady:true});
+    await guardianRead(); // 回调之后复核网页端
+    return Response.json({week,active:true,ready:clients.ok});
+  }} as unknown as Env['GUARDIAN_COMPUTER_USAGE'];
+  const call=(body?:unknown)=>routeV2(new Request('https://test/v2/machines/effective-usage'+
+    (body?'-ack':'')+'/v1?localUserId='+local+'&assignmentVersion=1'+(body?'':'&weekStart='+week),{
+    method:body?'POST':'GET',headers:{authorization:'Bearer '+f.token,'content-type':'application/json',
+      'X-Effective-Version':version,'X-Effective-Consumer':capability},body:body?JSON.stringify(body):undefined
+  }),body?ack.scoped:get.scoped,now);
+  const t0=Date.now();
+  const res=(await call())!,challenge=res.headers.get('X-Effective-Offer');
+  const {revision,days}=await res.json() as {revision:number;days:unknown[]};
+  const t1=Date.now();
+  expect(days).toHaveLength(7);
+  expect(challenge).toMatch(/^[0-9a-f-]{36}$/);
+  const accepted=await (await call({version,capability,challenge,revision,weekStart:week}))!.json();
+  const t2=Date.now();
+  expect(accepted).toEqual({state:'active',weekStart:week,revision});
+  expect(consumers.counts).toMatchObject({calls:1,sql:3,rounds:1});
+  expect(guardian).toBe(2);
+  const windows=get.counts.rounds+ack.counts.rounds+consumers.counts.rounds+guardian;
+  console.log('R5 route delayed',JSON.stringify({windows,getMs:t1-t0,ackMs:t2-t1,totalMs:t2-t0,remaining:3000-(t2-t0),
+    afterNetworkAllowance:3000-(t2-t0)-200}));
+  // CI 调度可能影响墙钟，仅锁住数据库轮次和模拟预算，不冒充生产 SLA。
+  expect(windows*latency).toBeLessThanOrEqual(2275);
+},10000);
+
+it('GET 批读仍拒绝有效格式的无效凭据、旧分配和缺失分块',async()=>{
+  const f=await fixture();
+  const {id}=await f.publish(week,1,false);
+  const scope=observeEffectiveDb();
+  await expect(routeV2(new Request('https://test/v2/machines/effective-usage/v1?localUserId='+local+'&assignmentVersion=1&weekStart='+week,
+    {headers:{authorization:'Bearer '+crypto.randomUUID()}}),scope.scoped,now)).rejects.toMatchObject({status:401});
+  expect(scope.counts.heads).toBe(0);
+  await expect(f.request(undefined,1,'&localUserId='+local)).rejects.toMatchObject({status:400});
+  await expect(f.request(undefined,2)).rejects.toMatchObject({status:403});
+  await db.prepare('DELETE FROM runtime_application_account_chunks_v1 WHERE manifest_id=?').bind(id).run();
+  await expect(f.get()).rejects.toMatchObject({code:'APPLICATION_STATISTICS_CHUNKS_MISSING'});
 });

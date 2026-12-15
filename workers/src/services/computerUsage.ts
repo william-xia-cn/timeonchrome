@@ -1,4 +1,4 @@
-import {webGate,lookupApplicationWeek} from './effectiveGate';
+import {webGate,runtimeActivationGate,lookupApplicationWeek} from './effectiveGate';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { mergeComputerUsage, withComputerUsageRevision,
   computerUsageReadPage, type ComputerUsageResult,
@@ -362,6 +362,11 @@ export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
           return await lookupApplicationWeek(this.env.DB,String(input.accountId),String(input.childId),input.lookupWeek,Date.now());
         if(Object.keys(input).length!==3||typeof input.activate!=='boolean')return Response.json({code:'INVALID_SCOPE'},{status:400});
         const child=String(input.childId),account=String(input.accountId);
+        if(input.activate){
+          const gate=await runtimeActivationGate(this.env,child,account,Date.now());
+          return gate?Response.json(gate,{headers:{'cache-control':'no-store'}})
+            :Response.json({code:'CHILD_NOT_FOUND'},{status:404});
+        }
         if(!await this.env.DB.prepare('SELECT id FROM profiles WHERE id=? AND account_id=?').bind(child,account).first())
           return Response.json({code:'CHILD_NOT_FOUND'},{status:404});
         return Response.json(await webGate(this.env,child,Date.now(),input.activate,account),{headers:{'cache-control':'no-store'}});

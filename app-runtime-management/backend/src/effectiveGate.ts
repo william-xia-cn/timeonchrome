@@ -14,10 +14,13 @@ export async function effectiveConsumers(db:D1Database,input:Record<string,unkno
   if(prepareHistory!==undefined&&prepareHistory!==true)throw new HttpError(400,'INVALID_SCOPE','统计准备请求无效。');
   if(![accountId,childId,windows,macos].every(k=>typeof k==='string'&&k.length>0&&k.length<=200)||week!==beijingWeek(now))
     throw new HttpError(400,'INVALID_SCOPE','统计来源范围无效。');
-  if(await db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? AND week=? LIMIT 1')
-    .bind(accountId,childId,week).first())return {week,count:0,ok:false,historyReady:false};
-  const prepared=!!await readPreparedWeek(db,accountId as string,childId as string,week);
-  const {results}=await db.prepare(`SELECT m.platform,m.service_version,c.adopted,c.client_version,c.revision,
+  // 只批读同一授权范围，不能提前准备历史或把待补状态解释为已就绪。
+  const [pending,history,clients]=await db.batch([
+    db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? AND week=? LIMIT 1')
+      .bind(accountId,childId,week),
+    db.prepare('SELECT 1 FROM effective_app_week_history_v1 WHERE account=? AND child=? AND week=?')
+      .bind(accountId,childId,week),
+    db.prepare(`SELECT m.platform,m.service_version,c.adopted,c.client_version,c.revision,
     COALESCE(k.revision,0) AS current_revision,a.effective_at_ms
     FROM runtime_user_assignments_v2 a JOIN runtime_machines_v2 m ON m.id=a.machine_id
     LEFT JOIN effective_app_clock_v1 k ON k.account=m.account_id AND k.child=a.child_id
@@ -26,8 +29,12 @@ export async function effectiveConsumers(db:D1Database,input:Record<string,unkno
     WHERE m.account_id=?2 AND a.child_id=?3 AND m.revoked_at_ms IS NULL AND a.protected=1
     AND NOT EXISTS (SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=a.machine_id AND
       n.local_user_id=a.local_user_id AND n.assignment_version>a.assignment_version AND n.effective_at_ms<=?4) LIMIT 129`)
-    .bind(week,accountId,childId,now).all<{platform:string;service_version:string;adopted:number;client_version:string;
-      revision:number;current_revision:number;effective_at_ms:number}>();
+    .bind(week,accountId,childId,now)
+  ]);
+  if(pending.results.length)return {week,count:0,ok:false,historyReady:false};
+  const prepared=history.results.length>0;
+  const results=clients.results as {platform:string;service_version:string;adopted:number;client_version:string;
+      revision:number;current_revision:number;effective_at_ms:number}[];
   const ready=results.length<=128 && results.every(v=>v.effective_at_ms<=now&&
     v.service_version===(v.platform==='windows'?windows:macos)&&v.client_version===v.service_version
     &&v.adopted<=now&&v.adopted>now-300000&&v.revision===v.current_revision);
@@ -111,6 +118,17 @@ async function reconcilePending(env:Env,account:string,child:string,pending:Safe
 export async function reconcileSafety(env:Env,account:string,child:string,now:number) {
   const pending=await pendingWeeks(env.RUNTIME_DB,account,child,beijingWeek(now)).all<SafetyWeek>();
   await reconcilePending(env,account,child,pending.results);
+}
+
+// GET 的周依据必须来自同一批只读结果。补记会改修订或规则，命中时全部丢弃并复读。
+export async function readSettledApplicationWeek(env:Env,account:string,child:string,week:string,queries:D1PreparedStatement[]){
+  const read=()=>env.RUNTIME_DB.batch([pendingWeeks(env.RUNTIME_DB,account,child,week),...queries]);
+  const [pending,...values]=await read();
+  if(!pending.results.length)return values;
+  await reconcilePending(env,account,child,pending.results as SafetyWeek[]);
+  const [changed,...fresh]=await read();
+  if(changed.results.length)throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','统计决定已变更，请重试。');
+  return fresh;
 }
 
 export async function appGate(env:Env,account:string,child:string,now:number,activate=false){

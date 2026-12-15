@@ -1,5 +1,18 @@
 # TASK_BOARD
 
+## 2026-12-16 有效用量高延迟整轮预算（standard-cloud，本地隔离）
+
+- 从 e28af48 接续。基线 GET 13、ACK 6 个模拟等待窗口，未计 Guardian 反查。仅 Runtime backend/src 下 auth、v2Repository、v2Routes 的机器 GET / ACK 授权读取，effectiveGate 的待补复核及终端就绪读取，applicationStatisticsNative、effectiveApplication 及必要的历史/退役读取辅助，backend/test/effective-application.test.ts 定向验证。合读认证与当前分配，不省略请求体后的授权和最终复核；批读周输入，有待补时先处理并丢弃旧依据。逐清单哈希、原策略、证据和逐日结果保持不变。Guardian 反查时保留整周就绪与历史准备条件。
+- 先以隔离 D1 和真实路由验证七日、缺失、待补、撤销、换版、跨用户、并发 ACK 与状态隔离，再核对调用次数和 120 / 175 ms 模拟。分开列出 Guardian 服务和传输预算、本机投影及首次准备的额外成本。仅本地提交，不改网页记账、公共接口或超时，不部署、不推送、不读写生产。
+
+- 初版 175 ms 延迟模拟中 GET + ACK 约 2757 ms，余量 243 ms 尚需覆盖网络和投影。继续优化同一 ACK 私有绑定路径：workers/src/services/computerUsage.ts、effectiveGate.ts 仅将 Runtime 调用 activate=true 时的档案归属与本周标记合成同一授权查询。普通网页门禁与非激活查询保持原顺序；回调之后重新核对网页端的查询不提前。tests/unit/guardian-effective-web.test.js 用原 SQLite 夹具验证实际私有入口、错账户、整周状态及回读次数。绝不改网页原始段、物化、下发、扣费、周启用条件、写入和公开协议。仅源码与隔离验证。
+
+- 兼容复核补项。未参与预取的清单不得复用其他清单的策略版本子集或缺失的周初依据，沿用原逐份校验。混合可选 childId 与不同策略版本，核对账号退役前后的读取。
+
+- 隔离结果（已启用周、七日同来源、无需补证）。相对 e28af48，GET 从 22 条 SQL、22 次 D1 调用、13 个等待窗口降到 19 / 5 / 5，ACK 主路径从 7 / 6 / 6 降到 6 / 5 / 5。另有 Guardian 私有入口两次读和 Runtime 消费者回调 3 条 SQL 同批 1 次，共 13 个串行窗口。120 / 175 ms 等待模型分别耗时 1560 / 2275 ms，仅为库等待。固定七日响应摘要保持不变。
+- 最终源码三次隔离计时（毫秒）。每个窗口注入 175 ms，实际 Runtime GET + ACK 及消费者路由，Guardian 两次读按隔离 SQLite 验证的顺序模拟。954 + 1577 = 2531，939 + 1513 = 2452，942 + 1466 = 2408。余 469–592，假设传输合计预留 200 则投影余 269–392。首次同时启用两端且历史已准备时，额外网页校验和两次周标记写入使库等待估算达 2800 ms。历史准备、安全补记、取证、真实传输和原机投影另验，不能承诺生产 3 秒。
+- 定向验证通过。Runtime effective-application 36 项、native-application-management 的 R5 断联 7 项、application-account-publication 82 项，Guardian 的 guardian-effective-web 与 computer-usage-cloud，双端 typecheck、check:app-runtime-boundaries、git diff --check。机器挑战有效期仍按 GET 和 ACK 请求时刻差不超过 60 秒，消费后重放拒绝。未改客户端、生产或历史账。
+
 ## 2026-12-16 Runtime ACK 只读往返（standard-cloud，限本地源码与隔离验证）
 
 - 基线 01a42a9，七日 GET 22 次 D1 调用、13 个模拟等待窗口，ACK 10 次 D1 和一次 Guardian。仅改 backend/src/effectiveGate.ts 的 ACK 只读部分与 backend/test/effective-application.test.ts。保留机器认证、分配与读取请求体后的所有者复核、原子消费一次性挑战、Guardian 生效调用和所有写入次序。批读待补周与本周启用标记；若补记，丢弃先读标记并在补记后复核。Guardian 可能准备历史并推进修订，完成后同一视图核实修订、采纳记录、本周待补与历史准备。普通门禁、GET、证据与客户端不变。

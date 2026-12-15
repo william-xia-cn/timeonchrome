@@ -303,11 +303,21 @@ async function checkGate(){
   };
   policy(1,'blocked');
   const rt=load('../../app-runtime-management/backend/src/effectiveGate');
-  const target={RUNTIME_DB:DB,GUARDIAN_COMPUTER_USAGE:{fetch:async req=>{
-    const {childId,accountId,activate}=await req.json();
-    return Response.json(await controls.webGate(env,childId,Date.now(),activate,accountId));
-  }}};
-  env.RUNTIME_COMPUTER_USAGE={fetch:async req=>Response.json(await rt.effectiveConsumers(DB,await req.json(),Date.now()))};
+  const gateReads=[];
+  env.RUNTIME_COMPUTER_USAGE={fetch:async req=>{
+    gateReads.push('runtime');
+    return Response.json(await rt.effectiveConsumers(DB,await req.json(),Date.now()));
+  }};
+  const guardianDB={...DB,prepare(sql){
+    gateReads.push(sql.includes('FROM profiles')?'owner':sql.includes('FROM devices')?'devices':'other');
+    return DB.prepare(sql);
+  }};
+  const binding=new (load('services/computerUsage').ComputerUsageService)({},{...env,DB:guardianDB});
+  const target={RUNTIME_DB:DB,GUARDIAN_COMPUTER_USAGE:binding};
+  const requestActivation=accountId=>binding.fetch(new Request('https://guardian-capability/effectiveGate',{
+    method:'POST',body:JSON.stringify({childId:'p',accountId,activate:true})}));
+  assert.equal((await requestActivation('other')).status,404);
+  assert.deepEqual(gateReads,['owner']);
   const native=async(machineId,user,assignment,version,revision=zenVersion())=>{
     const m={accountId:'parent',machineId};
     const challenge=await rt.appOffer(target,m,'p',user,assignment,revision,new Request('https://fixture/',{
@@ -334,6 +344,11 @@ async function checkGate(){
   assert.equal((await (await win()).ack()).state,'pending');
   assert.equal((await (await mac()).ack()).state,'active');
   await active();
+  gateReads.length=0;
+  const activation=await requestActivation('parent');
+  assert.equal(activation.headers.get('cache-control'),'no-store');
+  assert.deepEqual(await activation.json(),{week,active:true,ready:true});
+  assert.deepEqual(gateReads,['owner','runtime','devices']);
   const stale=await receipt();
   assert.equal((await accept(stale)).status,200);
   assert.equal((await accept(stale)).status,409);

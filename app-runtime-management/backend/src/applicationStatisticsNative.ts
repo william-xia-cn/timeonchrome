@@ -1,10 +1,12 @@
 import {parseUsageAccountRowsV2,verifyUsageAccountManifestV2,validateUsageAccountDimensions,validateUsageAccountDimensionsV2,
   hashUsageAccountValue,APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM,type ApplicationUsageSeconds} from '@timeonchrome/app-runtime-contracts/usage-account';
 import {HttpError} from './http';
-import {effectiveApplicationDay,effectiveRevision,pendingGroup,type Projection,type EffectiveWeekReads,type Source,type HourUsage,type ProjectedRow} from './effectiveApplication';
+import {decisionQuery,policyQuery,effectiveApplicationDay,effectiveRevision,pendingGroup,type Projection,type EffectiveWeekReads,type Source,type HourUsage,type ProjectedRow} from './effectiveApplication';
 import type {ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
 import { isReadableApplicationAccountSnapshot } from './applicationAccountPublication';
-import { readApplicationLedgerRetirement, isV3OnlyApplicationManifest } from './applicationLedgerRetirement';
+import {readSettledApplicationWeek} from './effectiveGate';
+import {weekStartBlocks,weekStartQuery,type PolicyVersion} from './effectiveApplicationHistory';
+import {retirementTable,retirementRecord,type ApplicationLedgerRetirement,readApplicationLedgerRetirement, isV3OnlyApplicationManifest } from './applicationLedgerRetirement';
 import {nativeApplicationManagementTargetKey,type NativeApplicationManagementTarget} from '@timeonchrome/app-runtime-contracts/native-application-identification';
 type Publication={date:string;manifest_id:string;revision:number;machine_id:string;local_user_id:string;
   assignment_version:number;manifest_json:string;manifest_hash:string};
@@ -73,7 +75,7 @@ async function groupReady(db:D1Database,account:string,child:string,date:string,
   return true;
 }
 
-async function readPublications(db:D1Database,account:string,child:string,date:string,to:string,filters:Filters){
+function publicationQuery(db:D1Database,account:string,child:string,date:string,to:string,filters:Filters){
   return db.prepare(`SELECT p.date,p.manifest_id,p.revision,p.machine_id,p.local_user_id,p.assignment_version,
       snapshot.manifest_json,snapshot.manifest_hash FROM runtime_application_account_publications_v1 p
     JOIN runtime_application_account_manifests_v1 snapshot ON snapshot.id=p.manifest_id
@@ -87,33 +89,73 @@ async function readPublications(db:D1Database,account:string,child:string,date:s
       AND (?7 IS NULL OR (p.machine_id=?7 AND p.local_user_id=?8 AND p.assignment_version=?9))
     ORDER BY p.date,p.machine_id,p.local_user_id,p.assignment_version LIMIT ?11`)
     .bind(account,child,date,filters.machineId??null,filters.localUserId??null,filters.platform??null,
-      filters.onlySource?.machineId??null,filters.onlySource?.localUserId??null,filters.onlySource?.assignmentVersion??null,to,date===to?101:701)
-    .all<Publication>();
+      filters.onlySource?.machineId??null,filters.onlySource?.localUserId??null,filters.onlySource?.assignmentVersion??null,to,date===to?101:701);
+}
+function readPublications(db:D1Database,account:string,child:string,date:string,to:string,filters:Filters){
+  return publicationQuery(db,account,child,date,to,filters).all<Publication>();
 }
 
-// 入口已经验证北京时间本周、机器与当前受保护分配。仅 GET 使用，证据写入仍单日校验。
-export async function readEffectiveSourceWeek(db:D1Database,account:string,child:string,
+type Chunk={chunk_index:number;rows_json:string};
+type VerifiedManifest=Awaited<ReturnType<typeof verifyUsageAccountManifestV2>>;
+type WeekMaterial=Map<Publication,{manifest:VerifiedManifest;chunks:Chunk[]}>;
+function chunkQuery(db:D1Database,id:string){
+  return db.prepare(`SELECT chunk_index,rows_json FROM runtime_application_account_chunks_v1
+    WHERE manifest_id=?1 ORDER BY chunk_index LIMIT 100`).bind(id);
+}
+
+// 仅机器 GET，调用者已核实当前周与受保护分配。两批查询之间的发布变化由路由末尾复核。
+export async function readEffectiveSourceWeek(env:Env,account:string,child:string,
   dates:string[],onlySource:NonNullable<Filters['onlySource']>){
+  const db=env.RUNTIME_DB,week=dates[0],start=Date.parse(week+'T00:00:00+08:00');
   const filters={onlySource,fixedIdentityOnly:true};
-  const [retirement,heads]=await Promise.all([readApplicationLedgerRetirement(db,account),
-    readPublications(db,account,child,dates[0],dates[6],filters)]);
-  const reads:EffectiveWeekReads={rules:new Map(),policies:new Map()};
-  // 每天独立验证分块、哈希、原策略和证据。等待全部完成后按日期处理错误与响应。
+  const [clock,table,heads,decisions,history]=await readSettledApplicationWeek(env,account,child,week,[
+    db.prepare('SELECT revision FROM effective_app_clock_v1 WHERE account=? AND child=?').bind(account,child),
+    retirementTable(db),publicationQuery(db,account,child,week,dates[6],filters),
+    decisionQuery(db,account,child,onlySource.machineId,start),
+    db.prepare('SELECT 1 FROM effective_app_week_history_v1 WHERE account=? AND child=? AND week=?').bind(account,child,week)
+  ]);
+  const revision=Number((clock.results[0] as {revision:number}|undefined)?.revision??0);
+  const publications=heads.results as Publication[];
+  if(!publications.length)return {revision,projections:[]};
+  const material:WeekMaterial=new Map(),ids=new Set<number>();
+  const reads:EffectiveWeekReads={rules:decisions.results as EffectiveWeekReads['rules'],baseline:[]};
+  const batch:D1PreparedStatement[]=[];
+  const enqueue=(statement:D1PreparedStatement)=>batch.push(statement)-1;
+  const ledger=table.results.length?enqueue(retirementRecord(db,account)):-1;
+  const baseline=history.results.length?enqueue(weekStartQuery(db,account,child,start)):-1;
+  // 只对授权清单预取。无效或非固定身份的清单仍交给原来的逐日校验，不让它们扩展策略查询。
+  const entries=new Map<Publication,{manifest:VerifiedManifest;index:number}>();
+  for(const head of publications){
+    const value=JSON.parse(head.manifest_json);
+    if(!isV3OnlyApplicationManifest(value,child)||value.algorithmVersion!==APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM)continue;
+    const manifest=await verifyUsageAccountManifestV2(value);
+    if(manifest.revision!==head.revision||manifest.manifestHash!==head.manifest_hash||manifest.date!==head.date)continue;
+    entries.set(head,{manifest,index:enqueue(chunkQuery(db,head.manifest_id))});
+    for(const version of manifest.policyVersions)if(version>0)ids.add(version);
+  }
+  const policies=ids.size&&(reads.rules.length||baseline>=0)?enqueue(policyQuery(db,account,child,[...ids])):-1;
+  const values=batch.length?await db.batch(batch):[];
+  const retirement=(values[ledger]?.results[0] as ApplicationLedgerRetirement|undefined)??null;
+  if(baseline>=0&&entries.size)reads.baseline=await weekStartBlocks(
+    (values[baseline].results[0] as PolicyVersion|undefined)??null,onlySource.machineId,start);
+  if(policies>=0)reads.policies=values[policies].results as EffectiveWeekReads['policies'];
+  for(const [head,{manifest,index}] of entries)material.set(head,{manifest,chunks:values[index].results as Chunk[]});
   const results=await Promise.allSettled(dates.map(async date=>{
     const effective:NonNullable<Filters['effective']>={};
     await readNativeApplicationStatisticsSeconds(db,account,child,date,{...filters,effective},
-      {heads:heads.results.filter(h=>h.date===date),retirement,reads});
+      {heads:publications.filter(h=>h.date===date),retirement,reads,material});
     return effective.result;
   }));
-  return results.flatMap(result=>{
+  const projections=results.flatMap(result=>{
     if(result.status==='rejected')throw result.reason;
     return result.value?[result.value]:[];
   });
+  return {revision,projections};
 }
 
 /** 持久化来源统计读取；不加载原账，不调用云端统计重算器。 */
 export async function readNativeApplicationStatisticsSeconds(db:D1Database,account:string,child:string,date:string,filters:Filters={},
-  batch?:{reads?:EffectiveWeekReads;heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>}) {
+  batch?:{reads?:EffectiveWeekReads;material?:WeekMaterial;heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>}) {
   const retirement=batch?batch.retirement:await readApplicationLedgerRetirement(db,account);
   const initialRevision=filters.effective||batch?null:await effectiveRevision(db,account,child);
   let hasEffective=false;
@@ -129,20 +171,21 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
     if(filters.excludeSources?.some(source=>source.machineId===head.machine_id&&source.localUserId===head.local_user_id
       &&source.assignmentVersion===head.assignment_version))continue;
     try {
-    const value=JSON.parse(head.manifest_json);
+    // Map 用本次查询的原行对象作键，没有同一行的验证结果时仍走完整校验。
+    const verified=batch?.material?.get(head);
+    const value=verified?.manifest??JSON.parse(head.manifest_json);
     if(filters.fixedIdentityOnly&&value.algorithmVersion!==APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM){legacySourceCount++;continue;}
     if(retirement&&!isV3OnlyApplicationManifest(value,child))continue;
     if(value.schemaVersion!==2){legacySourceCount++;continue;}
-    const manifest=await verifyUsageAccountManifestV2(value);
+    const manifest=verified?.manifest??await verifyUsageAccountManifestV2(value);
     if(manifest.childId!==undefined&&manifest.childId!==child)
       throw new HttpError(503,'APPLICATION_ACCOUNT_CHILD_SCOPE_MISMATCH','统计清单孩子与读取范围不一致。');
     const fixedIdentity=manifest.algorithmVersion===APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM;
     if((retirement&&!fixedIdentity?!manifest.complete:!isReadableApplicationAccountSnapshot(manifest))||manifest.date!==date||manifest.sourceKind!=='application'
       ||manifest.revision!==head.revision||manifest.manifestHash!==head.manifest_hash)
       throw new HttpError(503,'APPLICATION_STATISTICS_INVALID_PUBLICATION','已发布统计范围无效。');
-    const chunks=await db.prepare(`SELECT chunk_index,rows_json FROM runtime_application_account_chunks_v1
-      WHERE manifest_id=?1 ORDER BY chunk_index LIMIT 100`).bind(head.manifest_id)
-      .all<{chunk_index:number;rows_json:string}>();
+    const prefetched=verified?.chunks;
+    const chunks=prefetched?{results:prefetched}:await chunkQuery(db,head.manifest_id).all<Chunk>();
     if(chunks.results.length!==manifest.chunkCount||chunks.results.some((chunk,index)=>chunk.chunk_index!==index))
       throw new HttpError(503,'APPLICATION_STATISTICS_CHUNKS_MISSING','已发布统计分块不完整。');
     const rows=parseUsageAccountRowsV2(chunks.results.flatMap(chunk=>JSON.parse(chunk.rows_json)),10000,manifest.algorithmVersion);
@@ -157,7 +200,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
     let projection:Projection|null=null,projectionError=false;
     if(fixedIdentity){
       try{
-        projection=await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post,batch?.reads);
+        projection=await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post,verified?batch?.reads:undefined);
         if(projection)hasEffective=true;
         if(filters.effective&&projection){
           filters.effective.result=projection;

@@ -1,7 +1,7 @@
 import {parseNativeApplicationConfigurations} from '@timeonchrome/app-runtime-contracts/native-application-identification';
 import {sha256Hex} from './crypto';
 
-type PolicyVersion = {version:number;payload_json:string;payload_hash:string;effective_at_ms:number};
+export type PolicyVersion = {version:number;payload_json:string;payload_hash:string;effective_at_ms:number};
 type Configuration = ReturnType<typeof parseNativeApplicationConfigurations>[number];
 type Decision = {machine:string;native_id:string;classification:string;at_ms:number;version:number};
 
@@ -19,9 +19,16 @@ export function readPreparedWeek(db:D1Database,account:string,child:string,week:
 }
 
 export async function readWeekStartBlocks(db:D1Database,account:string,child:string,machine:string,start:number) {
-  const baseline=await db.prepare(`SELECT version,payload_json,payload_hash,effective_at_ms
+  return weekStartBlocks(await weekStartQuery(db,account,child,start).first<PolicyVersion>(),machine,start);
+}
+
+export function weekStartQuery(db:D1Database,account:string,child:string,start:number){
+  return db.prepare(`SELECT version,payload_json,payload_hash,effective_at_ms
     FROM runtime_child_app_policy_versions_v1 WHERE account_id=? AND child_id=? AND effective_at_ms<?
-    ORDER BY version DESC LIMIT 1`).bind(account,child,start).first<PolicyVersion>();
+    ORDER BY version DESC LIMIT 1`).bind(account,child,start);
+}
+
+export async function weekStartBlocks(baseline:PolicyVersion|null,machine:string,start:number){
   if(!baseline)return [];
   return [...(await parseVersion(baseline)).values()]
     .filter(entry=>entry.target.machineId===machine&&entry.classification==='blocked')

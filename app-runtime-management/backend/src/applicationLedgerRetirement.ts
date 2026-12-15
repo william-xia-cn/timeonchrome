@@ -8,10 +8,16 @@ interface RetirementInventory {accountId:string;tables:Array<{table:string;count
 
 export async function readApplicationLedgerRetirement(db:D1Database,accountId:string) {
   // 尚未应用专用结构的部署保持原行为；数据库故障不能伪装成未退出。
-  const table=await db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='runtime_application_ledger_retirements_v1'").first();
+  const table=await retirementTable(db).first();
   if(!table)return null;
+  return retirementRecord(db,accountId).first<ApplicationLedgerRetirement>();
+}
+export function retirementTable(db:D1Database){
+  return db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='runtime_application_ledger_retirements_v1'");
+}
+export function retirementRecord(db:D1Database,accountId:string){
   return db.prepare('SELECT retired_at_ms,backup_sha256,revision_watermarks_json FROM runtime_application_ledger_retirements_v1 WHERE account_id=?1')
-    .bind(accountId).first<ApplicationLedgerRetirement>();
+    .bind(accountId);
 }
 export function isV3OnlyApplicationManifest(value:{schemaVersion:number;durationUnit:string;childId?:string;algorithmVersion:string},child:string) {
   return value.schemaVersion===2&&value.durationUnit==='seconds'&&value.childId===child

@@ -35,12 +35,28 @@ async function webStatus(db:D1Database,policy:Rollout,now:number) {
 export async function webGate(env:ComputerUsageEnv,child:string,now:number,activate=false,account?:string):Promise<Gate>{
   const week=getBeijingWeekForTimestamp(now).weekStart;
   const active=await activeWeb(env.DB,child,week);
+  return resolveWebGate(env,child,now,activate,account,week,active);
+}
+
+// 仅 Runtime 私有激活请求。归属和周标记在同一读视图内验证，未授权时不调用终端服务。
+export async function runtimeActivationGate(env:ComputerUsageEnv,child:string,account:string,now:number){
+  const week=getBeijingWeekForTimestamp(now).weekStart;
+  const owned=await env.DB.prepare(`SELECT p.account_id,EXISTS(
+      SELECT 1 FROM effective_web_week_v1 w WHERE w.profile_id=p.id AND w.week=?3
+    ) AS active FROM profiles p WHERE p.id=?1 AND p.account_id=?2`)
+    .bind(child,account,week).first<{account_id:string;active:number}>();
+  if(!owned)return null;
+  return resolveWebGate(env,child,now,true,account,week,!!owned.active,owned.account_id);
+}
+
+async function resolveWebGate(env:ComputerUsageEnv,child:string,now:number,activate:boolean,
+  account:string|undefined,week:string,active:boolean,verifiedOwner?:string):Promise<Gate>{
   const policy=plan(env,child,week);
   const unavailable={active,ready:false,week};
   if(!policy)return unavailable;
   const preparing:Gate=active?unavailable:{...unavailable,preparing:true};
   try{
-    const owner=await env.DB.prepare('SELECT account_id FROM profiles WHERE id=?').bind(child).first<string>('account_id');
+    const owner=verifiedOwner??await env.DB.prepare('SELECT account_id FROM profiles WHERE id=?').bind(child).first<string>('account_id');
     if(!owner || account!==undefined&&owner!==account || !env.RUNTIME_COMPUTER_USAGE?.fetch)return preparing;
     if(activate&&!active&&!(await webStatus(env.DB,policy,now)).ok)return preparing;
     const response=await env.RUNTIME_COMPUTER_USAGE.fetch(new Request('https://runtime-capability/effectiveConsumers',{

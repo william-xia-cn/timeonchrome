@@ -144,6 +144,21 @@ export async function enrollMachine(
   return { machineId, machineToken, platform: input.platform, replayed: false };
 }
 
+// 只用于机器有效用量 GET/ACK。保留未分配机器行，以区分凭据失效与无权读此来源。
+export async function authenticateEffectiveSource(db:D1Database,token:string,user:string,version:number,verify:boolean){
+  const revision=verify?'COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=m.account_id AND child=a.child_id),0)':'NULL';
+  const row=await db.prepare(`SELECT m.id,m.account_id,m.platform,m.display_name,m.default_child_id,
+      m.desired_policy_version,m.applied_policy_version,m.policy_state,m.revoked_at_ms,a.child_id,
+      ${revision} AS effective_revision
+    FROM runtime_machines_v2 m LEFT JOIN runtime_user_assignments_v2 a
+      ON a.machine_id=m.id AND a.local_user_id=?2 AND a.assignment_version=?3 AND a.protected=1 AND a.child_id IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=a.machine_id
+        AND n.local_user_id=a.local_user_id AND n.assignment_version>a.assignment_version)
+    WHERE m.token_hash=?1 AND m.revoked_at_ms IS NULL`)
+    .bind(await sha256Hex(token),user,version).first<MachineRow&{child_id:string|null;effective_revision:number|null}>();
+  return row?{machine:machineResponse(row),child:row.child_id,revision:row.effective_revision}:null;
+}
+
 export async function authenticateMachine(
   database: D1Database,
   token: string,
