@@ -1,6 +1,6 @@
 import {appOffer,appAck,appQuotaGuard,reconcileSafety} from './effectiveGate';
 import { requireAccountModule, requireMachine } from './auth';
-import {readNativeApplicationStatisticsSeconds as effectiveStats} from './applicationStatisticsNative';
+import {readNativeApplicationStatisticsSeconds as effectiveStats,readEffectiveSourceWeek} from './applicationStatisticsNative';
 import {effectiveRevision,pendingGroup,type Projection} from './effectiveApplication';
 import {validateEffectiveUsageWeek,type ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
 import { parseMachineUserRegistration, registerMachineUser } from './machineUserRegistration';
@@ -629,16 +629,17 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
         throw new HttpError(400,'INVALID_EFFECTIVE_WEEK','仅接受当前北京时间周。');
       await reconcileSafety(env,machine.accountId,assignment.child_id,nowMs);
       const clock=()=>effectiveRevision(env.RUNTIME_DB,machine.accountId,assignment.child_id);
-      const revision=await clock(),days=[],evidenceRequests=[];
-      for(const date of post?[post.date]:dates){
-        const effective:{result?:Projection;post?:ApplicationEvidence;accepted?:boolean}={post};
-        await effectiveStats(env.RUNTIME_DB,machine.accountId,assignment.child_id,date,{
-          onlySource:{machineId:machine.machineId,localUserId,assignmentVersion},fixedIdentityOnly:true,effective});
-        if(post&&!effective.accepted)throw new HttpError(409,'STALE_EVIDENCE','未找到当前来源证据请求。');
-        if(effective.result)days.push(effective.result.day);
-        if(effective.result?.request)evidenceRequests.push(effective.result.request);
+      const revision=await clock(),onlySource={machineId:machine.machineId,localUserId,assignmentVersion};
+      if(post){
+        const effective:{result?:Projection;post:ApplicationEvidence;accepted?:boolean}={post};
+        await effectiveStats(env.RUNTIME_DB,machine.accountId,assignment.child_id,post.date,
+          {onlySource,fixedIdentityOnly:true,effective});
+        if(!effective.accepted)throw new HttpError(409,'STALE_EVIDENCE','未找到当前来源证据请求。');
       }
-      const current=await readAssignment(),owner=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
+      const projections=post?[]:await readEffectiveSourceWeek(env.RUNTIME_DB,machine.accountId,assignment.child_id,dates,onlySource);
+      const days=projections.map(p=>p.day),evidenceRequests=projections.flatMap(p=>p.request?[p.request]:[]);
+      const readOwner=()=>requireMachine(request,env.RUNTIME_DB,nowMs,false);
+      const [current,owner]=post?[await readAssignment(),await readOwner()]:await Promise.all([readAssignment(),readOwner()]);
       if(current?.child_id!==assignment.child_id||owner.machineId!==machine.machineId||owner.accountId!==machine.accountId||(!post&&revision!==await clock()))
         throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
       const scope={source:'application' as const,childId:assignment.child_id,sourceId:machine.machineId,localUserId,assignmentVersion,weekStart:dates[0]};
