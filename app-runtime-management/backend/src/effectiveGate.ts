@@ -2,7 +2,7 @@ import {prepareApplicationWeek,readPreparedWeek,sameDecisionOnConflict} from './
 import {HttpError} from './http';
 
 const capability='effective-usage-1.60.1';
-type Machine={accountId:string;machineId:string};
+type Machine={accountId:string;machineId:string;tokenHash:string};
 export function beijingWeek(now:number){
   const date=new Date(now+28800000);
   return new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate()-(date.getUTCDay()+6)%7)).toISOString().slice(0,10);
@@ -124,17 +124,22 @@ export async function reconcileSafety(env:Env,account:string,child:string,now:nu
 }
 
 // GET 补记后将全范围待补复核与周依据放进同一读视图。未消化的周或新保存留到下一次。
-export async function readSettledApplicationWeek(env:Env,account:string,child:string,week:string,
-  queries:D1PreparedStatement[],pending?:SafetyWeek[]){
+export async function readSettledApplicationWeek<T extends {batch:D1PreparedStatement[]}>(
+  env:Env,account:string,child:string,week:string,queries:D1PreparedStatement[],
+  pending:SafetyWeek[]|undefined,planReads:()=>Promise<T|null>){
   const db=env.RUNTIME_DB;
   const weeks=pending??(await pendingWeeks(db,account,child,week).all<SafetyWeek>()).results;
-  await settlePending(env,account,child,weeks);
+  // 只有可丢弃的查询计划与补记并行。计划失败仍走正常读取，补记失败不下发。
+  const [,plan]=await Promise.all([
+    settlePending(env,account,child,weeks),
+    weeks.length?planReads().catch(()=>null):null
+  ]);
   const [changed,...fresh]=await db.batch([
     db.prepare('SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=? AND child=? LIMIT 1').bind(account,child),
-    ...queries
+    ...queries,...(plan?.batch??[])
   ]);
   if(changed.results.length)throw new HttpError(409,'SOURCE_STATISTICS_UNAVAILABLE','统计决定已变更，请重试。');
-  return fresh;
+  return {fresh,plan};
 }
 
 export async function appGate(env:Env,account:string,child:string,now:number,activate=false){
@@ -189,7 +194,7 @@ export async function appOffer(env:Env,m:Machine,child:string,user:string,assign
     SELECT m.id,?2,?3,?4,?5,?6,?7,?8,?9,NULL FROM runtime_machines_v2 m
     JOIN runtime_user_assignments_v2 a ON a.machine_id=m.id
     WHERE NOT EXISTS(SELECT 1 FROM effective_app_safety_pending_v1 WHERE account=?10 AND child=?4 AND week=?5)
-      AND m.id=?1 AND m.service_version=?6 AND m.account_id=?10 AND m.revoked_at_ms IS NULL
+      AND m.id=?1 AND m.service_version=?6 AND m.account_id=?10 AND m.revoked_at_ms IS NULL AND m.token_hash=?11
       AND a.local_user_id=?2 AND a.assignment_version=?3 AND a.protected=1 AND a.child_id=?4 AND a.effective_at_ms<=?9
       AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=m.id AND n.local_user_id=?2 AND n.assignment_version>?3)
       AND COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=?10 AND child=?4),0)=?7
@@ -197,26 +202,36 @@ export async function appOffer(env:Env,m:Machine,child:string,user:string,assign
       week=excluded.week,client_version=excluded.client_version,revision=excluded.revision,
       challenge=excluded.challenge,issued=excluded.issued,adopted=CASE WHEN week=excluded.week AND child=excluded.child
         AND assignment=excluded.assignment AND client_version=excluded.client_version AND revision=excluded.revision THEN adopted END`)
-    .bind(m.machineId,user,assignment,child,week,version,revision,challenge,now,m.accountId).run();
+    .bind(m.machineId,user,assignment,child,week,version,revision,challenge,now,m.accountId,m.tokenHash).run();
   if(result.meta.changes!==1)return 'pending';
   return challenge;
+}
+
+// 挑战未消费时仍要区分凭据失效、范围变化与过期回执。成功时由同一条条件查询核实。
+async function rejectedAck(db:D1Database,m:Machine){
+  const owner=await db.prepare('SELECT id,account_id FROM runtime_machines_v2 WHERE token_hash=? AND revoked_at_ms IS NULL')
+    .bind(m.tokenHash).first<{id:string;account_id:string}>();
+  if(!owner)throw new HttpError(401,'UNAUTHORIZED','Runtime machine authentication failed.');
+  if(owner.id!==m.machineId||owner.account_id!==m.accountId)
+    throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','授权已变更。');
+  return null;
 }
 
 export async function appAck(env:Env,m:Machine,child:string,user:string,assignment:number,input:unknown,now:number){
   const v=input as Record<string,unknown>,week=beijingWeek(now);
   if(!v||Object.keys(v).sort().join()!=='capability,challenge,revision,version,weekStart'||v.capability!==capability||
      v.weekStart!==week||typeof v.version!=='string'||typeof v.challenge!=='string'||!/^[0-9a-f-]{36}$/.test(v.challenge)
-     ||!Number.isSafeInteger(v.revision))return null;
+     ||!Number.isSafeInteger(v.revision))return rejectedAck(env.RUNTIME_DB,m);
   const result=await env.RUNTIME_DB.prepare(`UPDATE effective_app_client_v1 SET adopted=?1,challenge=NULL
     WHERE machine=?2 AND local_user=?3 AND assignment=?4 AND child=?5 AND week=?6 AND revision=?7 AND client_version=?8
     AND issued BETWEEN ?1-60000 AND ?1 AND challenge=?9
     AND EXISTS(SELECT 1 FROM runtime_machines_v2 m JOIN runtime_user_assignments_v2 a ON m.id=a.machine_id
-      WHERE m.account_id=?10 AND m.id=?2 AND m.revoked_at_ms IS NULL AND m.service_version=?8 AND a.child_id=?5
+      WHERE m.account_id=?10 AND m.id=?2 AND m.token_hash=?11 AND m.revoked_at_ms IS NULL AND m.service_version=?8 AND a.child_id=?5
         AND a.protected=1 AND a.local_user_id=?3 AND a.assignment_version=?4 AND a.effective_at_ms<=?1
         AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n WHERE n.machine_id=?2 AND n.local_user_id=?3 AND n.assignment_version>?4))
     AND revision=COALESCE((SELECT revision FROM effective_app_clock_v1 WHERE account=?10 AND child=?5),0)`)
-    .bind(now,m.machineId,user,assignment,child,week,v.revision,v.version,v.challenge,m.accountId).run();
-  if(result.meta.changes!==1)return null;
+    .bind(now,m.machineId,user,assignment,child,week,v.revision,v.version,v.challenge,m.accountId,m.tokenHash).run();
+  if(result.meta.changes!==1)return rejectedAck(env.RUNTIME_DB,m);
   const gate=await resolveGate(env,m.accountId,child,now,'ack');
   // Guardian 可能反向准备历史并推进修订。此处必须在返回后读取，不得沿用消费挑战时的值。
   // 保留原门禁的短路行为。未启用或未就绪时不依赖历史表，门禁失败只能待核。

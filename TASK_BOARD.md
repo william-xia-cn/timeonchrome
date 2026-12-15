@@ -1,9 +1,20 @@
 # TASK_BOARD
 
+## 2026-12-16 首次启用叠加上周补记（standard-cloud，隔离验证）
+
+- 基线 d053ede，七日同源、每轮 175 ms 时 17 个串行窗口共 3132 / 3140 ms。目标连续三次低于 3000 ms，争取留 400 ms。Runtime backend/src/{auth,v2Routes,effectiveGate}.ts 将 GET 末尾与 ACK 读完请求体后的凭据复核合入既有条件查询，沿用机器、账号、当前受保护分配、孩子、版本、修订与撤销核对。不改变任何写入值、次序、一次性挑战或有效期。无可签发或未消费时保留独立复核及原有错误区分。仅在待补路径评估 applicationStatisticsNative.ts 的清单预取与补记并行，仍以补记后的周视图为准，不复用补记前的修订、启用状态、决定与历史就绪。
+- 局部性能优化。backend/test/effective-application.test.ts、native-application-management.test.ts 和既有 tests/unit/guardian-effective-web.test.js 隔离验证并发换凭据、撤销、换绑、版本变更、缺证、重复挑战、补记与历史准备。运行类型、边界和职责检查，分列 D1、Guardian 等待与传输、投影未验项。无 CI 与线上 smoke。不改客户端、公共接口、原账、网页记账、配置或生产，不推送或部署。
+
+- 同一授权来源七日分块尝试合并一条查询。0013 的主键与 chunk_index 范围确保每清单至多 100 行。仅按已核验清单 ID 加载，仍逐份检查行数、顺序、摘要与缺失，核对跨日缺块和换版。
+
+- 结果。将请求凭据散列的实时比对放入原签发和消费的条件查询，无匹配时仍单独区分 401、409 和 pending。补记与同范围发布索引查询通过 Promise.all 并行，补记后同批读取最新依据与材料，来源、版本、清单原文或表存在性不同即丢弃计划。七份分块合成一条 SQL，未观测到此步单独稳定降低墙钟，保留每次减少六条 SQL 的收益。
+- 同源七日、上周补记叠加首次启用。GET 17 条 SQL / 5 次 D1，ACK 主路径 6 / 5，Runtime 消费者 3 / 1，Guardian 4 次模拟等待，实测与索引查询重叠一次，串行窗口从 17 降至 14。120 / 175 ms 库等待估算 1680 / 2450 ms。每次等待注入 175 ms，真实 Runtime 路由和隔离 D1 返回 active。最终整组样本 2568 ms，另三次独立复测为 959 + 1655 = 2614、963 + 1677 = 2640、971 + 1649 = 2620 ms。3 秒预算余 360–432 ms，未稳定达到额外期望的 400 ms。假设传输共 200 ms，最少余 160 ms 给投影。Guardian 用 SQLite 另验真实入口，计时模拟对应调用，不代表线上、真实网络、本机投影或多周积压。保留各周核实、写入依赖及 Guardian 回调后的复核。
+- 验证通过。effective-application 46 项、native-application-management 的 R5 断联 7 项、guardian-effective-web --gate-only、Runtime typecheck、check:app-runtime-boundaries、git diff --check。覆盖七日响应摘要、跨日缺块、凭据变更不消费、预读换版及失败回退、待补并发保存与一次性挑战。
+
 ## 2026-12-16 首次启用、历史准备与安全补记（本地隔离）
 
 Task-Role: standard-cloud
-Scope-Exception: tests/unit/guardian-effective-web.test.js | 仅既有 Guardian 私有激活入口 SQLite 定向回归，验证版本不足时不反查及首次调用顺序
+Scope-Exception: tests/unit/guardian-effective-web.test.js | 仅既有 Guardian 私有激活入口 SQLite 定向回归，验证首次调用顺序，并给直调夹具提供原机器凭据散列
 
 - 以 eba74f8 为基线。限 Runtime backend/src/{effectiveApplicationHistory,effectiveGate,v2Repository,auth,v2Routes,applicationStatisticsNative}.ts、backend/test/effective-application.test.ts、workers/src/services/effectiveGate.ts、tests/unit/guardian-effective-web.test.js 和本板。先测七日正常、首次启用、首次准备与单周补记。只优化授权范围内的读取。Guardian 合读归属、周标记与首次网页预检，保留回调后独立复核。历史版本范围与首批合读，保留分页上限、哈希、顺序、提交时的最新版本判定和下一轮重新采纳。机器 GET 可在认证时取同范围待补周，参数核对后再处理，补记后同一批重新取全部依据与待补标记。并发新增不越过版本上限，旧修订不允许确认。
 - 变更等级为标准云端局部性能优化。仅跑有效用量、R5 断联、Guardian 私有入口、类型、边界及职责检查，比较 120 / 175 ms 隔离预算。分开记录待核、拒绝和 active。API、时限、写入顺序、网页落账不改。不跨请求缓存，不安装、不部署、不推送、不改生产或原账。无线上 CI 或发布 smoke。

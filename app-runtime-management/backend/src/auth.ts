@@ -134,6 +134,10 @@ function machineToken(request:Request){
   return match[1];
 }
 
+export function machineTokenHash(request:Request){
+  return sha256Hex(machineToken(request));
+}
+
 export async function requireEffectiveSource(request:Request,db:D1Database,user:string,version:number,mode:EffectiveRead){
   const binding=await authenticateEffectiveSource(db,machineToken(request),user,version,mode);
   if(!binding)throw new HttpError(401,'UNAUTHORIZED','Runtime machine authentication failed.');

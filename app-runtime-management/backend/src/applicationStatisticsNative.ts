@@ -103,43 +103,67 @@ function chunkQuery(db:D1Database,id:string){
     WHERE manifest_id=?1 ORDER BY chunk_index LIMIT 100`).bind(id);
 }
 
-// 仅机器 GET，调用者已核实当前周与受保护分配。两批查询之间的发布变化由路由末尾复核。
-export async function readEffectiveSourceWeek(env:Env,account:string,child:string,
-  dates:string[],onlySource:NonNullable<Filters['onlySource']>,pending?:SafetyWeek[]){
-  const db=env.RUNTIME_DB,week=dates[0],start=Date.parse(week+'T00:00:00+08:00');
-  const filters={onlySource,fixedIdentityOnly:true};
-  const [clock,table,heads,decisions,history]=await readSettledApplicationWeek(env,account,child,week,[
-    db.prepare('SELECT revision FROM effective_app_clock_v1 WHERE account=? AND child=?').bind(account,child),
-    retirementTable(db),publicationQuery(db,account,child,week,dates[6],filters),
-    decisionQuery(db,account,child,onlySource.machineId,start),
-    db.prepare('SELECT 1 FROM effective_app_week_history_v1 WHERE account=? AND child=? AND week=?').bind(account,child,week)
-  ],pending);
-  const revision=Number((clock.results[0] as {revision:number}|undefined)?.revision??0);
-  const publications=heads.results as Publication[];
-  if(!publications.length)return {revision,projections:[]};
-  const material:WeekMaterial=new Map(),ids=new Set<number>();
-  const reads:EffectiveWeekReads={rules:decisions.results as EffectiveWeekReads['rules'],baseline:[]};
+async function planWeekMaterial(db:D1Database,account:string,child:string,start:number,publications:Publication[],
+  hasLedger:boolean,withBaseline:boolean,hasRules:boolean){
+  const ids=new Set<number>();
   const batch:D1PreparedStatement[]=[];
   const enqueue=(statement:D1PreparedStatement)=>batch.push(statement)-1;
-  const ledger=table.results.length?enqueue(retirementRecord(db,account)):-1;
-  const baseline=history.results.length?enqueue(weekStartQuery(db,account,child,start)):-1;
+  const ledger=hasLedger?enqueue(retirementRecord(db,account)):-1;
+  const baseline=withBaseline?enqueue(weekStartQuery(db,account,child,start)):-1;
   // 只对授权清单预取。无效或非固定身份的清单仍交给原来的逐日校验，不让它们扩展策略查询。
-  const entries=new Map<Publication,{manifest:VerifiedManifest;index:number}>();
+  const material:WeekMaterial=new Map();
+  const byId=new Map<string,Chunk[]>();
   for(const head of publications){
     const value=JSON.parse(head.manifest_json);
     if(!isV3OnlyApplicationManifest(value,child)||value.algorithmVersion!==APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM)continue;
     const manifest=await verifyUsageAccountManifestV2(value);
     if(manifest.revision!==head.revision||manifest.manifestHash!==head.manifest_hash||manifest.date!==head.date)continue;
-    entries.set(head,{manifest,index:enqueue(chunkQuery(db,head.manifest_id))});
+    const chunks:Chunk[]=[];
+    material.set(head,{manifest,chunks});
+    byId.set(head.manifest_id,chunks);
     for(const version of manifest.policyVersions)if(version>0)ids.add(version);
   }
-  const policies=ids.size&&(reads.rules.length||baseline>=0)?enqueue(policyQuery(db,account,child,[...ids])):-1;
-  const values=batch.length?await db.batch(batch):[];
+  // 0013 的 (manifest_id,chunk_index) 主键与索引范围约束每份清单至多 100 块。
+  const chunks=byId.size?enqueue(db.prepare(`SELECT manifest_id,chunk_index,rows_json FROM runtime_application_account_chunks_v1
+    WHERE manifest_id IN (SELECT value FROM json_each(?1)) ORDER BY manifest_id,chunk_index`)
+    .bind(JSON.stringify([...byId.keys()]))):-1;
+  const policies=ids.size&&(hasRules||baseline>=0)?enqueue(policyQuery(db,account,child,[...ids])):-1;
+  return {publications,hasLedger,batch,ledger,baseline,policies,material,byId,chunks};
+}
+
+// 仅机器 GET，调用者已核实当前周与受保护分配。两批查询之间的发布变化由路由末尾复核。
+export async function readEffectiveSourceWeek(env:Env,account:string,child:string,
+  dates:string[],onlySource:NonNullable<Filters['onlySource']>,pending?:SafetyWeek[]){
+  const db=env.RUNTIME_DB,week=dates[0],start=Date.parse(week+'T00:00:00+08:00');
+  const filters={onlySource,fixedIdentityOnly:true};
+  const {fresh,plan}=await readSettledApplicationWeek(env,account,child,week,[
+    db.prepare('SELECT revision FROM effective_app_clock_v1 WHERE account=? AND child=?').bind(account,child),
+    retirementTable(db),publicationQuery(db,account,child,week,dates[6],filters),
+    decisionQuery(db,account,child,onlySource.machineId,start),
+    db.prepare('SELECT 1 FROM effective_app_week_history_v1 WHERE account=? AND child=? AND week=?').bind(account,child,week)
+  ],pending,async()=>{
+    // Guardian 核实原周时仅预读当前授权来源的发布索引和表存在性。
+    // 退役记录、周初依据、实际分块和策略只在补记完成后与最新索引同批读取。
+    const [schema,index]=await db.batch([retirementTable(db),publicationQuery(db,account,child,week,dates[6],filters)]);
+    return index.results.length?planWeekMaterial(db,account,child,start,index.results as Publication[],
+      !!schema.results.length,true,true):null;
+  });
+  const [clock,table,heads,decisions,history,...prefetched]=fresh;
+  const revision=Number((clock.results[0] as {revision:number}|undefined)?.revision??0);
+  if(!heads.results.length)return {revision,projections:[]};
+  const reads:EffectiveWeekReads={rules:decisions.results as EffectiveWeekReads['rules'],baseline:[]};
+  // 逐行比对全部字段（含来源、修订、哈希和清单原文）。变化时完全丢弃预取，按新索引重新查询。
+  const matched=plan&&plan.hasLedger===!!table.results.length&&JSON.stringify(plan.publications)===JSON.stringify(heads.results);
+  const {publications,batch,ledger,baseline,policies,material,byId,chunks}=matched?plan:await planWeekMaterial(
+    db,account,child,start,heads.results as Publication[],!!table.results.length,!!history.results.length,!!reads.rules.length);
+  const values=matched?prefetched:batch.length?await db.batch(batch):[];
   const retirement=(values[ledger]?.results[0] as ApplicationLedgerRetirement|undefined)??null;
-  if(baseline>=0&&entries.size)reads.baseline=await weekStartBlocks(
+  if(history.results.length&&baseline>=0&&material.size)reads.baseline=await weekStartBlocks(
     (values[baseline].results[0] as PolicyVersion|undefined)??null,onlySource.machineId,start);
   if(policies>=0)reads.policies=values[policies].results as EffectiveWeekReads['policies'];
-  for(const [head,{manifest,index}] of entries)material.set(head,{manifest,chunks:values[index].results as Chunk[]});
+  if(chunks>=0)for(const row of values[chunks].results as (Chunk&{manifest_id:string})[]){
+    byId.get(row.manifest_id)!.push(row);
+  }
   const results=await Promise.allSettled(dates.map(async date=>{
     const effective:NonNullable<Filters['effective']>={};
     await readNativeApplicationStatisticsSeconds(db,account,child,date,{...filters,effective},

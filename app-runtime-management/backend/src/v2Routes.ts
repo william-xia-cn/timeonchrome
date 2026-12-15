@@ -1,5 +1,5 @@
 import {appOffer,appAck,appQuotaGuard,reconcileSafety,beijingWeek} from './effectiveGate';
-import { requireAccountModule, requireMachine, requireEffectiveSource } from './auth';
+import { requireAccountModule, requireMachine, requireEffectiveSource, machineTokenHash } from './auth';
 import {readNativeApplicationStatisticsSeconds as effectiveStats,readEffectiveSourceWeek} from './applicationStatisticsNative';
 import {effectiveRevision,pendingGroup,type Projection} from './effectiveApplication';
 import {validateEffectiveUsageWeek,type ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
@@ -619,10 +619,9 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
     if(!assignment)throw new HttpError(403,'SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE','当前用户没有有效孩子分配。');
     if(receipt){
       const body=await readJsonBody(request,1024);
-      const owner=await requireMachine(request,env.RUNTIME_DB,nowMs,false);
-      if(owner.machineId!==machine.machineId||owner.accountId!==machine.accountId)
-        throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','授权已变更。');
-      const value=await appAck(env,machine,assignment.child_id,localUserId,assignmentVersion,body,nowMs);
+      // 请求体读取后，在原子消费条件中重新核对本次请求的凭据和所有者。
+      const source={...machine,tokenHash:await machineTokenHash(request)};
+      const value=await appAck(env,source,assignment.child_id,localUserId,assignmentVersion,body,nowMs);
       if(!value)throw new HttpError(409,'STALE_RECEIPT','确认已过期。');
       return jsonResponse(value,{headers:{'cache-control':'no-store'}});
     }
@@ -646,18 +645,27 @@ export async function routeV2(request: Request, env: Env, nowMs: number, defer?:
         ({revision,projections}=await readEffectiveSourceWeek(env,machine.accountId,assignment.child_id,dates,onlySource,bound?.pending));
       }
       const days=projections.map(p=>p.day),evidenceRequests=projections.flatMap(p=>p.request?[p.request]:[]);
-      const current=post
-        ?{child:(await readAssignment())?.child_id,machine:await requireMachine(request,env.RUNTIME_DB,nowMs,false),revision}
-        :await requireEffectiveSource(request,env.RUNTIME_DB,localUserId,assignmentVersion,'verify');
-      if(current.child!==assignment.child_id||current.machine.machineId!==machine.machineId||
-         current.machine.accountId!==machine.accountId||current.revision!==revision)
-        throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
+      const verifyScope=async()=>{
+        const current=post
+          ?{child:(await readAssignment())?.child_id,machine:await requireMachine(request,env.RUNTIME_DB,nowMs,false),revision}
+          :await requireEffectiveSource(request,env.RUNTIME_DB,localUserId,assignmentVersion,'verify');
+        if(current.child!==assignment.child_id||current.machine.machineId!==machine.machineId||
+           current.machine.accountId!==machine.accountId||current.revision!==revision)
+          throw new HttpError(409,'EFFECTIVE_SCOPE_CHANGED','读取期间来源已变化，请重试。');
+      };
+      if(post)await verifyScope();
       const scope={source:'application' as const,childId:assignment.child_id,sourceId:machine.machineId,localUserId,assignmentVersion,weekStart:dates[0]};
       const group=days.some(day=>!day.complete)?days.map(pendingGroup):days;
       const result=post?{ok:true}:validateEffectiveUsageWeek({...scope,schemaVersion:1,revision,days:group,evidenceRequests},scope);
       const headers=new Headers({'cache-control':'no-store'});
-      if(!post)headers.set('X-Effective-Offer',group.every(d=>d.complete)&&!evidenceRequests.length?
-        await appOffer(env,machine,assignment.child_id,localUserId,assignmentVersion,revision,request,nowMs):'pending');
+      if(!post){
+        // 只有签发成功才证明本次凭据、机器、分配、孩子、修订均已在读取后复核。
+        const offer=group.every(d=>d.complete)&&!evidenceRequests.length
+          ?await appOffer(env,{...machine,tokenHash:await machineTokenHash(request)},assignment.child_id,
+            localUserId,assignmentVersion,revision,request,nowMs):'pending';
+        if(offer==='pending')await verifyScope();
+        headers.set('X-Effective-Offer',offer);
+      }
       return jsonResponse(result,{headers});
     }
     let query;try{query=validateQuotaBucketsQuery(await readJsonBody(request,2048));}

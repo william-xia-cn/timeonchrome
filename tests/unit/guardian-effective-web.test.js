@@ -325,7 +325,7 @@ async function checkGate(){
   assert.deepEqual(gateReads,['owner']);
   raw.exec('ROLLBACK TO stale_web; RELEASE stale_web');
   const native=async(machineId,user,assignment,version,revision=zenVersion())=>{
-    const m={accountId:'parent',machineId};
+    const m={accountId:'parent',machineId,tokenHash:machineId==='m'?'t':'u'};
     const challenge=await rt.appOffer(target,m,'p',user,assignment,revision,new Request('https://fixture/',{
       headers:{'X-Effective-Version':version,'X-Effective-Consumer':capability}}),Date.now());
     const ack=(u=user,a=assignment)=>rt.appAck(target,m,'p',u,a,{capability,challenge,revision,version,weekStart:week},Date.now());
