@@ -410,7 +410,7 @@ async function main() {
   check('Pages exposes one unified interval and advisory control', ['a-forced-use-interval', 'a-time-window-advisory'].every(id => pages.includes(`id="${id}"`)) && !pages.includes('id="a-rest-reminder-enabled"'));
   check('Pages keeps mandatory timeout instead of default-continue controls', pages.includes('60秒未确认') && !/<input\b[^>]*\bname="a-rest-timeout-action"/i.test(pages));
   check('Pages uses one-to-1440 validation', pages.includes('validRestReminderMinutes') && pages.includes('number <= 1440'));
-  check('Pages retains old fixed interval only for compatibility and saves unified prerequisites', pages.includes('repeatReminderMinutes: 60') && pages.includes('buildUnifiedForcedUsePatch(remoteConfig'));
+  check('Pages preserves configured interval independently of unified prerequisites', pages.includes('repeatReminderMinutes: cfg.restConfig?.repeatReminderMinutes') && pages.includes('id="daily-rest-repeat"') && pages.includes('buildUnifiedForcedUsePatch(remoteConfig'));
   check('content timeout only blocks', content.includes("const timeoutAction = 'end'") && content.includes("restReminderResolveAction?.(timeoutAction)"));
 
   const worker = fs.readFileSync(path.join(__dirname, '..', '..', 'workers', 'src', 'routes', 'profiles.ts'), 'utf8');
