@@ -1,5 +1,12 @@
 # TASK_BOARD
 
+## 2026-12-16 网页 P0-2 同日分类展示（standard-cloud，D-076 单项批准）
+
+- 仅改 Guardian computerUsage.ts 的网页展示和私有辅助、专项隔离验证。旧日目标头将 557 秒学习及 1473 秒受限娱乐一并显示为学习。只按已发布设备日、清单、修订、截止、原始事实数及哈希、各日小时域名与目标单元秒数核实原分类。保留有效更正，缺证标分类信息缺失。禁止纳入清单后的 1776 秒。
+- 日、小时每个通道/模式/桶的秒数保持不变，不改原账、上传、quotaRows、配置、整周门禁及接口。只在展示加载有界证据，失败不阻断配额。
+- 重放用 `node tests/unit/web-classification-display.test.js`。联合验证可 `require('./tests/unit/web-classification-display.test.js').createFixture()`，依次 addSegments(segments)、await publish({manifest,chunks})、await display(date)、await quota(date)。实际主站两种展示读取通过。旧独立接口不启用分类拆分，证据预算每请求一万条，超限保留桶与已核实更正，其余标缺失。隔离验证不证明原 Mac 已补发。
+- 以 tests/unit/web-classification-display.test.js 验证合成清单经隔离 SQLite 兼容 D1 实际路由发布、展示和配额，覆盖同小时同桶、跨小时、迟到、重复、缺证、更正、页面真实汇总。另核对现有 computer-usage-cloud 定向回归与职责 diff。无 CI、安装、推送、部署或生产读写。
+
 ## 2026-12-16 P0 应用周额度两项单独批准（standard-cloud，隔离验证）
 
 - P0-1 核对机器 source-statistics 的 application/all 能在无整周改类时返回已发布的完整应用日桶。沿用作用域、修订、截止、确认及缺证保护，不伪造 correction，不将本机或 other 重复叠加。
