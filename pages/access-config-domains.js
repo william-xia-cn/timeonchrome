@@ -7,7 +7,7 @@
   'use strict';
   const publicMinutes = ['studyMinutes', 'compositeMinutes', 'restMinutes'];
   const dayNames = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
-  const reminders = ['firstReminderMinutes', 'repeatReminderMinutes', 'weeklyFirstReminderMinutes'];
+  const reminders = ['dailyReminderEnabled', 'firstReminderMinutes', 'repeatReminderMinutes', 'weeklyFirstReminderMinutes'];
   const autonomy = ['restrictedEntryConfirmationRequired', 'softReminderTimeoutAction', 'timeWindowAdvisoryEnabled'];
   const windows = ['studyWindows', 'compositeWindows', 'restWindows'];
   const websiteFields = ['customStudyList', 'customCompositeList', 'customRestrictedEntertainmentList', 'customBlockedSites', 'siteClassificationRulesV1', 'siteUsageClassificationRulesV1', 'domainQuotas'];
@@ -15,7 +15,7 @@
   const websiteAreas = new Set(['site-list', 'rule', 'usage-rule', 'domain-quota', 'unclassified-notification']);
   const clone = value => JSON.parse(JSON.stringify(value));
   const own = (value, key) => value && Object.prototype.hasOwnProperty.call(value, key);
-  const pick = (value, keys) => Object.fromEntries(keys.filter(key => own(value, key)).map(key => [key, clone(value[key])]));
+  const pick = (value, keys) => Object.fromEntries(keys.filter(key => own(value, key) && value[key] !== undefined).map(key => [key, clone(value[key])]));
   function checkDomain(domain) {
     if (!['publicAccess', 'websites'].includes(domain)) throw new Error('应用配置须由 App Policy 管理；请选择综合访问或网站配置');
   }
@@ -33,7 +33,7 @@
     if (domain === 'publicAccess') {
       result.quota = {
         timeQuota: { ...pick(source.quota?.timeQuota, ['accountingVersion']), daily: days(source.quota?.timeQuota?.daily, publicMinutes), weekly: pick(source.quota?.timeQuota?.weekly, ['restMinutes']) },
-        restConfig: pick(source.quota?.restConfig, ['firstReminderMinutes', 'repeatReminderMinutes', 'weeklyFirstReminderMinutes']),
+        restConfig: pick(source.quota?.restConfig, ['dailyReminderEnabled', 'firstReminderMinutes', 'repeatReminderMinutes', 'weeklyFirstReminderMinutes']),
         autonomyConfig: pick(source.quota?.autonomyConfig, ['restrictedEntryConfirmationRequired', 'softReminderTimeoutAction', 'timeWindowAdvisoryEnabled']),
       };
       result.timeWindows = { daily: days(source.timeWindows?.daily, windows) };

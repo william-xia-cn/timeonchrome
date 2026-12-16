@@ -71,7 +71,12 @@ function run() {
   const ledgerTabs = [...source.matchAll(/<button type="button"(?: class="active")? data-cloud-usage-ledger="([^"]+)">([^<]+)<\/button>/g)];
   expectEqual('Pages 使用分析 Tab 顺序', ledgerTabs.map(match => `${match[1]}:${match[2]}`).join(','), 'web:网页使用,application:应用使用,computer:电脑使用,media:网页媒体使用');
   expectTrue('Pages 使用分析默认进入网页使用', ledgerTabs[0]?.[0].includes('class="active"') && source.includes("let cloudUsageState = { ledger: 'web',"));
-  expectTrue('Pages 使用分析网页和媒体分别读取对应统计源', source.includes('/target-stats/v1?') && source.includes('/hourly-target-stats/v1?') && source.includes('/media-stats/v1?') && source.includes('/hourly-media-stats/v1?'));
+  expectTrue('Pages 使用分析网页和媒体分别读取对应统计源',
+    source.includes('readCloudUsageBatch({...options,web:true') &&
+    source.includes("params.set('source','web')") && source.includes("params.set('view','display')") &&
+    source.includes('/computer-usage/v1?') && source.includes('if(options.web)return normalizedWebDisplay(data)') &&
+    source.includes('selectedRows=selected.daily') && source.includes('hourlyRows=selected.hourly') &&
+    source.includes('/media-stats/v1?') && source.includes('/hourly-media-stats/v1?'));
   expectTrue('Pages 使用分析四桶委托共用桶展示模块', extractFunctionSource(source, 'cloudRowCategory').includes('WebUsageBuckets.category(row)'));
   expectTrue('Pages 使用分析应标注待归类借用休息配额', source.includes('cloudRowBorrowedRestSeconds') && source.includes('待归类 · 借用休息配额'));
   expectTrue('Pages 网页使用只显示管理对象并可按今日／本周排序', source.includes('id="cloud-usage-list-sort"') && source.includes('data-cloud-usage-sort="today" aria-pressed="true">今日使用</button>') && source.includes('data-cloud-usage-sort="week" aria-pressed="false">本周使用</button>') && extractFunctionSource(source, 'renderCloudUsageList').includes('listMode.hidden = isWeb') && extractFunctionSource(source, 'renderCloudUsageList').includes('!isWeb && cloudUsageState.listMode'));
@@ -124,7 +129,7 @@ function run() {
   expectTrue('Pages 账户管理 Tab 应保留密码表单 ID', systemPageSlice.includes('acct-old-pw') && systemPageSlice.includes('acct-new-pw') && systemPageSlice.includes('acct-confirm-pw') && systemPageSlice.includes('acct-pw-msg'));
   expectTrue('Pages 访问管理应保留时间配额/自主度配置/时间段管理/配置文件四个 Tab，网站配置独立', !source.includes('data-rules-management-tab="site-management"') && source.includes('data-rules-management-tab="quota"') && source.includes('data-rules-management-tab="autonomy"') && !source.includes('data-rules-management-tab="notifications"') && source.includes('data-rules-management-tab="schedule"') && source.includes('data-rules-management-tab="config-files"'));
   expectTrue('Pages 自主度配置包含四项及统一超时', ['a-restricted-entry-confirmation', 'a-forced-use-interval', 'a-time-window-advisory', 'a-quota-overrun-confirmation'].every(id => source.includes(`id="${id}"`)) && source.includes('60秒未确认'));
-  expectTrue('Pages 不再提供独立软提醒和新旧机制开关', !/id="(?:a-rest-reminder-enabled|a-rest-first-reminder|a-forced-use-enabled|a-schedule-reminder-interval)"/.test(source));
+  expectTrue('Pages 独立累计提示不恢复旧强制开关', source.includes('id="daily-rest-enabled"') && !/id="(?:a-rest-reminder-enabled|a-rest-first-reminder|a-forced-use-enabled|a-schedule-reminder-interval)"/.test(source));
   expectTrue('Pages 自主度保存原子提交统一策略与V2前提，不重写旧提醒', extractFunctionSource(source, 'saveAutonomyConfig').includes('buildUnifiedForcedUsePatch') && extractFunctionSource(source, 'buildUnifiedForcedUsePatch').includes('accountingVersion: 2') && !extractFunctionSource(source, 'saveAutonomyConfig').includes('restConfig:'));
   expectTrue('旧时间窗复核间隔仅保留导入导出兼容', ['buildProfileConfigExportData', 'normalizeProfileConfigImportData', 'buildProfileConfigImportDiffs', 'buildProfileConfigImportPayload']
     .filter(name => source.includes(`function ${name}(`)).every(name => extractFunctionSource(source, name).includes('scheduleReminderIntervalMinutes')));
