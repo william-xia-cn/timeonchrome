@@ -6,6 +6,7 @@ import { mergeComputerUsage, withComputerUsageRevision,
   projectComputerUsageStatisticsV2, type ComputerUsageStatisticsSourceV2 } from '@timeonchrome/app-runtime-contracts/computer-usage';
 import type { Env } from '../db/middleware';
 import { readManifestAccountV2 } from './profileAccountsV2';
+import { webDisplayClassification } from './webDisplayClassification';
 import { projectCompositeDailyRows } from './compositePageCorrections';
 import {projectWeb,effectiveStatsRows} from './effectiveWebUsage';
 import { applyCorrectionsToV1StatsRows } from './usageAccountingCorrections';
@@ -54,7 +55,7 @@ export function validateComputerUsageRange(from:string,to:string) {
 const classification=(value:unknown)=>({restricted:'restrictedEntertainment',pending_composite:'unclassified',rejected:'blocked'}[String(value)]||String(value||'unknown'));
 
 /** Read authority first; intervals only verify/support display overlap, never replace V2 statistics. */
-type WebDisplay={daily:any[];hourly:any[];effectiveRevision?:number;deviceId?:string};
+type WebDisplay={daily:any[];hourly:any[];effectiveRevision?:number;deviceId?:string;restore?:boolean};
 type PublishedHead={device_id:string;date:string;manifest_id:string};
 export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string,includeIntervals=true,display?:WebDisplay):Promise<Array<ComputerWebSource & {quotaRows?:Array<{quotaBucket:unknown;mode?:unknown;duration:number}>}>> {
   const {start,end}=validateComputerUsageRange(from,to);
@@ -98,6 +99,7 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
     pending.delete(id);
     return account;
   }
+  const displayBudget={left:10000};
   let remaining=10000; // Combined with Runtime's 10k budget, never exceeds shared 20k.
   for(const device of devices.results??[])for(let day=start;day<=end;day+=DAY) {
     const date=new Date(day+8*3600000).toISOString().slice(0,10);
@@ -175,8 +177,10 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
       const changes=effective.corrections.filter(c=>c.deviceId===device.id&&c.date===date);
       const rows=(kind:'daily_target'|'hourly_target')=>applyCorrectionsToV1StatsRows(
         effectiveStatsRows([],days,kind),changes,kind).filter(row=>row.channel==='active');
-      display.daily.push(...rows('daily_target'));
-      if(from===to)display.hourly.push(...rows('hourly_target'));
+      const original={daily:rows('daily_target'),hourly:from===to?rows('hourly_target'):[]};
+      const restored=display.restore?await webDisplayClassification(env,account,original,changes,displayBudget):original;
+      display.daily.push(...restored.daily);
+      display.hourly.push(...restored.hourly);
     }
     sources.push({...base,revision:`${account.revision}:${account.statsHash}`,correctionRevision:corrections.revision,
       quotaRows:corrected.filter(row=>row.channel==='active').map(row=>({quotaBucket:row.quotaBucket,mode:row.mode,duration:row.durationSeconds})),
@@ -194,14 +198,15 @@ export async function readComputerWebEvidence(env:ComputerUsageEnv,accountId:str
   return sources;
 }
 
-/** Display-only adapter to the existing web authority; never reads raw intervals. */
-export async function readComputerWebStatisticsSeconds(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string,deviceId?:string) {
-  const targets:WebDisplay={daily:[],hourly:[],deviceId};
+/** 已发布统计为唯一用量来源，原段只核实展示分类。 */
+export async function readComputerWebStatisticsSeconds(env:ComputerUsageEnv,accountId:string,childId:string,from:string,to:string,deviceId?:string,restore=true) {
+  const targets:WebDisplay={daily:[],hourly:[],deviceId,restore};
   const sources=await readComputerWebEvidence(env,accountId,childId,from,to,false,targets);
   const summary=await webSummary(sources);
   const days=await Promise.all([...new Set(sources.map(row=>row.key.slice(-10)))].map(async date=>
     [date,await webSummary(sources.filter(row=>row.key.endsWith(':'+date)))] as const));
-  return {...summary,targets:{...targets,webDayVersions:Object.fromEntries(days.map(([date,data])=>[date,data.revision]))},
+  const {restore:internal,...visible}=targets;
+  return {...summary,targets:{...visible,webDayVersions:Object.fromEntries(days.map(([date,data])=>[date,data.revision]))},
     days:Object.fromEntries(days)};
 }
 async function webSummary(sources:Awaited<ReturnType<typeof readComputerWebEvidence>>){
@@ -242,7 +247,7 @@ export async function readComputerUsageStatisticsSummarySeconds(env:ComputerUsag
     return null;
   };
   const [web,application]=await Promise.all([
-    readComputerWebStatisticsSeconds(env,accountId,childId,from,to).catch(error=>failure('WEB',error)),
+    readComputerWebStatisticsSeconds(env,accountId,childId,from,to,undefined,mainConsole).catch(error=>failure('WEB',error)),
     readRuntime<ComputerUsageStatisticsSourceV2 & {model:string;childId:string;fromDate:string;toDate:string}>(env,'getApplicationIdentityUsage',accountId,childId,from,to)
       .then(value=>value.model==='program-instance-v1'&&value.childId===childId
         &&value.durationUnit==='seconds'&&value.fromDate===from&&value.toDate===to
@@ -441,7 +446,7 @@ export async function readIndependentUsage(env:ComputerUsageEnv,accountId:string
       return readRuntime(env,'getApplicationUsage',accountId,childId,from,to,secondsOnly);
     }
     if(source==='web'){
-      const web=await readComputerWebStatisticsSeconds(env,accountId,childId,from,to);
+      const web=await readComputerWebStatisticsSeconds(env,accountId,childId,from,to,undefined,false);
       if(!web.complete)throw new Error('WEB_STATISTICS_UNAVAILABLE');
       return independentDisplay(source,from,to,web.targets.daily,web.targets.hourly);
     }
