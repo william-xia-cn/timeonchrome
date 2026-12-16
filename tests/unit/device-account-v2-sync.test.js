@@ -56,7 +56,7 @@ function check(label, condition, detail = '') {
   const requests = [];
   const state = [];
   const upload = loadUpload({
-    prepareDeviceAccountV2Upload: async () => prepared(),
+    prepareDeviceAccountWithRepairGuard: async () => prepared(),
     cloudRequest: async (method, route, body) => {
       requests.push({ method, route, body });
       if (route === '/device/accounts/v2/manifests') return { manifestId: 'manifest-3', revision: 3, status: 'staging' };
@@ -82,7 +82,7 @@ function check(label, condition, detail = '') {
 
   const failedState = [];
   const failedUpload = loadUpload({
-    prepareDeviceAccountV2Upload: async () => prepared(),
+    prepareDeviceAccountWithRepairGuard: async () => prepared(),
     cloudRequest: async (method, route) => {
       if (route === '/device/accounts/v2/manifests') return { manifestId: 'manifest-3', revision: 3 };
       if (route.endsWith('/commit')) throw new Error('http_503');
@@ -102,7 +102,7 @@ function check(label, condition, detail = '') {
 
   const skippedRequests = [];
   const skippedUpload = loadUpload({
-    prepareDeviceAccountV2Upload: async () => prepared({ skipped: true }),
+    prepareDeviceAccountWithRepairGuard: async () => prepared({ skipped: true }),
     cloudRequest: async (...args) => skippedRequests.push(args),
     markDeviceAccountV2Manifest: async () => {},
     markDeviceAccountV2Committed: async () => {},

@@ -101,7 +101,7 @@ async function realHttpCases() {
     const state = { published: false, failed: 0, committed: 0, pending: true };
     const manifest = { schemaVersion: 2, date: '2026-10-17', revision: 3, manifestHash: 'a'.repeat(64), complete: true };
     const upload = load('uploadDeviceAccountV2Shadow', {
-      prepareDeviceAccountV2Upload: async () => ({ skipped: false, manifest, chunks: [] }),
+      prepareDeviceAccountWithRepairGuard: async () => ({ skipped: false, manifest, chunks: [] }),
       cloudRequest: f.request,
       markDeviceAccountV2Manifest: async () => {},
       markDeviceAccountV2Committed: async () => { state.committed++; },

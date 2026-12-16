@@ -2068,6 +2068,8 @@ export async function buildUsageDateSyncSnapshot(date) {
     USAGE_SEGMENTS_KEY, SEGMENT_INDEX_KEY, DAILY_STATS_KEY, HOURLY_STATS_KEY,
     SEGMENT_OUTBOX_KEY, STATS_OUTBOX_KEY, TARGET_STATS_OUTBOX_KEY,
     HOURLY_STATS_OUTBOX_KEY, HOURLY_TARGET_STATS_OUTBOX_KEY, USAGE_COMPACTED_FACTS_KEY,
+    'device_account_v2_state',
+    'ledger_binding_scope_v1',
   ];
   const data = await chrome.storage.local.get(keys);
   const allSegments = data[USAGE_SEGMENTS_KEY] || {};
@@ -2082,6 +2084,7 @@ export async function buildUsageDateSyncSnapshot(date) {
   const compactedFacts = compactedFactsForDate(data[USAGE_COMPACTED_FACTS_KEY], date);
   const segmentIds = [...new Set(Array.isArray(index[date]) ? index[date] : [])]
     .filter((id) => Boolean(allSegments[id]));
+  const segmentIdSet = new Set(segmentIds);
   const segments = segmentIds.map((id) => sanitizePersistence(allSegments[id])).filter(Boolean);
   const dirtySegmentIds = new Set(segmentOutbox.dirtySegmentIds || []);
   const pendingSegmentIds = segmentIds.filter((id) => dirtySegmentIds.has(id));
@@ -2103,6 +2106,13 @@ export async function buildUsageDateSyncSnapshot(date) {
   return {
     date,
     capturedAt: Date.now(),
+    priorRawFactCount: data.device_account_v2_state?.byDate?.[date]?.rawFactCount ?? 0,
+    priorRawFactHash: data.device_account_v2_state?.byDate?.[date]?.rawFactHash ?? null,
+    priorAccountManifestHash: data.device_account_v2_state?.byDate?.[date]?.manifestHash ?? null,
+    priorAccountRevision: data.device_account_v2_state?.byDate?.[date]?.revision ?? null,
+    repairBindingScope: data.ledger_binding_scope_v1 ?? null,
+    rawIndexComplete: segmentIds.length === (index[date]?.length ?? 0) &&
+      !Object.entries(allSegments).some(([id, segment]) => segment?.date === date && !segmentIdSet.has(id)),
     segments,
     segmentIds,
     pendingSegmentIds,
@@ -2123,6 +2133,39 @@ export async function buildUsageDateSyncSnapshot(date) {
       hourly: captureOutboxRevisions(hourlyOutbox, sortedHourKeys),
       hourlyTarget: captureOutboxRevisions(hourlyTargetOutbox, sortedHourKeys),
     },
+  };
+}
+
+export async function rebuildFrozenUsageDatePayloads(snapshot) {
+  const { date, segments, segmentIds, segmentPayloads, compactedFactCount } = snapshot;
+  if (!snapshot.rawIndexComplete || compactedFactCount !== 0 || !segments.length ||
+      segments.length < snapshot.priorRawFactCount ||
+      segments.length !== segmentIds.length || segments.length !== segmentPayloads.length) return null;
+  const payloadIds = new Set(segmentPayloads.filter(row => isUsageSegmentContentHash(row.contentHash))
+    .map(row => row.id));
+  const daily = makeDailyStatsShell(segments[0]);
+  const hourly = {};
+  for (const segment of segments) {
+    if (segment.date !== date || !payloadIds.delete(segment.id) || !segment.domain ||
+        segment.suspect || !Number.isSafeInteger(segment.durationSeconds) || segment.durationSeconds < 0) return null;
+    applySegmentToDailyStats(daily, segment);
+    let allocated = 0;
+    for (const slice of splitSegmentByLocalHour(segment)) {
+      if (slice.date !== date || !slice.hourKey) return null;
+      hourly[slice.hourKey] ||= makeHourlyStatsShell(slice);
+      applySegmentToHourlyStats(hourly[slice.hourKey], slice);
+      allocated += slice.durationSeconds;
+    }
+    if (allocated !== segment.durationSeconds) return null;
+  }
+  const days = { [date]: daily };
+  const hourKeys = Object.keys(hourly).sort();
+  return {
+    dailyPayload: await buildDailyStatsUploadPayload(date, days),
+    targetPayload: await buildTargetStatsUploadPayload(date, days),
+    hourKeys,
+    hourlyPayloads: await Promise.all(hourKeys.map(key => buildHourlyStatsUploadPayload(key, hourly))),
+    hourlyTargetPayloads: await Promise.all(hourKeys.map(key => buildHourlyTargetStatsUploadPayload(key, hourly))),
   };
 }
 
