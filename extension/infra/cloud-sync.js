@@ -25,7 +25,7 @@ import {
   buildHourlyStatsUploadPayload,
   buildTargetStatsUploadPayload,
   buildHourlyTargetStatsUploadPayload,
-  buildUsageDateSyncSnapshot,
+  buildUsageDateSyncSnapshot, rebuildFrozenUsageDatePayloads,
   getAllUsageSegments,
   getDailyUsageStats,
   getHourlyUsageStats,
@@ -88,7 +88,8 @@ import {
   markDeviceAccountV2Manifest,
   markDeviceAccountV2Published,
   markDeviceAccountV2Reconciliation,
-  prepareDeviceAccountV2Upload,
+  prepareDeviceAccountV2Upload, buildDeviceAccountRows, buildDeviceAccountSnapshot,
+  validateDeviceAccountRows, hashDeviceAccountValue,
 } from '../core/device-account-v2.js';
 import { getBeijingWeekPeriod } from '../core/profile-account-v2.js';
 import {
@@ -2719,12 +2720,42 @@ async function clearMediaUploadBackoff() {
 async function uploadDeviceAccountV2Shadow(pkg, options = {}) {
   return runBindingScopedUpload(() => uploadDeviceAccountV2ForBinding(pkg, options));
 }
+
+let deviceAccountPreparationTail = Promise.resolve();
+function prepareDeviceAccountWithRepairGuard(pkg) {
+  const task = deviceAccountPreparationTail.then(async () => {
+    const repair = pkg.deviceAccountSnapshot;
+    if (!repair) return prepareDeviceAccountV2Upload(pkg);
+    const keys = ['device_account_v2_state', 'ledger_binding_scope_v1'];
+    const scope = repair.repairBindingScope;
+    const candidate = await buildDeviceAccountSnapshot(repair);
+    const data = await chrome.storage.local.get(keys);
+    const current = data.ledger_binding_scope_v1;
+    if (!scope || !current || !scope.profileId || !scope.deviceId ||
+        scope.apiBase !== current.apiBase || scope.profileId !== current.profileId ||
+        scope.deviceId !== current.deviceId) return null;
+    const head = data.device_account_v2_state?.byDate?.[repair.date];
+    const sameCandidate = head?.statsHash === candidate.statsHash &&
+      head.rawFactHash === candidate.rawFactHash && head.rawFactCount === candidate.rawFactCount &&
+      head.complete === candidate.complete && head.lossCount === candidate.lossCount;
+    const unchangedHead = (head?.revision ?? null) === repair.priorAccountRevision &&
+      (head?.manifestHash ?? null) === repair.priorAccountManifestHash;
+    if (!unchangedHead && !sameCandidate) return null;
+    return prepareDeviceAccountV2Upload(repair);
+  });
+  // All V2 upload callers share the preparation queue; network and ACKs stay outside it.
+  deviceAccountPreparationTail = task.catch(() => {});
+  return task;
+}
+
 async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false } = {}) {
   const result = { date: pkg?.date || null, uploaded: 0, skipped: !enabled, failed: 0, error: null };
   if (!enabled || !pkg?.date) return result;
   let prepared = null;
   try {
-    prepared = await prepareDeviceAccountV2Upload(pkg);
+    if (pkg.deviceAccountRepairBlocked) throw new Error('DEVICE_ACCOUNT_FROZEN_REPAIR_UNVERIFIED');
+    prepared = await prepareDeviceAccountWithRepairGuard(pkg);
+    if (!prepared) return { ...result, skipped: true, reason: 'stale_device_account_repair' };
     result.revision = prepared.manifest.revision;
     result.complete = prepared.manifest.complete;
     if (prepared.skipped) {
@@ -2828,6 +2859,7 @@ async function buildUsageDateUploadPackage(date) {
     }
     snapshot = await buildUsageDateSyncSnapshot(date);
   }
+  const deviceAccountSnapshot = await buildVerifiedDeviceAccountRepair(snapshot);
 
   const {
     segments, segmentIds, pendingSegmentIds, segmentPayloads,
@@ -2840,6 +2872,8 @@ async function buildUsageDateUploadPackage(date) {
   const targetSeconds = sumTargetPayloadSeconds(targetPayload?.targets);
   const hourlySeconds = hourlyPayloads.reduce((sum, payload) => sum + sumStatsDomainsSeconds(payload?.domains), 0);
   const hourlyTargetSeconds = hourlyTargetPayloads.reduce((sum, payload) => sum + sumTargetPayloadSeconds(payload?.targets), 0);
+  const deviceAccountRepairBlocked = !deviceAccountSnapshot && snapshot.compactedFactCount === 0 &&
+    [dailySeconds, targetSeconds, hourlySeconds, hourlyTargetSeconds].some(seconds => seconds < segmentSeconds);
   const errors = [];
 
   if (segmentSeconds > 0 && dailySeconds <= 0) errors.push({ part: 'stats', message: 'Daily stats payload empty while usage segments exist' });
@@ -2861,6 +2895,8 @@ async function buildUsageDateUploadPackage(date) {
     revisions,
     capturedAt,
     compactedFactCount,
+    ...(deviceAccountSnapshot ? { deviceAccountSnapshot } : {}),
+    ...(deviceAccountRepairBlocked ? { deviceAccountRepairBlocked } : {}),
     errors,
     summary: {
       usageSegments: { count: segmentIds.length, seconds: segmentSeconds },
@@ -2870,6 +2906,39 @@ async function buildUsageDateUploadPackage(date) {
       hourlyTargetStats: { count: hourlyTargetPayloads.reduce((sum, payload) => sum + (Array.isArray(payload?.targets) ? payload.targets.length : 0), 0), seconds: hourlyTargetSeconds },
     },
   };
+}
+
+export async function buildVerifiedDeviceAccountRepair(snapshot) {
+  const rows = buildDeviceAccountRows(snapshot);
+  const validation = validateDeviceAccountRows(rows, snapshot.date, { requireConservation: false });
+  if (!validation.ok || !rows.length) return null;
+  const rawSeconds = sumSegmentSeconds(snapshot.segments);
+  if (!Object.values(validation.totals).some(seconds => seconds < rawSeconds) ||
+      Object.values(validation.totals).some(seconds => seconds > rawSeconds)) return null;
+
+  const rebuilt = await rebuildFrozenUsageDatePayloads(snapshot);
+  if (!rebuilt) return null;
+  if (snapshot.priorRawFactCount > 0) {
+    const facts = snapshot.segmentPayloads.slice(0, snapshot.priorRawFactCount)
+      .map(({ id, contentHash }) => ({ id, contentHash }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    if (await hashDeviceAccountValue(facts) !== snapshot.priorRawFactHash) return null;
+  }
+  const repaired = { ...snapshot, ...rebuilt };
+  const rebuiltRows = buildDeviceAccountRows(repaired);
+  const verified = validateDeviceAccountRows(rebuiltRows, snapshot.date);
+  if (!verified.ok || verified.totalSeconds !== rawSeconds) return null;
+
+  // Every existing second must still have the same subject, period, channel, mode and bucket.
+  const key = row => JSON.stringify([row.kind, row.periodKey, row.domain ?? row.targetKey,
+    row.channel, row.mode, row.quotaBucket ?? null]);
+  const completeRows = new Map(rebuiltRows.map(row => [key(row), row]));
+  for (const row of rows) {
+    const complete = completeRows.get(key(row));
+    if (!complete || complete.durationSeconds < row.durationSeconds ||
+        complete.targetClassificationAtTime !== row.targetClassificationAtTime) return null;
+  }
+  return repaired;
 }
 
 function makeUploadPartResult({ dryRun = false, skipped = false } = {}) {
