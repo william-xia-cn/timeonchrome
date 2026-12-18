@@ -3,12 +3,38 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { readComputerApplicationEvidence } from './computerUsageEvidence';
 import { HttpError, jsonResponse, readJsonBody } from './http';
 import { sha256Hex } from './crypto';
-import { readNativeApplicationStatisticsRangeSeconds } from './applicationStatisticsNative';
+import { createNativeApplicationQuotaReads, readNativeApplicationStatisticsRangeSeconds } from './applicationStatisticsNative';
+import { effectiveRevision } from './effectiveApplication';
 import { verifySharedWebSourceAssignment, verifySharedWebSourceScope, resolveSharedWebSourceScope } from './sharedWebSourceBinding';
-import { validateQuotaBucketsQuery,validateQuotaBucketsSnapshot } from '@timeonchrome/app-runtime-contracts/source-statistics';
+import { validateQuotaBucketsQuery,validateQuotaBucketsSnapshot,type QuotaBucketsSources } from '@timeonchrome/app-runtime-contracts/source-statistics';
 import { readApplicationQuotaBuckets,readApplicationQuotaBucketsSources } from './sourceStatistics';
 import { readApplicationIdentityUsage } from './applicationProductProjections';
 import { readUsagePlanApplication, usagePlanApplicationScope } from './usagePlanApplication';
+
+const statisticsRequestId=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const statisticsPublicCodes=new Set([
+  'SOURCE_STATISTICS_INVALID','SOURCE_STATISTICS_UNAVAILABLE','INVALID_SCOPE','CHILD_NOT_FOUND','EFFECTIVE_SCOPE_CHANGED',
+  'APPLICATION_SOURCE_UNAVAILABLE','APPLICATION_DATABASE_MEMORY_LIMIT','APPLICATION_SCHEMA_UNAVAILABLE',
+  'APPLICATION_SCOPE_UNAVAILABLE','APPLICATION_STATISTICS_SOURCE_UNAVAILABLE','APPLICATION_STATISTICS_SOURCE_LIMIT',
+  'APPLICATION_STATISTICS_ROW_LIMIT','APPLICATION_STATISTICS_DURATION_OVERFLOW','APPLICATION_ACCOUNT_CHILD_SCOPE_MISMATCH',
+  'APPLICATION_STATISTICS_INVALID_PUBLICATION','APPLICATION_STATISTICS_CHUNKS_MISSING','APPLICATION_STATISTICS_HASH_MISMATCH',
+]);
+
+function statisticsFailureCause(error:unknown,message:string){
+  if(error instanceof HttpError){
+    if(error.status===409)return 'scope_changed_or_pending';
+    if(error.status===400||error.status===404)return 'authorization_or_request';
+    if(/_(SOURCE_LIMIT|ROW_LIMIT|DURATION_OVERFLOW)$/.test(error.code))return 'read_limit';
+    if(/(PUBLICATION|CHUNKS|HASH|CHILD_SCOPE_MISMATCH)/.test(error.code))return 'publication_validation';
+    return 'application_read_rejected';
+  }
+  if(/SQLITE_NOMEM|out of memory/i.test(message))return 'database_memory_limit';
+  if(/no such (table|column)/i.test(message))return 'schema_unavailable';
+  if(/timeout|timed out|deadline/i.test(message))return 'upstream_timeout';
+  if(/SQLITE_BUSY|SQLITE_LOCKED/i.test(message))return 'database_busy';
+  if(/D1_ERROR|SQLITE_/i.test(message))return 'database_failure';
+  return 'unclassified';
+}
 
 /** Capability-bound entrypoint; this is never exposed by the public fetch router. */
 export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
@@ -29,6 +55,17 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
   // default fetch router. A bounded JSON response owns its request lifetime.
   async fetch(request:Request):Promise<Response> {
     const operation=new URL(request.url).pathname.slice(1);
+    const started=performance.now();
+    const suppliedId=operation==='getApplicationSourceStatistics'?request.headers.get('X-TimeOnChrome-Request-Id'):null;
+    const requestId=suppliedId&&statisticsRequestId.test(suppliedId)?suppliedId:null;
+    let statsStage='request',hasProof=false;
+    const observe=(stage:string,code:string,status:number,from=started,cause?:string)=>{
+      if(requestId){
+        try {console.info({event:'source_statistics_runtime',requestId,source:'application',hasProof,
+          stage,code,httpStatus:status,durationMs:Math.round(performance.now()-from),...(cause?{cause}:{})});}
+        catch { /* 诊断异常不影响接口结果。 */ }
+      }
+    };
     if(request.method!=='POST'||!['effectiveConsumers','applicationEvidenceRevision','readApplicationEvidence','getApplicationUsage','getApplicationIdentityUsage',
       'verifySharedWebSourceAssignment','verifySharedWebSourceScope','getApplicationSourceStatistics','readUsagePlanApplication'].includes(operation))
       return jsonResponse({code:'METHOD_NOT_ALLOWED'},{status:405});
@@ -54,31 +91,65 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
         if(query.source!=='application'||query.scope!=='all')throw new HttpError(400,'INVALID_SCOPE','该内部入口仅提供全应用统计。');
         if(input.includeSources!==undefined&&(input.includeSources!==true||!('schemaVersion' in query)))
           throw new HttpError(400,'INVALID_SCOPE','来源分项仅支持应用配额桶。');
-        await this.requireChildScope(input.accountId,input.childId);
-        await appQuotaGuard(this.env,input.accountId,input.childId,Date.now());
-        const snapshot=await readApplicationQuotaBuckets(this.env.RUNTIME_DB,input.accountId,input.childId,query);
+        const {accountId,childId}=input;
+        const selector=input.applicationScope as Record<string,unknown>|undefined;
+        hasProof=selector!==undefined;
+        statsStage='authorization';
+        const authorizedAt=performance.now();
+        await this.requireChildScope(accountId,childId);
+        await appQuotaGuard(this.env,accountId,childId,Date.now());
+        observe(statsStage,'OK',200,authorizedAt);
+
+        statsStage='aggregate';
+        const aggregateAt=performance.now(),db=this.env.RUNTIME_DB;
+        const expectedRevision=await effectiveRevision(db,accountId,childId);
+        const readDay=createNativeApplicationQuotaReads(db,accountId,childId,input.includeSources===true&&!!selector);
+        const snapshot=await readApplicationQuotaBuckets(db,accountId,childId,query,undefined,Date.now(),{readDay,expectedRevision});
+        observe(statsStage,'OK',200,aggregateAt);
         if(input.includeSources!==true||!('schemaVersion' in query))return jsonResponse(snapshot);
-        let applicationSources=null;
-        // Only Guardian's verified selector reaches this capability. Optional
-        // attribution must never make the already-authorized aggregate unusable.
-        try {
-          const selector=input.applicationScope as Record<string,unknown>|undefined;
-          const scope={accountId:input.accountId,childId:input.childId,
-            applicationSourceKey:selector?.applicationSourceKey,assignmentVersion:selector?.assignmentVersion};
-          const own=await resolveSharedWebSourceScope(this.env.RUNTIME_DB,scope);
-          if(own){
-            const sources=await readApplicationQuotaBucketsSources(this.env.RUNTIME_DB,input.accountId,input.childId,query,own);
-            const current=await resolveSharedWebSourceScope(this.env.RUNTIME_DB,scope);
-            const aggregate=validateQuotaBucketsSnapshot(snapshot,{source:'application',childId:input.childId,
-              fromDate:query.fromDate,toDate:query.toDate});
-            const consistent=sources.local!==null&&aggregate.days.every((day,index)=>
+
+        statsStage='details';
+        type OptionalSources={value:QuotaBucketsSources|null;code:string};
+        const missing=(code:string):OptionalSources=>({value:null,code});
+        let details=missing('OPTIONAL_SCOPE_ABSENT');
+        const detailsAt=performance.now();
+        const budget=Math.min(1000,12000-(detailsAt-started));
+        if(selector&&budget>0){
+          const cancel=new AbortController();
+          const signal=AbortSignal.any([cancel.signal,request.signal]);
+          let timer:ReturnType<typeof setTimeout>|undefined;
+          const limit=new Promise<OptionalSources>(resolve=>{
+            timer=setTimeout(()=>{cancel.abort();resolve(missing('OPTIONAL_TIMEOUT'));},budget);
+          });
+          const run=async():Promise<OptionalSources>=>{
+            const scope={accountId,childId,applicationSourceKey:selector.applicationSourceKey,assignmentVersion:selector.assignmentVersion};
+            const own=await resolveSharedWebSourceScope(db,scope,signal);
+            signal.throwIfAborted();
+            if(!own)return missing('OPTIONAL_SCOPE_UNAVAILABLE');
+            const sources=await readApplicationQuotaBucketsSources(db,accountId,childId,query,own,Date.now(),
+              {signal,readDay,expectedRevision});
+            signal.throwIfAborted();
+            const current=await resolveSharedWebSourceScope(db,scope,signal);
+            signal.throwIfAborted();
+            if(!current||current.machineId!==own.machineId||current.localUserId!==own.localUserId
+              ||current.assignmentVersion!==own.assignmentVersion)return missing('OPTIONAL_SCOPE_CHANGED');
+            if(expectedRevision!==await effectiveRevision(db,accountId,childId))return missing('OPTIONAL_REVISION_CHANGED');
+            signal.throwIfAborted();
+            const consistent=sources.local!==null&&snapshot.days.every((day,index)=>
               (['study','composite','rest'] as const).every(bucket=>day.bucketsSeconds[bucket]
                 ===sources.local!.days[index]!.bucketsSeconds[bucket]+(sources.other?.days[index]?.bucketsSeconds[bucket]??0)));
-            if(current&&current.machineId===own.machineId&&current.localUserId===own.localUserId
-              &&current.assignmentVersion===own.assignmentVersion&&consistent)applicationSources=sources;
-          }
-        }catch{/* Optional split unavailable; preserve the valid aggregate. */}
-        return jsonResponse({snapshot,applicationSources});
+            return consistent?{value:sources,code:'OK'}:missing('OPTIONAL_TOTAL_MISMATCH');
+          };
+          try {
+            details=await Promise.race([limit,run().catch(error=>missing(cancel.signal.aborted?'OPTIONAL_TIMEOUT'
+              :request.signal.aborted?'OPTIONAL_CANCELED'
+              :error instanceof HttpError&&error.code==='EFFECTIVE_SCOPE_CHANGED'?'OPTIONAL_REVISION_CHANGED'
+              :error instanceof Error&&error.message==='APPLICATION_SOURCE_DETAIL_LIMIT'?'OPTIONAL_MATERIAL_LIMIT'
+              :'OPTIONAL_UNAVAILABLE'))]);
+          }finally{clearTimeout(timer);}
+        }else if(selector)details=missing('OPTIONAL_TIMEOUT');
+        observe(statsStage,details.code,200,detailsAt);
+        return jsonResponse({snapshot,applicationSources:details.value});
       }
       if(!input||['accountId','childId','fromDate','toDate'].some(key=>typeof input[key]!=='string'||String(input[key]).length>200))
         throw new HttpError(400,'INVALID_SCOPE','Read scope is invalid.');
@@ -96,7 +167,10 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
         :/SQLITE_NOMEM|out of memory/i.test(message)?'APPLICATION_DATABASE_MEMORY_LIMIT'
         :/no such (table|column)/i.test(message)?'APPLICATION_SCHEMA_UNAVAILABLE':'APPLICATION_SOURCE_UNAVAILABLE';
       console.error(JSON.stringify({event:'computer_application_capability_failed',code}));
-      return jsonResponse({code},{status:error instanceof HttpError?error.status:503});
+      const status=error instanceof HttpError?error.status:503;
+      if(operation==='getApplicationSourceStatistics')observe(statsStage,
+        statisticsPublicCodes.has(code)?code:'APPLICATION_SOURCE_UNAVAILABLE',status,started,statisticsFailureCause(error,message));
+      return jsonResponse({code},{status});
     }
   }
   async getApplicationIdentityUsage(accountId:string,childId:string,fromDate:string,toDate:string) {

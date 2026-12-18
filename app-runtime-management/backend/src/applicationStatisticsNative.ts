@@ -122,6 +122,13 @@ function readPublications(db:D1Database,account:string,child:string,date:string,
 type Chunk={chunk_index:number;rows_json:string};
 type VerifiedManifest=Awaited<ReturnType<typeof verifyUsageAccountManifestV2>>;
 type WeekMaterial=Map<Publication,{manifest:VerifiedManifest;chunks:Chunk[]}>;
+type QuotaSourceMaterial={manifest:VerifiedManifest;rows:StatisticsRow[];projection:Projection|null};
+type QuotaReuse={
+  material:Map<Publication,QuotaSourceMaterial>;
+  remember:(head:Publication,value:QuotaSourceMaterial,encodedChars:number)=>void;
+  only:boolean;
+  signal?:AbortSignal;
+};
 function chunkQuery(db:D1Database,id:string){
   return db.prepare(`SELECT chunk_index,rows_json FROM runtime_application_account_chunks_v1
     WHERE manifest_id=?1 ORDER BY chunk_index LIMIT 100`).bind(id);
@@ -203,7 +210,9 @@ export async function readEffectiveSourceWeek(env:Env,account:string,child:strin
 
 /** 持久化来源统计读取；不加载原账，不调用云端统计重算器。 */
 export async function readNativeApplicationStatisticsSeconds(db:D1Database,account:string,child:string,date:string,filters:Filters={},
-  batch?:{reads?:EffectiveWeekReads;material?:WeekMaterial;heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>}) {
+  batch?:{reads?:EffectiveWeekReads;material?:WeekMaterial;heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>;quotaReuse?:QuotaReuse}) {
+  const reuse=batch?.quotaReuse;
+  reuse?.signal?.throwIfAborted();
   const retirement=batch?batch.retirement:await readApplicationLedgerRetirement(db,account);
   const initialRevision=filters.effective||batch?null:await effectiveRevision(db,account,child);
   let hasEffective=false;
@@ -215,31 +224,38 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
   const reasonCodes=new Set<string>();
   const applicationUsage:Array<ApplicationUsageSeconds|undefined>=[];
   for(const head of heads.results){
+    reuse?.signal?.throwIfAborted();
     // 排除范围由已认证调用者推导；同机器其他用户仍保留。普通统计调用不传此选项。
     if(filters.excludeSources?.some(source=>source.machineId===head.machine_id&&source.localUserId===head.local_user_id
       &&source.assignmentVersion===head.assignment_version))continue;
     try {
     // Map 用本次查询的原行对象作键，没有同一行的验证结果时仍走完整校验。
     const verified=batch?.material?.get(head);
-    const value=verified?.manifest??JSON.parse(head.manifest_json);
+    const cached=reuse?.material.get(head);
+    const value=cached?.manifest??verified?.manifest??JSON.parse(head.manifest_json);
     if(filters.fixedIdentityOnly&&value.algorithmVersion!==APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM){legacySourceCount++;continue;}
     if(retirement&&!isV3OnlyApplicationManifest(value,child))continue;
     if(value.schemaVersion!==2){legacySourceCount++;continue;}
-    const manifest=verified?.manifest??await verifyUsageAccountManifestV2(value);
+    if(reuse?.only&&(!cached||cached.projection===undefined))throw Error('APPLICATION_SOURCE_DETAIL_NOT_VERIFIED');
+    const manifest=cached?.manifest??verified?.manifest??await verifyUsageAccountManifestV2(value);
     if(manifest.childId!==undefined&&manifest.childId!==child)
       throw new HttpError(503,'APPLICATION_ACCOUNT_CHILD_SCOPE_MISMATCH','统计清单孩子与读取范围不一致。');
     const fixedIdentity=manifest.algorithmVersion===APPLICATION_FIXED_IDENTITY_SECONDS_ALGORITHM;
     if((retirement&&!fixedIdentity?!manifest.complete:!isReadableApplicationAccountSnapshot(manifest))||manifest.date!==date||manifest.sourceKind!=='application'
       ||manifest.revision!==head.revision||manifest.manifestHash!==head.manifest_hash)
       throw new HttpError(503,'APPLICATION_STATISTICS_INVALID_PUBLICATION','已发布统计范围无效。');
-    const prefetched=verified?.chunks;
-    const chunks=prefetched?{results:prefetched}:await chunkQuery(db,head.manifest_id).all<Chunk>();
-    if(chunks.results.length!==manifest.chunkCount||chunks.results.some((chunk,index)=>chunk.chunk_index!==index))
-      throw new HttpError(503,'APPLICATION_STATISTICS_CHUNKS_MISSING','已发布统计分块不完整。');
-    const rows=parseUsageAccountRowsV2(chunks.results.flatMap(chunk=>JSON.parse(chunk.rows_json)),10000,manifest.algorithmVersion);
-    if(rows.length!==manifest.rowCount||await hashUsageAccountValue(rows)!==manifest.rowsHash)
-      throw new HttpError(503,'APPLICATION_STATISTICS_HASH_MISMATCH','已发布统计完整性校验失败。');
-    validateUsageAccountDimensionsV2(rows,manifest.algorithmVersion);
+    let rows=cached?.rows,encodedChars=0;
+    if(!rows){
+      const prefetched=verified?.chunks;
+      const chunks=prefetched?{results:prefetched}:await chunkQuery(db,head.manifest_id).all<Chunk>();
+      if(chunks.results.length!==manifest.chunkCount||chunks.results.some((chunk,index)=>chunk.chunk_index!==index))
+        throw new HttpError(503,'APPLICATION_STATISTICS_CHUNKS_MISSING','已发布统计分块不完整。');
+      if(reuse&&!reuse.only)encodedChars=head.manifest_json.length+chunks.results.reduce((n,chunk)=>n+chunk.rows_json.length,0);
+      rows=parseUsageAccountRowsV2(chunks.results.flatMap(chunk=>JSON.parse(chunk.rows_json)),10000,manifest.algorithmVersion);
+      if(rows.length!==manifest.rowCount||await hashUsageAccountValue(rows)!==manifest.rowsHash)
+        throw new HttpError(503,'APPLICATION_STATISTICS_HASH_MISMATCH','已发布统计完整性校验失败。');
+      validateUsageAccountDimensionsV2(rows,manifest.algorithmVersion);
+    }
     complete=complete&&manifest.complete;
     for(const reason of manifest.reasonCodes)reasonCodes.add(reason);
     count+=rows.length;
@@ -248,7 +264,8 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
     let projection:Projection|null=null,projectionError=false;
     if(fixedIdentity){
       try{
-        projection=await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post,verified?batch?.reads:undefined);
+        projection=cached?.projection!==undefined?cached.projection
+          :await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post,verified?batch?.reads:undefined);
         if(projection)hasEffective=true;
         if(filters.effective&&projection){
           filters.effective.result=projection;
@@ -262,6 +279,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
         complete=false;reasonCodes.add('EFFECTIVE_USAGE_INCOMPLETE');
       }
     }
+    if(reuse&&!reuse.only&&!projectionError)reuse.remember(head,{manifest,rows,projection},encodedChars);
     if(projection&&!projection.day.complete){
       complete=false;reasonCodes.add('EFFECTIVE_USAGE_INCOMPLETE');
       for(const code of projection.day.reasonCodes)reasonCodes.add(code);
@@ -285,7 +303,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
       }else merged.set(key,{...row,subjectKey,...(detail===undefined?{}:{effectiveUsage:detail}),...(target?{target}:{}),...(row.classifications?{classifications:[...row.classifications]}:{})});
     }
     } catch(error) {
-      if(filters.effective||filters.rejectReadFailure)throw error;
+      if(filters.effective||filters.rejectReadFailure||reuse?.only)throw error;
       // 校验失败的来源不参加合并；孩子隔离和读取预算不是可降级的来源故障。
       if(error instanceof HttpError&&(/CHILD_SCOPE_MISMATCH$/.test(error.code)
         ||/_(SOURCE_LIMIT|ROW_LIMIT|DURATION_OVERFLOW)$/.test(error.code)))throw error;
@@ -317,6 +335,44 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
     complete:complete&&legacySourceCount===0,reasonCodes:[...reasonCodes].sort(),
     revision:await hashUsageAccountValue([references,[...reasonCodes].sort(),[...merged.values()],applicationUsage.map(value=>value??null)])};
 }
+/** 限同一次授权配额请求。分项只消费合计已核验的发布行和投影。 */
+export function createNativeApplicationQuotaReads(db:D1Database,account:string,child:string,retainDetails=false){
+  let retirement:Promise<Awaited<ReturnType<typeof readApplicationLedgerRetirement>>>|undefined;
+  const heads=new Map<string,Publication[]>();
+  const material=new Map<Publication,QuotaSourceMaterial>();
+  const groupStatus=new Map<string,boolean>();
+  let retainedRows=0,retainedChars=0;
+  const remember=(head:Publication,value:QuotaSourceMaterial,encodedChars:number)=>{
+    if(!retainDetails||material.has(head))return;
+    retainedRows+=value.rows.length+(value.projection?.rows?.length??0);
+    retainedChars+=encodedChars;
+    if(retainedRows>4000||retainedChars>512*1024){
+      retainDetails=false;
+      material.clear(); heads.clear();
+      return;
+    }
+    material.set(head,value);
+  };
+  return async (date:string,filters:Filters,signal?:AbortSignal)=>{
+    signal?.throwIfAborted();
+    let dayHeads=heads.get(date);
+    if(!dayHeads){
+      if(signal)throw Error(retainDetails?'APPLICATION_SOURCE_DETAIL_NOT_VERIFIED':'APPLICATION_SOURCE_DETAIL_LIMIT');
+      retirement??=readApplicationLedgerRetirement(db,account);
+      try{await retirement;}catch(error){retirement=undefined;throw error;}
+      dayHeads=(await readPublications(db,account,child,date,date,{})).results;
+      if(retainDetails)heads.set(date,dayHeads);
+    }
+    const retired=await retirement!;
+    signal?.throwIfAborted();
+    const scope=filters.onlySource;
+    if(scope)dayHeads=dayHeads.filter(head=>head.machine_id===scope.machineId&&head.local_user_id===scope.localUserId
+      &&head.assignment_version===scope.assignmentVersion);
+    return readNativeApplicationStatisticsSeconds(db,account,child,date,{...filters,groupStatus,fixedIdentityOnly:true},
+      {heads:dayHeads,retirement:retired,...(retainDetails?{quotaReuse:{material,remember,only:!!signal,signal}}:{})});
+  };
+}
+
 /** 成功空日期为零；失败日期独立诊断，不丢弃其他日期的已确认秒统计。 */
 export async function readNativeApplicationStatisticsRangeSeconds(db:D1Database,account:string,child:string,
   fromMs:number,toMs:number,filters:Filters={}) {

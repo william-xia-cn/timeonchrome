@@ -6,12 +6,21 @@ import { applySystemAccessDefaultsToProfileConfig, composeDeviceConfigVersion, g
 import { applyCorrectionsToV1StatsRows, compactUsageAccountingCorrectionDeltas, getBeijingWeekForTimestamp, listDeviceCorrectionEvidencePage, listDeviceIntervalEvidencePage, listUsageAccountingCorrections } from '../services/usageAccountingCorrections';
 import { buildEffectiveTimeQuota, getEffectiveQuotaForDate } from '../../../extension/core/quota-config.js';
 import { deviceUnboundResponse, verifyDeviceToken, verifyDeviceTokenFromRequest } from './deviceIdentity';
+import { sourceStatisticsRequestId } from './deviceAccessAudit';
 import { readSharedAccessPolicyV2ForChild } from './profiles';
 import { readSharedWebJson } from '../services/sharedWebContributions';
 import { issueSharedWebSourceBindingV2, readApplicationSourceForDevice, type SharedWebSourceBindingDiagnostic } from '../services/sharedWebSourceBinding';
 import { createSharedAccessPolicyIdentityV2 } from '@timeonchrome/app-runtime-contracts/shared-access';
 import {validateQuotaBucketsQuery,validateQuotaBucketsSnapshot,readQuotaBucketsCloudRequest,readQuotaBucketsCloudResponse} from '@timeonchrome/app-runtime-contracts/source-statistics';
 import {readWebQuotaBuckets,readSourceStatisticsResponse} from '../services/sourceStatistics';
+
+const sourceStatisticsLogCodes=new Set([
+  'SOURCE_STATISTICS_INVALID','SOURCE_STATISTICS_UNAVAILABLE','SOURCE_STATISTICS_CONTEXT_CHANGED','SOURCE_STATISTICS_RESPONSE_LIMIT',
+  'CHILD_NOT_FOUND','APPLICATION_SOURCE_UNAVAILABLE','APPLICATION_DATABASE_MEMORY_LIMIT','APPLICATION_SCHEMA_UNAVAILABLE',
+  'APPLICATION_SCOPE_UNAVAILABLE','APPLICATION_STATISTICS_SOURCE_UNAVAILABLE','APPLICATION_STATISTICS_SOURCE_LIMIT',
+  'APPLICATION_STATISTICS_ROW_LIMIT','APPLICATION_STATISTICS_DURATION_OVERFLOW','APPLICATION_ACCOUNT_CHILD_SCOPE_MISMATCH',
+  'APPLICATION_STATISTICS_INVALID_PUBLICATION','APPLICATION_STATISTICS_CHUNKS_MISSING','APPLICATION_STATISTICS_HASH_MISMATCH',
+]);
 
 type DeviceIdentityLinkBody = {
   chromeIdentityId?: string;
@@ -257,38 +266,70 @@ export const deviceRouter = {
       const identity=await verifyDeviceTokenFromRequest(request,env);
       if(!identity)return json({code:'UNAUTHORIZED'},401);
       if(identity.unbound)return deviceUnboundResponse(identity.deviceId);
+      const requestId=sourceStatisticsRequestId(request),started=performance.now();
+      let stage='request',source:'application'|'web'|null=null,hasProof=false;
+      const observe=(phase:string,status:number,code:string,from=started)=>{
+        if(requestId){
+          try {console.info({event:'source_statistics_guardian',requestId,stage:phase,source,hasProof,
+            httpStatus:status,code,durationMs:Math.round(performance.now()-from)});}
+          catch { /* 诊断异常不影响接口结果。 */ }
+        }
+      };
+      const reject=(code:string,status:number)=>{
+        observe(stage,status,sourceStatisticsLogCodes.has(code)?code:'SOURCE_STATISTICS_UNAVAILABLE');
+        return json({code},status);
+      };
       try{
-        const reader=request.body?.getReader();if(!reader)return json({code:'SOURCE_STATISTICS_INVALID'},400);
+        const reader=request.body?.getReader();if(!reader)return reject('SOURCE_STATISTICS_INVALID',400);
         const chunks:Uint8Array[]=[];let size=0;while(true){const c=await reader.read();if(c.done)break;size+=c.value.byteLength;
-          if(size>2048){await reader.cancel();return json({code:'SOURCE_STATISTICS_INVALID'},400);}chunks.push(c.value);}
+          if(size>2048){await reader.cancel();return reject('SOURCE_STATISTICS_INVALID',400);}chunks.push(c.value);}
         const bytes=new Uint8Array(size);let offset=0;for(const c of chunks){bytes.set(c,offset);offset+=c.byteLength;}
         const body=JSON.parse(new TextDecoder().decode(bytes));
         const transport=readQuotaBucketsCloudRequest(body);
         const query=transport.query;
-        if(query.source==='application'&&query.scope!=='all')return json({code:'SOURCE_STATISTICS_INVALID'},400);
+        source=query.source;hasProof=transport.sourceProof!=null;
+        if(query.source==='application'&&query.scope!=='all')return reject('SOURCE_STATISTICS_INVALID',400);
+        stage='authorization';
         const owner=await env.DB.prepare('SELECT account_id FROM profiles WHERE id=?').bind(identity.profileId).first<{account_id:string}>();
-        if(!owner)return json({code:'CHILD_NOT_FOUND'},404);
-        if(await webPending(env,identity.profileId))return json({code:'SOURCE_STATISTICS_UNAVAILABLE'},409);
+        if(!owner)return reject('CHILD_NOT_FOUND',404);
+        if(await webPending(env,identity.profileId))return reject('SOURCE_STATISTICS_UNAVAILABLE',409);
         const binding=env as import('../services/computerUsage').ComputerUsageEnv;
-        const applicationScope=transport?.includeSources&&identity.deviceId
-          ?await readApplicationSourceForDevice(env,{accountId:owner.account_id,childId:identity.profileId,deviceId:identity.deviceId,
-            deviceToken:request.headers.get('Authorization')!.slice(7)},transport.sourceProof):null;
+        let applicationScope:Awaited<ReturnType<typeof readApplicationSourceForDevice>>=null;
+        if(transport.includeSources&&identity.deviceId&&hasProof){
+          const proofStarted=performance.now(),cancel=new AbortController();
+          const signal=AbortSignal.any([cancel.signal,request.signal]);
+          let timer:ReturnType<typeof setTimeout>|undefined;
+          const limit=new Promise<null>(resolve=>{timer=setTimeout(()=>{cancel.abort();resolve(null);},500);});
+          try {
+            const verify=readApplicationSourceForDevice(env,{accountId:owner.account_id,childId:identity.profileId,deviceId:identity.deviceId,
+              deviceToken:request.headers.get('Authorization')!.slice(7)},transport.sourceProof,Date.now(),signal);
+            applicationScope=await Promise.race([limit,verify.catch(()=>null)]);
+          }finally {clearTimeout(timer);}
+          observe('proof',200,applicationScope?'OK':cancel.signal.aborted?'OPTIONAL_TIMEOUT':'OPTIONAL_PROOF_UNAVAILABLE',proofStarted);
+        }
+        stage='aggregate';
+        const aggregateStarted=performance.now();
         const value=query.source==='web'?await readWebQuotaBuckets(env,identity.profileId,query,identity.deviceId)
           :binding.RUNTIME_COMPUTER_USAGE?.fetch?await readSourceStatisticsResponse(await binding.RUNTIME_COMPUTER_USAGE.fetch(new Request(
-            'https://runtime-capability/getApplicationSourceStatistics',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId:owner.account_id,childId:identity.profileId,query,
+            'https://runtime-capability/getApplicationSourceStatistics',{method:'POST',headers:{'content-type':'application/json',
+              ...(requestId?{'X-TimeOnChrome-Request-Id':requestId}:{})},body:JSON.stringify({accountId:owner.account_id,childId:identity.profileId,query,
               ...(transport?.includeSources?{includeSources:true,...(applicationScope?{applicationScope}:{})}:{})})})))
           :null;
         if(!value)throw new Error('SOURCE_STATISTICS_UNAVAILABLE');
+        observe(stage,200,'OK',aggregateStarted);
+        stage='response';
         const current=await verifyDeviceTokenFromRequest(request,env);
-        if(!current||current.unbound||current.profileId!==identity.profileId||current.deviceId!==identity.deviceId)return json({code:'SOURCE_STATISTICS_CONTEXT_CHANGED'},409);
+        if(!current||current.unbound||current.profileId!==identity.profileId||current.deviceId!==identity.deviceId)return reject('SOURCE_STATISTICS_CONTEXT_CHANGED',409);
         const expected={source:query.source,childId:identity.profileId,fromDate:query.fromDate,toDate:query.toDate};
-        return json(transport.includeSources?readQuotaBucketsCloudResponse(value,expected):validateQuotaBucketsSnapshot(value,expected));
+        const response=json(transport.includeSources?readQuotaBucketsCloudResponse(value,expected):validateQuotaBucketsSnapshot(value,expected));
+        observe(stage,response.status,'OK');
+        return response;
       }catch(error){
         const failure=error as {code?:unknown;status?:number;message?:string};
         const candidate=failure?.code??failure?.message;
         const code=typeof candidate==='string'&&/^(APPLICATION_[A-Z0-9_]{1,80}|SOURCE_STATISTICS_[A-Z0-9_]{1,70}|CHILD_NOT_FOUND)$/.test(candidate)
           ?candidate:'SOURCE_STATISTICS_UNAVAILABLE';
-        return json({code},code==='SOURCE_STATISTICS_INVALID'?400:[400,404,409,413,429,503].includes(failure?.status??0)?failure.status:503);
+        return reject(code,code==='SOURCE_STATISTICS_INVALID'?400:[400,404,409,413,429,503].includes(failure?.status??0)?failure.status:503);
       }
     }
 

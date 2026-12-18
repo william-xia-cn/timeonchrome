@@ -140,6 +140,11 @@ async function cleanupDeviceAccessAudit(env: Env, profileId: string | null, devi
   }
 }
 
+export function sourceStatisticsRequestId(request: Request): string | null {
+  const id=request.method==='POST'?request.headers.get('X-TimeOnChrome-Request-Id'):null;
+  return id&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)?id:null;
+}
+
 export async function recordDeviceAccessAudit(request: Request, env: Env, response: Response, startedAt: number): Promise<void> {
   const url = new URL(request.url);
   const endpoint = endpointFromPath(url.pathname);
@@ -151,8 +156,9 @@ export async function recordDeviceAccessAudit(request: Request, env: Env, respon
   const resultCode = summary.code || (status >= 400 ? `HTTP_${status}` : null);
   const clientVersion = request.headers.get('X-TimeOnChrome-Version') || null;
   // 证明交换的尝试 ID 仅用于可选的 Workers 诊断。
-  const requestId = url.pathname === '/device/shared-web-source-binding/v2'
-    ? null : request.headers.get('X-TimeOnChrome-Request-Id') || null;
+  const requestId = url.pathname === '/device/shared-web-source-binding/v2' ? null
+    : url.pathname === '/device/source-statistics' ? sourceStatisticsRequestId(request)
+    : request.headers.get('X-TimeOnChrome-Request-Id') || null;
 
   await env.DB.prepare(
     `INSERT INTO device_access_audit_v1 (
