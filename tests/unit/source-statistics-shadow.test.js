@@ -28,7 +28,7 @@ async function run() {
     + 'const readCapturedSharedDeviceJson=async(_options,route,body)=>{globalThis.__quotaCloudRequests.push({route,body});return {ok:true,value:globalThis.__quotaCloudValue??null};};\n'
     + cloudFunction);
   const query = { schemaVersion: 2, source: 'application', fromDate: '2026-10-12', toDate: '2026-10-12', scope: 'all' };
-  assert.equal((await cloudClient.readCloudSourceStatistics({}, query)).ok, true);
+  assert.equal((await cloudClient.readCloudSourceStatistics({}, query)).ok, false, 'empty body is not a valid aggregate');
   assert.deepEqual(cloudRequests[0], { route: '/device/source-statistics', body: query });
   assert.equal((await cloudClient.readCloudSourceStatistics({}, { ...query, childId: 'forbidden' })).ok, false);
   const { schemaVersion, ...oldQuery } = query;
@@ -41,9 +41,10 @@ async function run() {
       bucketsSeconds: { study: 0, composite: 0, rest: 900 }, settledThroughMs: null, complete: true, reasonCodes: [] }] };
   const transportOptions = { childId: 'synthetic-child' };
   globalThis.__quotaCloudValue = { snapshot: transportSnapshot, applicationSources: { synthetic: 'invalid-sidecar' } };
-  assert.deepEqual(await cloudClient.readCloudSourceStatistics(transportOptions, { ...query, includeSources: true }), {
-    ok: true, snapshot: transportSnapshot, applicationSources: null,
-  }, 'fixed helper rejects bad sidecar independently of the valid combined result');
+  const badDetails = await cloudClient.readCloudSourceStatistics(transportOptions, { ...query, includeSources: true });
+  assert.deepEqual(badDetails.snapshot, transportSnapshot);
+  assert.equal(badDetails.applicationSources, null);
+  assert.equal(badDetails.diagnostic.stage, 'details_invalid');
   globalThis.__quotaCloudValue = transportSnapshot;
   assert.equal((await cloudClient.readCloudSourceStatistics(transportOptions, { ...query, includeSources: true })).snapshot.days[0].bucketsSeconds.rest, 900,
     'direct old response remains compatible with opt-in new caller');
@@ -165,7 +166,7 @@ async function run() {
     cloudRead: async (_credentials, query) => {
       cloudReads++; order.push('cloud');
       assert.deepEqual(query, { schemaVersion: 2, source: 'application', fromDate: day, toDate: day, scope: 'all',
-        includeSources: true, ...(sourceProof ? { sourceProof } : {}) });
+        ...(query.includeSources ? { includeSources: true, sourceProof } : {}) });
       if (cloudError === 'throw') throw Error('private-response');
       return cloudError ? { ok: false, errorCode: cloudError } : { ok: true, snapshot: structuredClone(cloud), applicationSources: structuredClone(cloudSources) };
     } };
