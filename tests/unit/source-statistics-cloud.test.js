@@ -37,6 +37,7 @@ function load(file,deps={}){
    proofReads++;assert.deepEqual(scope,{accountId:'account',childId:'child',deviceId:'self',deviceToken:'fixture'});
    return proof?.trusted===true?verifiedScope:null;}},
   '../services/sourceStatistics':{...reader,readWebQuotaBuckets:async()=>{peerReads++;if(rebind)identity={profileId:'changed',deviceId:'self'};return all;}},
+  './deviceAccessAudit':load('workers/src/routes/deviceAccessAudit.ts'),
   './deviceIdentity':{verifyDeviceTokenFromRequest:async request=>request.headers.get('authorization')==='Bearer fixture'?identity:null,
    deviceUnboundResponse:()=>Response.json({code:'DEVICE_UNBOUND'},{status:403})}
  }).deviceRouter;

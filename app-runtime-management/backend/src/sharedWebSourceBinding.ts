@@ -7,7 +7,7 @@ import { validateSharedWebReusableProofV2 } from '@timeonchrome/app-runtime-cont
 import { sha256Hex } from './crypto';
 
 /** Resolve only bounded current assignments in the trusted account/Child scope; opaque keys grant no authority. */
-export async function resolveSharedWebSourceScope(db:D1Database,input:unknown):Promise<{
+export async function resolveSharedWebSourceScope(db:D1Database,input:unknown,signal?:AbortSignal):Promise<{
   machineId:string;localUserId:string;assignmentVersion:number;
 }|null> {
   const fields=['accountId','childId','assignmentVersion','applicationSourceKey'];
@@ -15,6 +15,7 @@ export async function resolveSharedWebSourceScope(db:D1Database,input:unknown):P
     ||['accountId','childId'].some(k=>typeof input[k]!=='string'||!String(input[k]).length||String(input[k]).length>128)
     ||!Number.isSafeInteger(input.assignmentVersion)||Number(input.assignmentVersion)<1
     ||typeof input.applicationSourceKey!=='string'||!/^[a-f0-9]{64}$/.test(input.applicationSourceKey))return null;
+  signal?.throwIfAborted();
   const {results}=await db.prepare(`SELECT a.machine_id,a.local_user_id,a.assignment_version FROM runtime_user_assignments_v2 a
     JOIN runtime_machines_v2 m ON m.id=a.machine_id WHERE m.account_id=? AND m.revoked_at_ms IS NULL
       AND a.child_id=? AND a.protected=1 AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 n
@@ -23,6 +24,7 @@ export async function resolveSharedWebSourceScope(db:D1Database,input:unknown):P
     .all<{machine_id:string;local_user_id:string;assignment_version:number}>();
   if(results.length>200)throw new HttpError(503,'SOURCE_SCOPE_LIMIT','Current source scope exceeds the bounded lookup.');
   for(const row of results){
+    signal?.throwIfAborted();
     if(row.assignment_version===input.assignmentVersion
       &&await applicationSharedQuotaSourceKey(row.machine_id,row.local_user_id,row.assignment_version)===input.applicationSourceKey)
       return {machineId:row.machine_id,localUserId:row.local_user_id,assignmentVersion:row.assignment_version};

@@ -69,14 +69,17 @@ export async function createSharedWebMachineScope(env:SourceBindingEnv,input:unk
   return proof;
 }
 async function requireReusableAssignment(env:SourceBindingEnv,accountId:string,childId:string,
-  applicationSourceKey:string,assignmentVersion:number,observation?:AssignmentObservation) {
+  applicationSourceKey:string,assignmentVersion:number,observation?:AssignmentObservation,signal?:AbortSignal) {
   if(!env.RUNTIME_COMPUTER_USAGE?.fetch)throw Error('WEB_SOURCE_BINDING_UNAVAILABLE');
   let response:Response,result:unknown;
   try{
+    signal?.throwIfAborted();
     response=await env.RUNTIME_COMPUTER_USAGE.fetch(new Request('https://runtime-capability/verifySharedWebSourceScope',{
-      method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId,childId,applicationSourceKey,assignmentVersion})}));
+      method:'POST',headers:{'content-type':'application/json'},signal,body:JSON.stringify({accountId,childId,applicationSourceKey,assignmentVersion})}));
+    signal?.throwIfAborted();
     if(observation)observation.httpStatus=response.status;
     result=await readSharedWebJson(response,2048);
+    signal?.throwIfAborted();
   }catch{throw Error('WEB_SOURCE_BINDING_UNAVAILABLE');}
   if(observation&&response.ok&&fields(result,['owned'])&&typeof result.owned==='boolean')observation.owned=result.owned;
   if(!response.ok||!fields(result,['owned'])||result.owned!==true){
@@ -119,27 +122,30 @@ export async function issueSharedWebSourceBindingV2(env:SourceBindingEnv,scope:S
   return proof;
 }
 export async function verifyCurrentSharedWebSource(env:SourceBindingEnv,input:unknown,accountId:string,childId:string,
-  applicationSourceKey:string,now:number):Promise<SharedWebSourceBindingClaimsV2> {
+  applicationSourceKey:string,now:number,signal?:AbortSignal):Promise<SharedWebSourceBindingClaimsV2> {
   if(env.SHARED_WEB_CONTRIBUTIONS_ENABLED!=='true')throw Error('WEB_SOURCE_BINDING_UNAVAILABLE');
   validateSharedWebReusableProofV2(input,'timeonchrome:shared-web-source:v2');
   const {keyId,publicKey}=await signingKeys(env);
   const claims=await verifySharedWebReusableProofV2(input,keyId,publicKey,{applicationSourceKey,
     childScopeHash:await sharedChildScopeHash(accountId,childId),assignmentVersion:input.claims.assignmentVersion},
     'timeonchrome:shared-web-source:v2',now) as SharedWebSourceBindingClaimsV2;
-  await requireReusableAssignment(env,accountId,childId,applicationSourceKey,claims.assignmentVersion);
+  await requireReusableAssignment(env,accountId,childId,applicationSourceKey,claims.assignmentVersion,undefined,signal);
+  signal?.throwIfAborted();
   const {results}=await env.DB.prepare(`SELECT d.id,d.device_token FROM devices d JOIN profiles p ON p.id=d.profile_id
     WHERE d.profile_id=? AND p.account_id=? AND COALESCE(d.status,'bound')='bound' ORDER BY d.id LIMIT 201`)
     .bind(childId,accountId).all<{id:string;device_token:string}>();
   if(results.length>200)throw Error('SOURCE_SCOPE_LIMIT');
   let matched=false,matchedDevice:string|null=null;
   for(const device of results){
+    signal?.throwIfAborted();
     if(await sharedWebSourceKey(accountId,device.id)!==claims.webSourceKey)continue;
     matched=await sha(`shared-web-binding\n${device.id}\n${device.device_token}`)===claims.bindingEpochHash;
     matchedDevice=device.id;
     break;
   }
   if(!matched)throw Error('WEB_SOURCE_SCOPE_MISMATCH');
-  await requireReusableAssignment(env,accountId,childId,applicationSourceKey,claims.assignmentVersion);
+  await requireReusableAssignment(env,accountId,childId,applicationSourceKey,claims.assignmentVersion,undefined,signal);
+  signal?.throwIfAborted();
   const current=await env.DB.prepare(`SELECT d.device_token FROM devices d JOIN profiles p ON p.id=d.profile_id
     WHERE d.id=? AND d.profile_id=? AND p.account_id=? AND COALESCE(d.status,'bound')='bound'`)
     .bind(matchedDevice,childId,accountId).first<{device_token:string}>();
@@ -150,7 +156,7 @@ export async function verifyCurrentSharedWebSource(env:SourceBindingEnv,input:un
 }
 /** 只复用现有证明；无有效本机关联时不伪造来源，也不影响已授权合计读取。 */
 export async function readApplicationSourceForDevice(env:SourceBindingEnv,scope:SharedWebAuthenticatedScope,
-  input:unknown,now=Date.now()):Promise<{applicationSourceKey:string;assignmentVersion:number}|null> {
+  input:unknown,now=Date.now(),signal?:AbortSignal):Promise<{applicationSourceKey:string;assignmentVersion:number}|null> {
   if(input==null)return null;
   try {
     validateSharedWebReusableProofV2(input,'timeonchrome:shared-web-source:v2');
@@ -158,8 +164,10 @@ export async function readApplicationSourceForDevice(env:SourceBindingEnv,scope:
     if(!('webSourceKey' in input.claims)||!('bindingEpochHash' in input.claims)
       ||input.claims.webSourceKey!==expectedWebSource
       ||input.claims.bindingEpochHash!==await sha(`shared-web-binding\n${scope.deviceId}\n${scope.deviceToken}`))return null;
-    const claims=await verifyCurrentSharedWebSource(env,input,scope.accountId,scope.childId,input.claims.applicationSourceKey,now);
+    const claims=await verifyCurrentSharedWebSource(env,input,scope.accountId,scope.childId,input.claims.applicationSourceKey,now,signal);
+    signal?.throwIfAborted();
     await requireBrowserBinding(env,scope);
+    signal?.throwIfAborted();
     return {applicationSourceKey:claims.applicationSourceKey,assignmentVersion:claims.assignmentVersion};
   }catch{return null;}
 }

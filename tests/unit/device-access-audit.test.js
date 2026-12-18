@@ -44,7 +44,7 @@ function run() {
 
   const auditRequestIdRule = /^\s*const requestId = ([^;]+);/m.exec(audit)?.[1].replace(/\s+/g, '');
   expectTrue('only proof exchange omits the diagnostic request ID from device audit',
-    auditRequestIdRule === "url.pathname==='/device/shared-web-source-binding/v2'?null:request.headers.get('X-TimeOnChrome-Request-Id')||null");
+    auditRequestIdRule === "url.pathname==='/device/shared-web-source-binding/v2'?null:url.pathname==='/device/source-statistics'?sourceStatisticsRequestId(request):request.headers.get('X-TimeOnChrome-Request-Id')||null");
   expectTrue('audit records 500 responses from route exceptions', index.includes('Internal Error:') && index.lastIndexOf('recordDeviceAccessAudit') > index.indexOf('response = new Response'));
   expectTrue('audit resolves auth without storing token', audit.includes('tokenHashPrefix') && audit.includes("crypto.subtle.digest('SHA-256'") && !audit.includes('device_token, timestamp'));
   expectTrue('audit tolerates legacy devices schema without status column', audit.includes('legacy_ok') && audit.includes('no such column') && audit.includes('SELECT id, profile_id FROM devices WHERE device_token = ?'));

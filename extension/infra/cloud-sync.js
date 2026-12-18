@@ -437,15 +437,19 @@ export async function readSharedAccessPolicyCloudScope() {
 }
 
 async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null) {
+  const statistics = path === '/device/source-statistics';
+  let httpStatus = null;
+  const failure = (errorCode, stage) => ({ ok: false, errorCode,
+    ...(statistics ? { stage, httpStatus } : bindingAttemptId && httpStatus !== null ? { httpStatus } : {}) });
   if (typeof deviceToken !== 'string' || !deviceToken || apiBase !== getCloudApiBase()) {
-    return { ok: false, errorCode: 'shared_access_identity_changed' };
+    return failure('shared_access_identity_changed', 'scope');
   }
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
   const timeout = setTimeout(abort, CLOUD_CONFIG.REQUEST_TIMEOUT_MS);
   try {
-    if (signal?.aborted) return { ok: false, errorCode: 'shared_access_cancelled' };
+    if (signal?.aborted) return failure('shared_access_cancelled', 'cancelled');
     const response = await fetch(`${apiBase}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { ...(bindingAttemptId ? { 'X-TimeOnChrome-Request-Id': bindingAttemptId } : {}),
@@ -453,6 +457,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal,
       redirect: 'error', cache: 'no-store',
     });
+    httpStatus = response.status;
     const httpError = response.status === 401 ? 'shared_access_unauthorized'
       : response.status === 403 ? 'shared_access_unbound' : response.status === 404 ? 'shared_access_unsupported'
       : response.status === 409 ? 'shared_access_snapshot_changed'
@@ -460,7 +465,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
     if (!response.ok && !acceptedErrorCodes) return { ok: false, errorCode: httpError };
     const bindingStatus = bindingAttemptId ? { httpStatus: response.status } : {};
     const reader = response.body?.getReader();
-    if (!reader) return { ok: false, errorCode: 'shared_access_invalid_policy', ...bindingStatus };
+    if (!reader) return statistics && !response.ok ? failure(httpError, 'http') : failure('shared_access_invalid_policy', 'format');
     const cancelReader = () => { void reader.cancel().catch(() => {}); };
     controller.signal.addEventListener('abort', cancelReader, { once: true });
     let text = '', bytes = 0;
@@ -469,14 +474,13 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
       if (controller.signal.aborted) cancelReader();
       while (true) {
         const { value, done } = await reader.read();
-        if (controller.signal.aborted) return { ok: false, ...bindingStatus,
-          errorCode: signal?.aborted ? 'shared_access_cancelled'
-          : bindingAttemptId && controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable' };
+        if (controller.signal.aborted) return failure(signal?.aborted ? 'shared_access_cancelled'
+          : bindingAttemptId ? 'shared_access_timeout' : 'shared_access_unavailable', signal?.aborted ? 'cancelled' : 'timeout');
         if (done) break;
         bytes += value.byteLength;
         if (bytes > 64 * 1024) {
           cancelReader();
-          return { ok: false, errorCode: 'shared_access_invalid_policy', ...bindingStatus };
+          return failure('shared_access_invalid_policy', 'size');
         }
         text += decoder.decode(value, { stream: true });
       }
@@ -486,12 +490,19 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
       reader.releaseLock();
     }
     let result;
-    try { result = JSON.parse(text); } catch (_) { return { ok: false, errorCode: 'shared_access_invalid_policy', ...bindingStatus }; }
+    try { result = JSON.parse(text); } catch (_) {
+      return statistics && !response.ok ? failure(httpError, 'http') : failure('shared_access_invalid_policy', 'format');
+    }
+    if (statistics && !response.ok) return { ...failure(httpError, 'http'),
+      publicCode: acceptedErrorCodes?.has(result?.code) ? result.code : null };
     if (!response.ok) return { ok: false, errorCode: acceptedErrorCodes.has(result?.code) ? result.code : httpError, ...bindingStatus };
     return { ok: true, value: result, ...bindingStatus };
   } catch (_) {
+    if (statistics) return failure(signal?.aborted ? 'shared_access_cancelled'
+      : controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable',
+      signal?.aborted ? 'cancelled' : controller.signal.aborted ? 'timeout' : 'transport');
     return { ok: false, errorCode: signal?.aborted ? 'shared_access_cancelled'
-          : bindingAttemptId && controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable' };
+      : bindingAttemptId && controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable' };
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener('abort', abort);
@@ -512,6 +523,21 @@ export async function readCloudUsagePlanExecution(options, cursor = null) {
 }
 
 export async function readCloudSourceStatistics(options = {}, query = {}) {
+  const requestId = crypto.randomUUID();
+  const startedAt = performance.now();
+  const publicCodes = new Set(['CHILD_NOT_FOUND', 'SOURCE_STATISTICS_INVALID', 'SOURCE_STATISTICS_CONTEXT_CHANGED',
+    'SOURCE_STATISTICS_UNAVAILABLE', 'SOURCE_STATISTICS_RESPONSE_LIMIT', 'APPLICATION_SOURCE_UNAVAILABLE',
+    'APPLICATION_SCOPE_UNAVAILABLE', 'APPLICATION_DATABASE_MEMORY_LIMIT', 'APPLICATION_SCHEMA_UNAVAILABLE',
+    'APPLICATION_ACCOUNT_CHILD_SCOPE_MISMATCH',
+    'APPLICATION_STATISTICS_SOURCE_LIMIT', 'APPLICATION_STATISTICS_ROW_LIMIT', 'APPLICATION_STATISTICS_DURATION_OVERFLOW',
+    'APPLICATION_STATISTICS_CHUNKS_MISSING', 'APPLICATION_STATISTICS_HASH_MISMATCH', 'APPLICATION_STATISTICS_INVALID_PUBLICATION',
+    'APPLICATION_STATISTICS_NOT_AVAILABLE', 'APPLICATION_STATISTICS_UNAVAILABLE', 'APPLICATION_STATISTICS_INCOMPLETE',
+    'APPLICATION_STATISTICS_SOURCE_UNAVAILABLE', 'APPLICATION_QUOTA_USAGE_INCOMPLETE']);
+  const finish = (result, stage, response) => ({ ...result, diagnostic: { requestId,
+    source: query.source === 'application' ? 'application' : 'web', details: query.includeSources === true,
+    hasProof: query.sourceProof != null, elapsedMs: Math.round(performance.now() - startedAt),
+    stage, httpStatus: response?.httpStatus ?? null,
+    publicCode: publicCodes.has(response?.publicCode) ? response.publicCode : null } });
   let body, includeSources;
   try {
     const transport = sourceStatisticsContract.readQuotaBucketsCloudRequest(query);
@@ -519,16 +545,24 @@ export async function readCloudSourceStatistics(options = {}, query = {}) {
     if (includeSources && !(typeof options.childId === 'string' && options.childId)) throw Error('missing expected child');
     body = { ...transport.query, ...(includeSources ? { includeSources: true } : {}),
       ...(Object.hasOwn(transport, 'sourceProof') ? { sourceProof: transport.sourceProof } : {}) };
-  } catch (_) { return { ok: false, errorCode: 'source_statistics_invalid_query' }; }
-  if (new TextEncoder().encode(JSON.stringify(body)).length > 16384) return { ok: false, errorCode: 'source_statistics_size_limit' };
-  const response = await readCapturedSharedDeviceJson(options, '/device/source-statistics', body);
-  if (!response.ok) return response;
-  if (!includeSources) return { ok: true, snapshot: response.value };
+  } catch (_) { return finish({ ok: false, errorCode: 'source_statistics_invalid_query' }, 'format'); }
+  if (new TextEncoder().encode(JSON.stringify(body)).length > 16384) {
+    return finish({ ok: false, errorCode: 'source_statistics_size_limit' }, 'size');
+  }
+  const response = await readCapturedSharedDeviceJson(options, '/device/source-statistics', body, publicCodes, requestId);
+  if (!response.ok) return finish({ ok: false, errorCode: response.publicCode || response.errorCode }, response.stage, response);
+  const expected = { source: query.source, childId: options.childId, fromDate: query.fromDate, toDate: query.toDate };
+  const snapshot = includeSources && Object.hasOwn(response.value || {}, 'snapshot') ? response.value.snapshot : response.value;
+  if (snapshot && typeof snapshot === 'object' && ['source', 'childId', 'fromDate', 'toDate'].some(key =>
+    typeof snapshot[key] === 'string' && snapshot[key] !== expected[key])) {
+    return finish({ ok: false, errorCode: 'source_statistics_invalid_response' }, 'scope', response);
+  }
   try {
-    return { ok: true, ...sourceStatisticsContract.readQuotaBucketsCloudResponse(response.value, {
-      source: query.source, childId: options.childId, fromDate: query.fromDate, toDate: query.toDate,
-    }) };
-  } catch (_) { return { ok: false, errorCode: 'source_statistics_invalid_response' }; }
+    const result = includeSources ? sourceStatisticsContract.readQuotaBucketsCloudResponse(response.value, expected)
+      : { snapshot: sourceStatisticsContract.validateQuotaBucketsSnapshot(snapshot, expected) };
+    return finish({ ok: true, ...result }, includeSources && !result.applicationSources
+      ? response.value?.applicationSources == null ? 'details_missing' : 'details_invalid' : 'accepted', response);
+  } catch (_) { return finish({ ok: false, errorCode: 'source_statistics_invalid_response' }, 'format', response); }
 }
 export async function requestCloudSharedWebSourceBindingV2(options = {}, scopeProof, attemptId = null) {
   if (!scopeProof || new TextEncoder().encode(JSON.stringify(scopeProof)).length > 1800)
