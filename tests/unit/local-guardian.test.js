@@ -380,6 +380,38 @@ async function run() {
     managedDeviceToken: 'secret-token-a',
     managedProfileEmail: 'child@example.test',
   };
+  if (process.argv.includes('--binding-queue-generation-only')) {
+    let sent = [], held = null, blockHealth = false;
+    const { module } = await loadGuardian({ storage: {}, policy, connectNative: () => createPort((request, responses) => {
+      sent.push(request.messageType);
+      const answer = () => responses.listeners.forEach(listener => listener({ ok: true, requestId: request.requestId,
+        receivedAt: Date.now(), supportedProtocols: [3], capabilities: ['shared-web-source-reusable-v2'] }));
+      if (blockHealth) held = answer;
+      else queueMicrotask(answer);
+    }) });
+    await module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
+    const first = module.readApplicationIdentityBindingConnection();
+    const expired = { ...first, connectionGeneration: first.connectionGeneration - 1 };
+    sent = [];
+    const result = await module.requestApplicationIdentityBindingNative('getSharedWebSourceScope', {}, expired);
+    assert.equal(result.ok, false);
+    assert.deepEqual(sent, []);
+    blockHealth = true;
+    const occupied = module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
+    await waitFor(() => held !== null, 1000);
+    let scopeCurrent = true;
+    const queued = module.requestApplicationIdentityBindingNative('getSharedWebSourceScope', {},
+      { ...first, current: async () => scopeCurrent });
+    await new Promise(resolve => setImmediate(resolve));
+    scopeCurrent = false;
+    blockHealth = false;
+    held();
+    await occupied;
+    assert.equal((await queued).errorCode, 'shared_web_identity_changed');
+    assert(!sent.includes('getSharedWebSourceScope'));
+    console.log('[Shared Web Queue] stale generation and queued scope change never reach Native');
+    process.exit(0);
+  }
   if (process.argv.includes('--usage-plan-refresh-only')) {
     const messages = [];
     let proof = null, capability = true, invalidateOnProbe = false, validScope = true, stripAck = false;
