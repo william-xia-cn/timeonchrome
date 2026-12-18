@@ -16,6 +16,7 @@ import { evaluateSuspectSegment } from './suspect-segments.js';
 import { sanitizeIncognitoForPersistence } from './incognito-persistence.js';
 import { hashUsageSegmentContent, isUsageSegmentContentHash } from './usage-segment-integrity.js';
 import { budgetedLocalSet, runStorageMutation } from '../infra/storage-budget.js';
+import { hashDeviceAccountValue } from './device-account-v2.js';
 
 const sanitizePersistence = typeof sanitizeIncognitoForPersistence === 'function'
   ? sanitizeIncognitoForPersistence
@@ -217,6 +218,45 @@ function retentionCutoffMs(retentionDays, now = Date.now()) {
   if (days === 0) return now;
   const currentBeijingDayStart = getLocalDateInfo(now, 480).dayStartMs;
   return currentBeijingDayStart - (days - 1) * 86400000;
+}
+
+export const V2_EVIDENCE_LOSS_KEY = 'device_account_v2_evidence_loss_v1';
+const V2_EVIDENCE_HOLD_MS = 3 * 86400000;
+const V2_EVIDENCE_KEYS = ['device_account_v2_state', 'ledger_binding_scope_v1', V2_EVIDENCE_LOSS_KEY];
+const evidenceDayStart = date => Date.parse(date + 'T00:00:00+08:00');
+export const isV2EvidenceWithinRetention = (date, now = Date.now()) =>
+  evidenceDayStart(date) <= now && now < evidenceDayStart(date) + V2_EVIDENCE_HOLD_MS;
+
+async function unpublishedEvidenceDates(data, dates) {
+  const { profileId, deviceId } = data.ledger_binding_scope_v1 || {};
+  if (!profileId || !deviceId) return new Set();
+  const all = data[USAGE_SEGMENTS_KEY] || {};
+  const counts = new Map();
+  for (const segment of Object.values(all)) {
+    if (typeof segment?.date === 'string') counts.set(segment.date, (counts.get(segment.date) || 0) + 1);
+  }
+  const unfinished = new Set();
+  for (const date of new Set(dates)) {
+    if (data[V2_EVIDENCE_LOSS_KEY]?.[date]) continue;
+    const head = data.device_account_v2_state?.byDate?.[date];
+    const ids = data[SEGMENT_INDEX_KEY]?.[date] || [];
+    if (head?.status === 'published' && head.complete === true && head.reconciliationStatus !== 'mismatch'
+      && ids.length === head.rawFactCount && new Set(ids).size === ids.length
+      && ids.every(id => all[id]?.date === date && all[id].profileId === profileId && all[id].deviceId === deviceId)
+      && (counts.get(date) || 0) === ids.length) {
+      const { segments } = await buildUsageSegmentsUploadPayload(ids, all);
+      const facts = segments.map(({ id, contentHash }) => ({ id, contentHash })).sort((a, b) => a.id.localeCompare(b.id));
+      if (facts.length === ids.length && await hashDeviceAccountValue(facts) === head.rawFactHash) continue;
+    }
+    unfinished.add(date);
+  }
+  return unfinished;
+}
+
+function evidenceLossRows(prior, dates, reason, now) {
+  const rows = { ...prior };
+  for (const date of dates) rows[date] ||= { reason, at: now };
+  return Object.fromEntries(Object.keys(rows).sort().reverse().slice(0, 32).map(date => [date, rows[date]]));
 }
 
 function normalizeTargetSnapshot(input = {}) {
@@ -2070,6 +2110,7 @@ export async function buildUsageDateSyncSnapshot(date) {
     HOURLY_STATS_OUTBOX_KEY, HOURLY_TARGET_STATS_OUTBOX_KEY, USAGE_COMPACTED_FACTS_KEY,
     'device_account_v2_state',
     'ledger_binding_scope_v1',
+    V2_EVIDENCE_LOSS_KEY,
   ];
   const data = await chrome.storage.local.get(keys);
   const allSegments = data[USAGE_SEGMENTS_KEY] || {};
@@ -2111,6 +2152,7 @@ export async function buildUsageDateSyncSnapshot(date) {
     priorAccountManifestHash: data.device_account_v2_state?.byDate?.[date]?.manifestHash ?? null,
     priorAccountRevision: data.device_account_v2_state?.byDate?.[date]?.revision ?? null,
     repairBindingScope: data.ledger_binding_scope_v1 ?? null,
+    evidenceLoss: data[V2_EVIDENCE_LOSS_KEY]?.[date] ?? null,
     rawIndexComplete: segmentIds.length === (index[date]?.length ?? 0) &&
       !Object.entries(allSegments).some(([id, segment]) => segment?.date === date && !segmentIdSet.has(id)),
     segments,
@@ -2218,10 +2260,11 @@ export async function pruneUploadedUsageAggregates(retentionDays = 365, storageO
     ? Math.max(0, Number(storageOptions.hourlyRetentionDays))
     : retentionDays;
   const { hourlyRetentionDays: _ignoredHourlyRetentionDays, ...writeOptions } = storageOptions || {};
-  const storageSet = (items) => localStorageSet(items, writeOptions);
-  const data = await chrome.storage.local.get([
+  return runUsageStorageMutation(async storage => {
+  const data = await storage.get([
     DAILY_STATS_KEY, HOURLY_STATS_KEY, STATS_OUTBOX_KEY, TARGET_STATS_OUTBOX_KEY,
     HOURLY_STATS_OUTBOX_KEY, HOURLY_TARGET_STATS_OUTBOX_KEY,
+    USAGE_SEGMENTS_KEY, SEGMENT_INDEX_KEY, ...V2_EVIDENCE_KEYS,
   ]);
   const daily = data[DAILY_STATS_KEY] || {};
   const hourly = data[HOURLY_STATS_KEY] || {};
@@ -2236,26 +2279,41 @@ export async function pruneUploadedUsageAggregates(retentionDays = 365, storageO
   const now = Date.now();
   const dailyCutoffMs = retentionCutoffMs(retentionDays, now);
   const hourlyCutoffMs = retentionCutoffMs(hourlyRetentionDays, now);
+  const unfinished = await unpublishedEvidenceDates(data, [
+    ...Object.keys(daily).filter(date => evidenceDayStart(date) < dailyCutoffMs),
+    ...Object.keys(hourly).map(key => key.slice(0, 10)).filter(date => evidenceDayStart(date) < hourlyCutoffMs),
+  ]);
+  const lost = new Set();
+  const canDelete = date => {
+    if (!unfinished.has(date)) return true;
+    if (retentionDays !== 0 && isV2EvidenceWithinRetention(date, now)) return false;
+    lost.add(date);
+    return true;
+  };
   let dailyPruned = 0;
   let hourlyPruned = 0;
   for (const [date, stat] of Object.entries(daily)) {
     if (!dirtyDates.has(date) && Number(stat?.uploadedAt || stat?.lastUploadedAt || 0) > 0
-      && new Date(`${date}T00:00:00+08:00`).getTime() < dailyCutoffMs) {
+      && evidenceDayStart(date) < dailyCutoffMs && canDelete(date)) {
       delete daily[date];
       dailyPruned++;
     }
   }
   for (const [hourKey, stat] of Object.entries(hourly)) {
     if (!dirtyHours.has(hourKey) && Number(stat?.uploadedAt || stat?.lastUploadedAt || 0) > 0
-      && new Date(`${String(hourKey).slice(0, 10)}T00:00:00+08:00`).getTime() < hourlyCutoffMs) {
+      && evidenceDayStart(hourKey.slice(0, 10)) < hourlyCutoffMs && canDelete(hourKey.slice(0, 10))) {
       delete hourly[hourKey];
       hourlyPruned++;
     }
   }
   if (dailyPruned > 0 || hourlyPruned > 0) {
-    await storageSet({ [DAILY_STATS_KEY]: daily, [HOURLY_STATS_KEY]: hourly });
+    await storage.set({ [DAILY_STATS_KEY]: daily, [HOURLY_STATS_KEY]: hourly,
+      ...(lost.size ? { [V2_EVIDENCE_LOSS_KEY]: evidenceLossRows(data[V2_EVIDENCE_LOSS_KEY], lost,
+        retentionDays === 0 ? 'storage_pressure' : 'retention_expired', now) } : {}),
+    }, { allowMaintenance: false });
   }
   return { dailyPruned, hourlyPruned };
+  }, writeOptions);
 }
 
 function makeCompactedFactsStore(value) {
@@ -2374,6 +2432,7 @@ export async function dropOldestPendingUsageSegments(limit = 50, storageOptions 
       DAILY_STATS_KEY, HOURLY_STATS_KEY, STATS_OUTBOX_KEY, TARGET_STATS_OUTBOX_KEY,
       HOURLY_STATS_OUTBOX_KEY, HOURLY_TARGET_STATS_OUTBOX_KEY,
       'browser_bridge_v2_state_v1',
+      V2_EVIDENCE_LOSS_KEY, 'ledger_binding_scope_v1',
     ];
     const data = await storage.get(keys);
     const segments = data[USAGE_SEGMENTS_KEY] || {};
@@ -2445,14 +2504,18 @@ export async function dropOldestPendingUsageSegments(limit = 50, storageOptions 
       [TARGET_STATS_OUTBOX_KEY]: targetOutbox,
       [HOURLY_STATS_OUTBOX_KEY]: hourlyOutbox,
       [HOURLY_TARGET_STATS_OUTBOX_KEY]: hourlyTargetOutbox,
+      ...(data.ledger_binding_scope_v1?.profileId && data.ledger_binding_scope_v1?.deviceId
+        ? { [V2_EVIDENCE_LOSS_KEY]: evidenceLossRows(data[V2_EVIDENCE_LOSS_KEY], dirtyDates, 'storage_pressure', Date.now()) }
+        : {}),
     }, { priority: 'foreground', source: 'usage_emergency_compaction' });
     return { dropped: droppedIds.length, oldestAt, newestAt, compactedSeconds };
   }, { priority: 'foreground', source: 'usage_emergency_compaction', ...storageOptions });
 }
 export async function pruneUploadedUsageSegments(retentionDays = 30, storageOptions = {}) {
-  const storageSet = (items) => localStorageSet(items, storageOptions);
-  const data = await chrome.storage.local.get([
+  return runUsageStorageMutation(async storage => {
+  const data = await storage.get([
     USAGE_SEGMENTS_KEY, SEGMENT_INDEX_KEY, SEGMENT_OUTBOX_KEY, 'browser_bridge_v2_state_v1',
+    ...V2_EVIDENCE_KEYS,
   ]);
   const allSegments = data[USAGE_SEGMENTS_KEY] || {};
   const index = data[SEGMENT_INDEX_KEY] || {};
@@ -2460,7 +2523,11 @@ export async function pruneUploadedUsageSegments(retentionDays = 30, storageOpti
     ...(data[SEGMENT_OUTBOX_KEY]?.dirtySegmentIds || []),
     ...(data.browser_bridge_v2_state_v1?.pendingIds || []),
   ]);
-  const cutoffMs = retentionCutoffMs(retentionDays);
+  const now = Date.now();
+  const cutoffMs = retentionCutoffMs(retentionDays, now);
+  const unfinished = await unpublishedEvidenceDates(data, Object.keys(index).filter(date => evidenceDayStart(date) < cutoffMs));
+  const lost = new Set();
+  const reclaimed = new Set();
   let pruned = 0;
 
   for (const [date, ids] of Object.entries(index)) {
@@ -2470,6 +2537,12 @@ export async function pruneUploadedUsageSegments(retentionDays = 30, storageOpti
       if (!segment) continue;
       const endMs = Number(segment.endMs || segment.startMs || 0);
       if (!pending.has(id) && Number(segment.uploadedAt || 0) > 0 && endMs > 0 && endMs < cutoffMs) {
+        if (unfinished.has(date)) {
+          if (retentionDays !== 0 && isV2EvidenceWithinRetention(date, now)) { kept.push(id); continue; }
+          lost.add(date);
+        } else if (data.ledger_binding_scope_v1?.profileId && data.ledger_binding_scope_v1?.deviceId) {
+          reclaimed.add(date);
+        }
         delete allSegments[id];
         pruned++;
       } else {
@@ -2481,12 +2554,16 @@ export async function pruneUploadedUsageSegments(retentionDays = 30, storageOpti
   }
 
   if (pruned > 0) {
-    await storageSet({
+    await storage.set({
       [USAGE_SEGMENTS_KEY]: allSegments,
       [SEGMENT_INDEX_KEY]: index,
-    });
+      ...(lost.size || reclaimed.size ? { [V2_EVIDENCE_LOSS_KEY]: evidenceLossRows(
+        evidenceLossRows(data[V2_EVIDENCE_LOSS_KEY], lost, retentionDays === 0 ? 'storage_pressure' : 'retention_expired', now),
+        reclaimed, 'published_reclaimed', now) } : {}),
+    }, { allowMaintenance: false });
   }
   return pruned;
+  }, storageOptions);
 }
 /**
  * 删除超过保留期的每日聚合。

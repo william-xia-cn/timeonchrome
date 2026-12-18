@@ -26,7 +26,7 @@ import {
   buildHourlyStatsUploadPayload,
   buildTargetStatsUploadPayload,
   buildHourlyTargetStatsUploadPayload,
-  buildUsageDateSyncSnapshot, rebuildFrozenUsageDatePayloads,
+  buildUsageDateSyncSnapshot, rebuildFrozenUsageDatePayloads, isV2EvidenceWithinRetention,
   getAllUsageSegments,
   getDailyUsageStats,
   getHourlyUsageStats,
@@ -2766,6 +2766,9 @@ async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false } = {}) {
   if (!enabled || !pkg?.date) return result;
   let prepared = null;
   try {
+    if (pkg.evidenceLoss?.reason === 'published_reclaimed' && !pkg.segments?.length)
+      return { ...result, skipped: true, reason: 'published_evidence_reclaimed' };
+    if (pkg.evidenceLoss) return { ...result, skipped: true, reason: 'DEVICE_ACCOUNT_REBUILD_EVIDENCE_LOST' };
     if (pkg.deviceAccountRepairBlocked) throw new Error('DEVICE_ACCOUNT_FROZEN_REPAIR_UNVERIFIED');
     prepared = await prepareDeviceAccountWithRepairGuard(pkg);
     if (!prepared) return { ...result, skipped: true, reason: 'stale_device_account_repair' };
@@ -2798,13 +2801,15 @@ async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false } = {}) {
     if (commitResponse?.status !== 'committed' || commitResponse?.revision !== prepared.manifest.revision) {
       throw new Error('device_account_commit_ack_invalid');
     }
-    const published = Number(commitResponse.publishedRevision || 0) >= prepared.manifest.revision;
+    const published = commitResponse.publishedRevision === prepared.manifest.revision;
     if (published) {
       await markDeviceAccountV2Published(
         pkg.date,
         prepared.manifest.revision,
         prepared.manifest.manifestHash,
-        Number(commitResponse.publishedAt || Date.now())
+        Number(commitResponse.publishedAt || Date.now()),
+        { status: commitResponse.reconciliationStatus,
+          checkedAt: Number(commitResponse.reconciliationCheckedAt || Date.now()) }
       );
     } else {
       await markDeviceAccountV2Committed(
@@ -2819,14 +2824,7 @@ async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false } = {}) {
     result.published = published;
     result.publishStatus = published ? 'published' : 'received_not_published';
     result.publishError = commitResponse.publishError || null;
-    if (commitResponse.reconciliationStatus) {
-      await markDeviceAccountV2Reconciliation(
-        pkg.date,
-        prepared.manifest.revision,
-        prepared.manifest.manifestHash,
-        commitResponse.reconciliationStatus,
-        Number(commitResponse.reconciliationCheckedAt || Date.now())
-      );
+    if (published && commitResponse.reconciliationStatus) {
       result.reconciliationStatus = commitResponse.reconciliationStatus;
     }
     return result;
@@ -2872,7 +2870,7 @@ async function buildUsageDateUploadPackage(date) {
     }
     snapshot = await buildUsageDateSyncSnapshot(date);
   }
-  const deviceAccountSnapshot = await buildVerifiedDeviceAccountRepair(snapshot);
+  const deviceAccountSnapshot = snapshot.evidenceLoss ? null : await buildVerifiedDeviceAccountRepair(snapshot);
 
   const {
     segments, segmentIds, pendingSegmentIds, segmentPayloads,
@@ -2908,6 +2906,7 @@ async function buildUsageDateUploadPackage(date) {
     revisions,
     capturedAt,
     compactedFactCount,
+    evidenceLoss: snapshot.evidenceLoss,
     ...(deviceAccountSnapshot ? { deviceAccountSnapshot } : {}),
     ...(deviceAccountRepairBlocked ? { deviceAccountRepairBlocked } : {}),
     errors,
@@ -3625,7 +3624,7 @@ async function uploadCurrentWeekDeviceAccountsV2({ enabled = false } = {}) {
   const { weekStart, weekEnd } = getBeijingWeekPeriod(today);
   const daily = await getDailyUsageStats().catch(() => ({}));
   const dates = Object.keys(daily || {})
-    .filter((date) => date >= weekStart && date <= weekEnd)
+    .filter((date) => (date >= weekStart && date <= weekEnd) || isV2EvidenceWithinRetention(date))
     .sort();
   const result = { attempted: dates.length, uploaded: 0, failed: 0, skipped: dates.length === 0, results: [] };
   for (const date of dates) {

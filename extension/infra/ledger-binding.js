@@ -6,7 +6,7 @@ export const LEDGER_BINDING_KEYS = [
   'segment_sync_outbox_v1', 'stats_sync_outbox_v1', 'hourly_stats_sync_outbox_v1',
   'target_stats_sync_outbox_v1', 'hourly_target_stats_sync_outbox_v1',
   'usage_settlement_journal_v1', 'usage_compacted_facts_v1', 'usage_ledger_reconciliation_v1',
-  'device_account_v2_state', 'media_segments_v1', 'daily_media_stats_v1', 'hourly_media_stats_v1',
+  'device_account_v2_state', 'device_account_v2_evidence_loss_v1', 'media_segments_v1', 'daily_media_stats_v1', 'hourly_media_stats_v1',
   'media_segment_sync_outbox_v1', 'media_stats_sync_outbox_v1', 'hourly_media_stats_sync_outbox_v1',
   'event_log_v1', 'site_classification_requests_v1', 'composite_page_observations_v1',
   'cloud_pending_stats', 'cloud_pending_sessions', 'usage_stats_history_synced_through_date_v1',

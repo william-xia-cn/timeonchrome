@@ -269,6 +269,14 @@ export async function publishCommittedDeviceAccountV2(
   if (!candidate || candidate.profileId !== profileId || candidate.deviceId !== deviceId) {
     throw new Error('PROFILE_ACCOUNT_DEVICE_MANIFEST_NOT_COMMITTED');
   }
+  return publishDeviceAccountWithEvidenceV2(env,candidate);
+}
+
+/** 受控补救证据与发布共用 D1 批次。普通上传仍以已提交的清单进入。 */
+export async function publishDeviceAccountWithEvidenceV2(
+  env:Env,candidate:DeviceAccountManifestV2,prelude:D1PreparedStatement[]=[]
+):Promise<any> {
+  const {profileId,deviceId}=candidate;
   const { weekStart } = getBeijingWeekPeriod(candidate.date);
   // 先固定周generation再读来源；并发发布由现有UNIQUE约束使整批回滚，不能覆盖陈旧输入。
   const currentWeekHead = await env.DB.prepare(
@@ -276,6 +284,7 @@ export async function publishCommittedDeviceAccountV2(
   ).bind(profileId, weekStart).first<any>();
   const existingHead = await getDeviceAccountPublishedRevision(env, profileId, deviceId, candidate.date);
   if (existingHead && existingHead.revision >= candidate.revision) {
+    if(prelude.length)throw new Error('DEVICE_ACCOUNT_REPAIR_SCOPE_CHANGED');
     return {
       published: true,
       stale: existingHead.revision > candidate.revision,
@@ -321,6 +330,7 @@ export async function publishCommittedDeviceAccountV2(
   const dayChunks = await splitDeviceAccountRows(dayAccount.rows);
 
   await env.DB.batch([
+    ...prelude,
     env.DB.prepare(
       `INSERT INTO profile_account_day_generations_v2
         (id, profile_id, date, week_start, generation, as_of, device_count,

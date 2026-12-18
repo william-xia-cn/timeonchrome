@@ -1,6 +1,7 @@
 // Versioned device-day account snapshots. Package D writes shadow data only.
 
 import { runStorageMutation } from '../infra/storage-budget.js';
+import { sameLedgerBinding } from '../infra/ledger-binding.js';
 
 export const DEVICE_ACCOUNT_V2_STATE_KEY = 'device_account_v2_state';
 export const DEVICE_ACCOUNT_V2_MAX_CHUNK_ROWS = 200;
@@ -268,7 +269,13 @@ async function buildManifest(account, revision, generatedAt) {
 export async function prepareDeviceAccountV2Upload(snapshot) {
   let account = await buildDeviceAccountSnapshot(snapshot);
   return runStorageMutation(async (storage) => {
-    const data = await storage.get(DEVICE_ACCOUNT_V2_STATE_KEY);
+    const data = await storage.get([DEVICE_ACCOUNT_V2_STATE_KEY, 'device_account_v2_evidence_loss_v1', 'ledger_binding_scope_v1']);
+    if (snapshot.repairBindingScope && !sameLedgerBinding(snapshot.repairBindingScope, data.ledger_binding_scope_v1)) {
+      throw new Error('DEVICE_ACCOUNT_EVIDENCE_SCOPE_CHANGED');
+    }
+    if (data.device_account_v2_evidence_loss_v1?.[account.date]) {
+      throw new Error('DEVICE_ACCOUNT_REBUILD_EVIDENCE_LOST');
+    }
     const state = data[DEVICE_ACCOUNT_V2_STATE_KEY] || { schemaVersion: 1, byDate: {} };
     const previous = state.byDate?.[account.date] || null;
     if (account.rawFactCount === 0 && previous?.statsHash === account.statsHash && Number(previous.rawFactCount || 0) > 0) {
@@ -303,6 +310,10 @@ export async function prepareDeviceAccountV2Upload(snapshot) {
       committedAt: unchanged ? (previous.committedAt || null) : null,
       publishedAt: unchanged ? (previous.publishedAt || null) : null,
       lastError: unchanged ? (previous.lastError || null) : null,
+      ...(unchanged && previous.reconciliationStatus ? {
+        reconciliationStatus: previous.reconciliationStatus,
+        reconciliationCheckedAt: previous.reconciliationCheckedAt ?? null,
+      } : {}),
     };
     state.byDate = trimState({ ...(state.byDate || {}), [account.date]: entry });
     await storage.set({ [DEVICE_ACCOUNT_V2_STATE_KEY]: state }, { priority: 'sync', source: 'device_account_v2_prepare' });
@@ -341,12 +352,16 @@ export function markDeviceAccountV2Committed(date, revision, manifestHash, commi
   }, 'device_account_v2_committed');
 }
 
-export function markDeviceAccountV2Published(date, revision, manifestHash, publishedAt = Date.now()) {
+export function markDeviceAccountV2Published(date, revision, manifestHash, publishedAt = Date.now(), reconciliation = null) {
   return updateDeviceAccountState(date, revision, manifestHash, {
     status: 'published',
     publishedAt,
     lastAttemptAt: publishedAt,
     lastError: null,
+    ...(reconciliation?.status ? {
+      reconciliationStatus: String(reconciliation.status).slice(0, 40),
+      reconciliationCheckedAt: reconciliation.checkedAt,
+    } : {}),
   }, 'device_account_v2_published');
 }
 
@@ -366,11 +381,12 @@ export function markDeviceAccountV2Failed(date, revision, manifestHash, errorCod
 }
 
 export async function getPendingDeviceAccountV2Dates(minRetryAgeMs = 5 * 60 * 1000) {
-  const data = await chrome.storage.local.get(DEVICE_ACCOUNT_V2_STATE_KEY);
+  const data = await chrome.storage.local.get([DEVICE_ACCOUNT_V2_STATE_KEY, 'device_account_v2_evidence_loss_v1']);
   const byDate = data?.[DEVICE_ACCOUNT_V2_STATE_KEY]?.byDate || {};
   const retryBefore = Date.now() - Math.max(0, Number(minRetryAgeMs || 0));
   return Object.entries(byDate)
-    .filter(([, entry]) => entry?.status !== 'published' && Number(entry?.lastAttemptAt || 0) <= retryBefore)
+    .filter(([date, entry]) => !data.device_account_v2_evidence_loss_v1?.[date]
+      && entry?.status !== 'published' && Number(entry?.lastAttemptAt || 0) <= retryBefore)
     .map(([date]) => date)
     .sort();
 }
