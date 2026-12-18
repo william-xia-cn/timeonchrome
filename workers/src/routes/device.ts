@@ -8,7 +8,7 @@ import { buildEffectiveTimeQuota, getEffectiveQuotaForDate } from '../../../exte
 import { deviceUnboundResponse, verifyDeviceToken, verifyDeviceTokenFromRequest } from './deviceIdentity';
 import { readSharedAccessPolicyV2ForChild } from './profiles';
 import { readSharedWebJson } from '../services/sharedWebContributions';
-import { issueSharedWebSourceBindingV2, readApplicationSourceForDevice } from '../services/sharedWebSourceBinding';
+import { issueSharedWebSourceBindingV2, readApplicationSourceForDevice, type SharedWebSourceBindingDiagnostic } from '../services/sharedWebSourceBinding';
 import { createSharedAccessPolicyIdentityV2 } from '@timeonchrome/app-runtime-contracts/shared-access';
 import {validateQuotaBucketsQuery,validateQuotaBucketsSnapshot,readQuotaBucketsCloudRequest,readQuotaBucketsCloudResponse} from '@timeonchrome/app-runtime-contracts/source-statistics';
 import {readWebQuotaBuckets,readSourceStatisticsResponse} from '../services/sourceStatistics';
@@ -480,41 +480,63 @@ export const deviceRouter = {
     }
 
     if (path === '/device/shared-web-source-binding/v2') {
+      const requestId = request.method === 'POST' ? request.headers.get('X-TimeOnChrome-Request-Id') : null;
+      let diagnostic: SharedWebSourceBindingDiagnostic | undefined;
+      const finish = (response: Response, code: string) => {
+        if (diagnostic) {
+          try {
+            console.info({
+              event: 'shared_web_source_binding_v2', requestId, ...diagnostic, httpStatus: response.status, code,
+            });
+          } catch { /* 日志异常不能改变证明交换的 HTTP 结果。 */ }
+        }
+        return response;
+      };
+      const reject = (code: string, status: number) => finish(json({code},status),code);
       try {
         const identity = await verifyDeviceTokenFromRequest(request,env);
         if (!identity) return json({code:'INVALID_DEVICE_TOKEN'},401);
         if (identity.unbound) return deviceUnboundResponse(identity.deviceId);
         if (!identity.deviceId) return json({code:'SHARED_SOURCE_BINDING_UNAVAILABLE'},403);
-        if (env.SHARED_WEB_CONTRIBUTIONS_ENABLED !== 'true') return json({code:'SHARED_WEB_SYNC_UNAVAILABLE'},503);
+        if (requestId && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId))
+          diagnostic = { stage: 'request' };
+        if (env.SHARED_WEB_CONTRIBUTIONS_ENABLED !== 'true') return reject('SHARED_WEB_SYNC_UNAVAILABLE',503);
         if (request.method !== 'POST') return json({code:'METHOD_NOT_ALLOWED'},405);
-        if ([...url.searchParams].length) return json({code:'INVALID_WEB_SOURCE_SCOPE'},400);
+        if ([...url.searchParams].length) return reject('INVALID_WEB_SOURCE_SCOPE',400);
+        if (diagnostic) diagnostic.stage = 'profile_check';
         const owner = await env.DB.prepare('SELECT account_id FROM profiles WHERE id = ?')
           .bind(identity.profileId).first<{account_id:string}>();
-        if (!owner) return json({code:'CHILD_NOT_FOUND'},404);
+        if (!owner) return reject('CHILD_NOT_FOUND',404);
         const scope = {accountId:owner.account_id,childId:identity.profileId,deviceId:identity.deviceId,
           deviceToken:request.headers.get('Authorization')!.slice(7)};
         const readPolicy=readSharedAccessPolicyV2ForChild;
+        if (diagnostic) diagnostic.stage = 'policy_check';
         const policy = await readPolicy(env.DB,scope.accountId,scope.childId,env.SHARED_ACCESS_EXECUTION_ENABLED === 'true');
-        if (!policy) return json({code:'CHILD_NOT_FOUND'},404);
+        if (!policy) return reject('CHILD_NOT_FOUND',404);
         const capturedPolicyIdentity=await createSharedAccessPolicyIdentityV2(policy);
+        if (diagnostic) diagnostic.stage = 'scope_proof';
         const body=await readSharedWebJson(request,2048);
         if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!Object.hasOwn(body,'scopeProof'))
-          return json({code:'INVALID_WEB_SOURCE_SCOPE'},400);
-        const result=await issueSharedWebSourceBindingV2(env,scope,(body as {scopeProof:unknown}).scopeProof);
+          return reject('INVALID_WEB_SOURCE_SCOPE',400);
+        const result=await issueSharedWebSourceBindingV2(env,scope,(body as {scopeProof:unknown}).scopeProof,undefined,diagnostic);
+        if (diagnostic) diagnostic.stage = 'device_recheck';
         const current = await verifyDeviceTokenFromRequest(request,env);
         if (!current || current.unbound || current.profileId !== identity.profileId || current.deviceId !== identity.deviceId)
-          return json({code:'SHARED_ACCESS_BINDING_CHANGED'},409);
+          return reject('SHARED_ACCESS_BINDING_CHANGED',409);
+        if (diagnostic) diagnostic.stage = 'policy_recheck';
         const currentPolicy=await readPolicy(env.DB,scope.accountId,scope.childId,env.SHARED_ACCESS_EXECUTION_ENABLED === 'true');
         if(!currentPolicy||JSON.stringify(await createSharedAccessPolicyIdentityV2(currentPolicy))!==JSON.stringify(capturedPolicyIdentity))
-          return json({code:'SHARED_ACCESS_POLICY_CHANGED'},409);
-        const response = json(result); response.headers.set('Cache-Control','no-store'); return response;
+          return reject('SHARED_ACCESS_POLICY_CHANGED',409);
+        const response = json(result); response.headers.set('Cache-Control','no-store');
+        if (diagnostic) diagnostic.stage = 'complete';
+        return finish(response,'OK');
       } catch (error) {
         const code = error instanceof Error ? error.message : '';
         const invalid = /^(INVALID_WEB_SOURCE_(SCOPE|PROOF|BINDING|KEY)|INVALID_WEB_CONTRIBUTION(_DATE)?)$/.test(code);
         const conflict = /^(WEB_SOURCE_(SCOPE_MISMATCH|PROOF_EXPIRED)|SHARED_ACCESS_(POLICY_CHANGED|BINDING_CHANGED|ASSIGNMENT_UNAVAILABLE))$/.test(code);
         const signature=code==='WEB_SOURCE_PROOF_SIGNATURE_INVALID';
         const unavailable=code==='SOURCE_SCOPE_LIMIT'||code==='WEB_SOURCE_BINDING_UNAVAILABLE';
-        return json({code:invalid || conflict || signature || unavailable || code === 'WEB_CONTRIBUTION_BODY_TOO_LARGE' ? code : 'SHARED_WEB_SYNC_UNAVAILABLE'},
+        return reject(invalid || conflict || signature || unavailable || code === 'WEB_CONTRIBUTION_BODY_TOO_LARGE' ? code : 'SHARED_WEB_SYNC_UNAVAILABLE',
           invalid ? 400 : signature ? 403 : conflict ? 409 : code === 'WEB_CONTRIBUTION_BODY_TOO_LARGE' ? 413 : 503);
       }
     }

@@ -517,7 +517,7 @@ function ensureNativePort() {
   return port;
 }
 
-function postToNativeHost(payload, sourceStatisticsAttempt = null, strictHealth = false) {
+function postToNativeHost(payload, sourceStatisticsAttempt = null, strictHealth = false, onSent = null) {
   const port = ensureNativePort();
   const applicationRead = payload.channel === 'application'
     && payload.messageType === 'getApplicationUsageSeconds';
@@ -543,6 +543,7 @@ function postToNativeHost(payload, sourceStatisticsAttempt = null, strictHealth 
       sourceStatisticsAttempt, strictHealth };
     try {
       port.postMessage(payload);
+      onSent?.();
       if (sourceStatisticsAttempt) sourceStatisticsAttempt.sent = true;
     } catch (_) {
       pendingAck = null;
@@ -853,27 +854,30 @@ async function performSend(options) {
     } catch (_) { return false; }
   }
   if (options.type === 'applicationIdentityBinding') {
-    const port = nativePort;
-    const generation = applicationConnectionGeneration;
+    const { port, generation, contextCurrent, trace } = options;
+    const current = () => nativePort === port && applicationConnectionGeneration === generation
+      && sharedNativeV3 && sharedNativeCapabilities.has('shared-web-source-reusable-v2');
     if (!['getSharedWebSourceScope', 'bindSharedWebSourceV2'].includes(options.method)
-      || !port || !sharedNativeV3
-      || !sharedNativeCapabilities.has('shared-web-source-reusable-v2')) {
-      return { ok: false, errorCode: 'application_identity_usage_binding_unavailable' };
+      || !port || !current()) {
+      return { ok: false, errorCode: 'shared_web_identity_changed' };
     }
     try {
       const payload = { protocolVersion: 3, channel: 'sharedQuota', requestId: createUuid(),
         messageType: options.method, extensionId: chrome.runtime.id,
         profileId: await getOrCreateProfileUuid(), sentAtMs: safeNow(), payload: options.payload };
-      if (nativePort !== port || applicationConnectionGeneration !== generation) {
-        return { ok: false, errorCode: 'application_identity_usage_context_changed' };
+      if ((contextCurrent && !await contextCurrent(port)) || !current()) {
+        return { ok: false, errorCode: 'shared_web_identity_changed' };
       }
-      const ack = await postToNativeHost(payload);
-      if (nativePort !== port || applicationConnectionGeneration !== generation || ack.requestId !== payload.requestId) {
-        return { ok: false, errorCode: 'application_identity_usage_context_changed' };
+      if (options.method === 'bindSharedWebSourceV2' && options.payload.proof.claims.expiresAtMs <= safeNow()) {
+        return { ok: false, errorCode: 'WEB_SOURCE_PROOF_EXPIRED' };
       }
+      const ack = await postToNativeHost(payload, null, false, () => trace?.(
+        options.method === 'bindSharedWebSourceV2' ? 'bind_sent' : 'scope_sent'));
+      if (!current() || ack.requestId !== payload.requestId) return { ok: false, errorCode: 'shared_web_identity_changed' };
       return { ok: true, value: captureSharedWebNativeReceipt(options.method, ack, options.payload, safeNow()) };
     } catch (error) {
       return { ok: false, errorCode: SHARED_WEB_IDENTITY_ERRORS.has(error?.message)
+        || ['native_response_timeout', 'native_port_disconnected', 'shared_web_invalid_receipt'].includes(error?.message)
         ? error.message : 'application_identity_usage_binding_unavailable' };
     }
   }
@@ -1377,7 +1381,9 @@ export async function requestApplicationUsage(query, { recheck = false, expected
 }
 
 
-export async function requestApplicationIdentityBindingNative(method, value = {}) {
+export async function requestApplicationIdentityBindingNative(method, value = {}, expected = {}) {
+  const port = expected.connection ?? nativePort;
+  const generation = expected.connectionGeneration ?? applicationConnectionGeneration;
   if (!['getSharedWebSourceScope', 'bindSharedWebSourceV2'].includes(method)) {
     return { ok: false, errorCode: 'application_identity_usage_binding_method_rejected' };
   }
@@ -1387,11 +1393,12 @@ export async function requestApplicationIdentityBindingNative(method, value = {}
   if (!await readNativeHostDeploymentMarker().catch(() => false)) {
     return { ok: false, errorCode: 'managed_marker_unavailable' };
   }
-  if (!nativePort || !sharedNativeV3
+  if (!port || nativePort !== port || applicationConnectionGeneration !== generation || !sharedNativeV3
     || !sharedNativeCapabilities.has('shared-web-source-reusable-v2')) {
     return { ok: false, errorCode: 'application_identity_usage_binding_unavailable' };
   }
-  const options = { type: 'applicationIdentityBinding', method, payload };
+  const options = { type: 'applicationIdentityBinding', method, payload, port, generation,
+    contextCurrent: expected.current, trace: expected.trace };
   if (!activeSendPromise) return startSend(options);
   if (queuedSharedWeb) return { ok: false, errorCode: 'application_identity_usage_binding_busy' };
   return new Promise(resolve => { queuedSharedWeb = { options, resolve }; });

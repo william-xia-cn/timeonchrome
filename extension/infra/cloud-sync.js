@@ -436,7 +436,7 @@ export async function readSharedAccessPolicyCloudScope() {
     : { ok: false, errorCode: 'shared_access_inactive' };
 }
 
-async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {}, path, body, acceptedErrorCodes = null) {
+async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null) {
   if (typeof deviceToken !== 'string' || !deviceToken || apiBase !== getCloudApiBase()) {
     return { ok: false, errorCode: 'shared_access_identity_changed' };
   }
@@ -448,7 +448,8 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
     if (signal?.aborted) return { ok: false, errorCode: 'shared_access_cancelled' };
     const response = await fetch(`${apiBase}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      headers: { ...(bindingAttemptId ? { 'X-TimeOnChrome-Request-Id': bindingAttemptId } : {}),
+        Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal,
       redirect: 'error', cache: 'no-store',
     });
@@ -457,8 +458,9 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
       : response.status === 409 ? 'shared_access_snapshot_changed'
       : 'shared_access_unavailable';
     if (!response.ok && !acceptedErrorCodes) return { ok: false, errorCode: httpError };
+    const bindingStatus = bindingAttemptId ? { httpStatus: response.status } : {};
     const reader = response.body?.getReader();
-    if (!reader) return { ok: false, errorCode: 'shared_access_invalid_policy' };
+    if (!reader) return { ok: false, errorCode: 'shared_access_invalid_policy', ...bindingStatus };
     const cancelReader = () => { void reader.cancel().catch(() => {}); };
     controller.signal.addEventListener('abort', cancelReader, { once: true });
     let text = '', bytes = 0;
@@ -467,13 +469,14 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
       if (controller.signal.aborted) cancelReader();
       while (true) {
         const { value, done } = await reader.read();
-        if (controller.signal.aborted) return { ok: false,
-          errorCode: signal?.aborted ? 'shared_access_cancelled' : 'shared_access_unavailable' };
+        if (controller.signal.aborted) return { ok: false, ...bindingStatus,
+          errorCode: signal?.aborted ? 'shared_access_cancelled'
+          : bindingAttemptId && controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable' };
         if (done) break;
         bytes += value.byteLength;
         if (bytes > 64 * 1024) {
           cancelReader();
-          return { ok: false, errorCode: 'shared_access_invalid_policy' };
+          return { ok: false, errorCode: 'shared_access_invalid_policy', ...bindingStatus };
         }
         text += decoder.decode(value, { stream: true });
       }
@@ -483,11 +486,12 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
       reader.releaseLock();
     }
     let result;
-    try { result = JSON.parse(text); } catch (_) { return { ok: false, errorCode: 'shared_access_invalid_policy' }; }
-    if (!response.ok) return { ok: false, errorCode: acceptedErrorCodes.has(result?.code) ? result.code : httpError };
-    return { ok: true, value: result };
+    try { result = JSON.parse(text); } catch (_) { return { ok: false, errorCode: 'shared_access_invalid_policy', ...bindingStatus }; }
+    if (!response.ok) return { ok: false, errorCode: acceptedErrorCodes.has(result?.code) ? result.code : httpError, ...bindingStatus };
+    return { ok: true, value: result, ...bindingStatus };
   } catch (_) {
-    return { ok: false, errorCode: signal?.aborted ? 'shared_access_cancelled' : 'shared_access_unavailable' };
+    return { ok: false, errorCode: signal?.aborted ? 'shared_access_cancelled'
+          : bindingAttemptId && controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable' };
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener('abort', abort);
@@ -526,15 +530,17 @@ export async function readCloudSourceStatistics(options = {}, query = {}) {
     }) };
   } catch (_) { return { ok: false, errorCode: 'source_statistics_invalid_response' }; }
 }
-export async function requestCloudSharedWebSourceBindingV2(options = {}, scopeProof) {
+export async function requestCloudSharedWebSourceBindingV2(options = {}, scopeProof, attemptId = null) {
   if (!scopeProof || new TextEncoder().encode(JSON.stringify(scopeProof)).length > 1800)
     return { ok: false, errorCode: 'INVALID_WEB_SOURCE_SCOPE' };
   const errors = new Set(['INVALID_WEB_SOURCE_SCOPE', 'INVALID_WEB_SOURCE_PROOF', 'INVALID_WEB_SOURCE_BINDING',
     'INVALID_WEB_SOURCE_KEY', 'WEB_SOURCE_SCOPE_MISMATCH', 'WEB_SOURCE_PROOF_EXPIRED', 'WEB_SOURCE_PROOF_SIGNATURE_INVALID',
     'WEB_SOURCE_ASSIGNMENT_CHANGED', 'WEB_SOURCE_BINDING_CONFLICT', 'WEB_SOURCE_BINDING_UNAVAILABLE',
     'SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE', 'SHARED_ACCESS_BINDING_CHANGED', 'SHARED_ACCESS_POLICY_CHANGED',
-    'SHARED_WEB_SYNC_UNAVAILABLE', 'WEB_SOURCE_CONTEXT_CHANGED', 'WEB_SOURCE_PROOF_REQUIRED']);
-  return readCapturedSharedDeviceJson(options, '/device/shared-web-source-binding/v2', { scopeProof }, errors);
+    'SHARED_WEB_SYNC_UNAVAILABLE', 'WEB_SOURCE_CONTEXT_CHANGED', 'WEB_SOURCE_PROOF_REQUIRED', 'SOURCE_SCOPE_LIMIT']);
+  const header = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(attemptId || '')
+    ? attemptId : null;
+  return readCapturedSharedDeviceJson(options, '/device/shared-web-source-binding/v2', { scopeProof }, errors, header);
 }
 
 
