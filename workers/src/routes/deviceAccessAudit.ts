@@ -150,7 +150,9 @@ export async function recordDeviceAccessAudit(request: Request, env: Env, respon
   const status = response.status || 0;
   const resultCode = summary.code || (status >= 400 ? `HTTP_${status}` : null);
   const clientVersion = request.headers.get('X-TimeOnChrome-Version') || null;
-  const requestId = request.headers.get('X-TimeOnChrome-Request-Id') || null;
+  // 证明交换的尝试 ID 仅用于可选的 Workers 诊断。
+  const requestId = url.pathname === '/device/shared-web-source-binding/v2'
+    ? null : request.headers.get('X-TimeOnChrome-Request-Id') || null;
 
   await env.DB.prepare(
     `INSERT INTO device_access_audit_v1 (

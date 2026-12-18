@@ -54,6 +54,17 @@ export function renderSharedSyncDiagnostics(container, model, failure = null, pa
     row('网页调试权限', v2.debuggerGranted === true ? '已授予' : v2.debuggerGranted === false ? '未授予' : '未知');
     row('来源缓存身份与周期', v2.scopeCurrent === true ? '匹配当前孩子与本周' : '无可信当前缓存');
     row('V2 当前本地连接同孩子核验', v2.nativePeerSameChild === true ? '已确认' : '未知；不能由缓存来源推断');
+    const binding = v2.bindingAttempt;
+    if (binding) {
+      const stages = { scope_sent: '已请求范围', scope_received: '已校验范围', scope_rejected: '范围拒绝',
+        exchange: '云端交换', bind_sent: '已发绑定', bind_rejected: '绑定拒绝',
+        bind_ack_accepted: '已接受绑定回执', finished: '尝试结束', confirmed: '已确认', connection_changed: '连接已换代' };
+      row('最近同孩子绑定尝试', [
+        text(binding.id), `连接代次 ${text(binding.generation)}`, time(binding.startedAt),
+        ...Object.entries(binding.stages || {}).filter(([stage]) => Object.hasOwn(stages, stage)).map(([stage, result]) =>
+          [stages[stage], time(result.at), result.httpStatus ? `HTTP ${result.httpStatus}` : '', result.code || ''].filter(Boolean).join(' ')),
+      ].join(' · '));
+    }
     row('V2 策略身份', v2.policy ? `版本 ${v2.policy.schemaVersion} · ${v2.policy.revision}` : '未知');
     row('V2 策略阶段', { legacy: '旧链路', shadow: '影子核对', shared: '共享执行' }[v2.policy?.stage] || '未知');
     row('V2 策略生效时间', time(v2.policy?.effectiveAtMs));

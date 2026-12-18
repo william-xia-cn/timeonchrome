@@ -31,7 +31,20 @@ function run() {
   expectTrue('audit table has profile/device time indexes', migration.includes('idx_device_access_audit_profile_ts') && migration.includes('idx_device_access_audit_device_ts'));
   expectTrue('worker imports device access audit helpers', index.includes('recordDeviceAccessAudit') && index.includes('handleDeviceAccessAuditQuery'));
   expectTrue('worker exposes account query endpoint', index.includes('device-access-audit') && index.includes('handleDeviceAccessAuditQuery(request, env)'));
-  expectTrue('worker audits all device routes centrally', index.includes("path.startsWith('/device/') ? request.clone() : null") && index.includes('ctx.waitUntil(') && index.includes('recordDeviceAccessAudit(auditRequest as unknown as Request, env, response.clone(), auditStartedAt)'));
+  const auditRequestRule = /^\s*const auditRequest = ([^;]+);/m.exec(index)?.[1].replace(/\s+/g, '');
+  expectTrue('worker centrally audits device routes except the usage plan execution route',
+    auditRequestRule === "path.startsWith('/device/')&&path!==USAGE_PLAN_DEVICE_ROUTE?request.clone():null"
+    && index.includes('ctx.waitUntil(')
+    && index.includes('recordDeviceAccessAudit(auditRequest as unknown as Request, env, response.clone(), auditStartedAt)'));
+
+  const usagePlan = read('workers/src/routes/usagePlanExecution.ts');
+  expectTrue('proof exchange stays in the central audit',
+    index.includes("import { handleUsagePlanExecution, USAGE_PLAN_DEVICE_ROUTE } from './routes/usagePlanExecution';")
+    && usagePlan.includes("export const USAGE_PLAN_DEVICE_ROUTE = '/device/usage-plan-execution/v1';"));
+
+  const auditRequestIdRule = /^\s*const requestId = ([^;]+);/m.exec(audit)?.[1].replace(/\s+/g, '');
+  expectTrue('only proof exchange omits the diagnostic request ID from device audit',
+    auditRequestIdRule === "url.pathname==='/device/shared-web-source-binding/v2'?null:request.headers.get('X-TimeOnChrome-Request-Id')||null");
   expectTrue('audit records 500 responses from route exceptions', index.includes('Internal Error:') && index.lastIndexOf('recordDeviceAccessAudit') > index.indexOf('response = new Response'));
   expectTrue('audit resolves auth without storing token', audit.includes('tokenHashPrefix') && audit.includes("crypto.subtle.digest('SHA-256'") && !audit.includes('device_token, timestamp'));
   expectTrue('audit tolerates legacy devices schema without status column', audit.includes('legacy_ok') && audit.includes('no such column') && audit.includes('SELECT id, profile_id FROM devices WHERE device_token = ?'));

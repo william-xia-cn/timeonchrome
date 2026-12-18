@@ -6,6 +6,14 @@ import { sharedWebSourceKey } from './sharedAccessState';
 import { readSharedWebJson, type SharedWebAuthenticatedScope } from './sharedWebContributions';
 
 export interface SourceBindingEnv extends Env { RUNTIME_COMPUTER_USAGE?: {fetch?(request:Request):Promise<Response>} }
+
+type AssignmentObservation = { httpStatus: number | null; owned: boolean | null };
+export type SharedWebSourceBindingDiagnostic = {
+  stage: 'request' | 'profile_check' | 'policy_check' | 'scope_proof' | 'runtime_check' | 'browser_check' |
+    'sign' | 'runtime_recheck' | 'browser_recheck' | 'proof_expiry_check' | 'device_recheck' | 'policy_recheck' | 'complete';
+  runtimeCheck?: AssignmentObservation;
+  runtimeRecheck?: AssignmentObservation;
+};
 const sha=async(value:string)=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)))].map(b=>b.toString(16).padStart(2,'0')).join('');
 export const sharedChildScopeHash=async(accountId:string,childId:string)=>sha(`shared-web-child\n${accountId}\n${childId}`);
 const fields=(v:unknown,keys:string[]):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)
@@ -61,14 +69,16 @@ export async function createSharedWebMachineScope(env:SourceBindingEnv,input:unk
   return proof;
 }
 async function requireReusableAssignment(env:SourceBindingEnv,accountId:string,childId:string,
-  applicationSourceKey:string,assignmentVersion:number) {
+  applicationSourceKey:string,assignmentVersion:number,observation?:AssignmentObservation) {
   if(!env.RUNTIME_COMPUTER_USAGE?.fetch)throw Error('WEB_SOURCE_BINDING_UNAVAILABLE');
   let response:Response,result:unknown;
   try{
     response=await env.RUNTIME_COMPUTER_USAGE.fetch(new Request('https://runtime-capability/verifySharedWebSourceScope',{
       method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId,childId,applicationSourceKey,assignmentVersion})}));
+    if(observation)observation.httpStatus=response.status;
     result=await readSharedWebJson(response,2048);
   }catch{throw Error('WEB_SOURCE_BINDING_UNAVAILABLE');}
+  if(observation&&response.ok&&fields(result,['owned'])&&typeof result.owned==='boolean')observation.owned=result.owned;
   if(!response.ok||!fields(result,['owned'])||result.owned!==true){
     if(result&&typeof result==='object'&&'code' in result&&result.code==='SOURCE_SCOPE_LIMIT')throw Error('SOURCE_SCOPE_LIMIT');
     throw Error('SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE');
@@ -80,21 +90,31 @@ async function requireBrowserBinding(env:Env,scope:SharedWebAuthenticatedScope) 
     .bind(scope.deviceId,scope.childId,scope.accountId,scope.deviceToken).first();
   if(!browser)throw Error('WEB_SOURCE_SCOPE_MISMATCH');
 }
-export async function issueSharedWebSourceBindingV2(env:SourceBindingEnv,scope:SharedWebAuthenticatedScope,input:unknown,now=Date.now()) {
+export async function issueSharedWebSourceBindingV2(env:SourceBindingEnv,scope:SharedWebAuthenticatedScope,input:unknown,
+  now=Date.now(),diagnostic?:SharedWebSourceBindingDiagnostic) {
   if(env.SHARED_WEB_CONTRIBUTIONS_ENABLED!=='true')throw Error('WEB_SOURCE_BINDING_UNAVAILABLE');
+  if(diagnostic)diagnostic.stage='scope_proof';
   validateSharedWebReusableProofV2(input,'timeonchrome:shared-web-machine-scope:v2');
   const {keyId,privateKey,publicKey}=await signingKeys(env);
   const expected={applicationSourceKey:input.claims.applicationSourceKey,assignmentVersion:input.claims.assignmentVersion,
     childScopeHash:await sharedChildScopeHash(scope.accountId,scope.childId)};
   const claims=await verifySharedWebReusableProofV2(input,keyId,publicKey,expected,'timeonchrome:shared-web-machine-scope:v2',now);
-  await requireReusableAssignment(env,scope.accountId,scope.childId,claims.applicationSourceKey,claims.assignmentVersion);
+  if(diagnostic){diagnostic.stage='runtime_check';diagnostic.runtimeCheck={httpStatus:null,owned:null};}
+  await requireReusableAssignment(env,scope.accountId,scope.childId,claims.applicationSourceKey,claims.assignmentVersion,
+    diagnostic?.runtimeCheck);
+  if(diagnostic)diagnostic.stage='browser_check';
   await requireBrowserBinding(env,scope);
+  if(diagnostic)diagnostic.stage='sign';
   const proof=await signSharedWebReusableProofV2({schemaVersion:2,audience:'timeonchrome:shared-web-source:v2',
     ...expected,webSourceKey:await sharedWebSourceKey(scope.accountId,scope.deviceId),
     bindingEpochHash:await sha(`shared-web-binding\n${scope.deviceId}\n${scope.deviceToken}`),
     issuedAtMs:now,expiresAtMs:Math.min(now+300000,claims.expiresAtMs)},keyId,privateKey);
-  await requireReusableAssignment(env,scope.accountId,scope.childId,claims.applicationSourceKey,claims.assignmentVersion);
+  if(diagnostic){diagnostic.stage='runtime_recheck';diagnostic.runtimeRecheck={httpStatus:null,owned:null};}
+  await requireReusableAssignment(env,scope.accountId,scope.childId,claims.applicationSourceKey,claims.assignmentVersion,
+    diagnostic?.runtimeRecheck);
+  if(diagnostic)diagnostic.stage='browser_recheck';
   await requireBrowserBinding(env,scope);
+  if(diagnostic)diagnostic.stage='proof_expiry_check';
   if(proof.claims.expiresAtMs<=Date.now())throw Error('WEB_SOURCE_PROOF_EXPIRED');
   return proof;
 }
