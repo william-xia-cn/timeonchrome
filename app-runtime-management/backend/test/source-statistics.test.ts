@@ -464,18 +464,20 @@ it('actual RPC handler discards attribution after a mid-read rebind while preser
 it('actual RPC handler drops a sidecar read across publication replacement but accepts the stable lower revision',async()=>{
   const f=await fixture({account:'persistent-account',child:'persistent-child'});
   await seedPublished(f,user,600);await seedPublished(f,peer,200);
-  let publicationReads=0;
+  let publicationReads=0,scopeReads=0;
   const database=new Proxy(env.RUNTIME_DB,{get(target,property){
     if(property==='prepare')return(sql:string)=>{
       const statement=target.prepare(sql);
-      if(!sql.includes('snapshot.manifest_json,snapshot.manifest_hash FROM runtime_application_account_publications_v1 p'))return statement;
+      const publication=sql.includes('snapshot.manifest_json,snapshot.manifest_hash FROM runtime_application_account_publications_v1 p');
+      if(!publication&&!sql.includes('ORDER BY a.machine_id,a.local_user_id LIMIT 201'))return statement;
       return new Proxy(statement,{get(prepared,key){
         if(key==='bind')return(...values:unknown[])=>{
           const bound=prepared.bind(...values);
           return new Proxy(bound,{get(binding,operation){
             if(operation==='all')return async<T>()=>{
-              publicationReads++;
-              if(publicationReads===2)await seedPublished(f,user,100,2);
+              // 合计物化后复用发布行。在分项首次解析范围时切换版本，验证修订护栏。
+              if(publication)publicationReads++;
+              else if(++scopeReads===1)await seedPublished(f,user,100,2);
               return binding.all<T>();
             };
             const value=Reflect.get(binding,operation);return typeof value==='function'?value.bind(binding):value;
@@ -492,10 +494,10 @@ it('actual RPC handler drops a sidecar read across publication replacement but a
     method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId:f.account,childId:f.child,
       query:bucketsQuery,includeSources:true,applicationScope:scope})});
   const raced=await rpc.fetch(call());
-  expect(raced.status).toBe(200);expect(publicationReads).toBe(3);
+  expect(raced.status).toBe(200);expect(publicationReads).toBe(1);expect(scopeReads).toBeGreaterThan(0);
   expect(await raced.json()).toMatchObject({snapshot:{days:[{bucketsSeconds:{study:800,composite:0,rest:0}}]},applicationSources:null});
   const stable=await rpc.fetch(call());
-  expect(stable.status).toBe(200);
+  expect(stable.status).toBe(200);expect(publicationReads).toBe(2);
   expect(await stable.json()).toMatchObject({snapshot:{days:[{bucketsSeconds:{study:300,composite:0,rest:0}}]},applicationSources:{
     local:{days:[{bucketsSeconds:{study:100,composite:0,rest:0}}]},
     other:{days:[{bucketsSeconds:{study:200,composite:0,rest:0}}]},otherState:'available'}});
