@@ -122,6 +122,9 @@ export async function createMachinePlanFixture(options={}) {
     ...(initializeViaParent?[
       guardianWorker('guardian-target-empty',true,{},''),
       guardianWorker('guardian-target-other',true,{},alternateChildId),
+      guardianWorker('guardian-split',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:[childId,alternateChildId,'uninitialized'].join(',')}),
+      guardianWorker('guardian-split-invalid',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:childId+',invalid id'}),
+      guardianWorker('guardian-split-empty',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:''}),
     ]:[]),
   ]:[];
   const formalRuntimes=formal?[
@@ -130,6 +133,7 @@ export async function createMachinePlanFixture(options={}) {
       runtimeWorker('runtime-guardian-target-empty',true,'guardian-target-empty'),
       runtimeWorker('runtime-guardian-target-other',true,'guardian-target-other'),
       runtimeWorker('runtime-guardian-execution-disabled',true,'guardian-execution-disabled'),
+      runtimeWorker('runtime-guardian-split',true,'guardian-split'),
     ]:[]),
   ]:[];
   const mf=new Miniflare(convertV4MiniflareOptions({workers:[

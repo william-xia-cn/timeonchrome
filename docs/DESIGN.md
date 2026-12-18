@@ -29,7 +29,7 @@ Guardian 的 `POST /device/source-statistics` 和 Runtime 内部应用合计入�
 
 ## 使用管理：受控档案启用与撤回
 
-Guardian 使用单值 `USAGE_PLAN_TARGET_PROFILE_ID` 指定受控档案。只接受完整档案 ID 的精确匹配，空值、无效格式或其他档案关闭计划入口。家长路由使用已通过账号所有权校验的档案，Chrome 使用现有设备 Bearer 解析的档案。私有机器读取核对当前 Runtime 保护分配及 Guardian 所有权，并使用同一配置。Runtime 沿既有私有 404 映射回设备，保持原分配和版本复查。
+Guardian 的家长预览和滚周使用 `USAGE_PLAN_PREVIEW_PROFILE_IDS`，接受逗号分隔的完整档案 ID。仅在变量缺省时兼容使用旧单档案值，显式空值或无效项关闭预览和滚周。滚周仅维护列表内已初始化的档案。Guardian 的 Chrome 和机器执行继续使用单值 `USAGE_PLAN_TARGET_PROFILE_ID`，并各自保留执行开关和原认证。Runtime 保留既有机器开关、私有 404 映射、当前分配和版本复查，无需预览变量。
 
 先指定一个档案并打开 `USAGE_PLAN_PREVIEW_ENABLED` 即可走家长预览和保存。浏览器执行和两侧机器执行开关可以保持关闭。定时周表准备只续为这一档案已初始化的计划准备本周和下周。验证发布证据和计划后再独立打开执行。将档案设置清空或撤除会关闭家长与终端入口并停止周表自动续准备，已存模板、实际周和原账继续保留。终端通过现有 404 拒绝采用及回退路径处理撤回。
 
