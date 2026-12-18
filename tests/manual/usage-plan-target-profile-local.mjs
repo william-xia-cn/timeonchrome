@@ -111,5 +111,39 @@ await testPublishedEvidence({formalDeviceEndpoint:true,initializeViaParent:true,
       .bind('2026-12-28').all();
     assert.deepEqual(prepared.results,[{profile_id:childId}]);
     assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(after));
+    const manageSplit=(profileId,method='GET',body,worker='guardian-split')=>fixture.manage(method,body,{profileId,worker});
+    await gd.batch([
+      ...['uninitialized','excluded'].map(id=>gd.prepare(
+        'INSERT INTO profiles SELECT ?,account_id,config,version FROM profiles WHERE id=?').bind(id,childId)),
+      gd.prepare(`INSERT INTO usage_plan_templates_v1 SELECT 'excluded',revision,data_json,mutation_id,updated_at
+        FROM usage_plan_templates_v1 WHERE profile_id=?`).bind(childId),
+      gd.prepare('DELETE FROM usage_plan_weeks_v1 WHERE profile_id=?').bind(alternateChildId),
+      gd.prepare('DELETE FROM usage_plan_templates_v1 WHERE profile_id=?').bind(alternateChildId),
+    ]);
+    const splitBefore=await snapshot();
+    assert.equal((await expect(manageSplit(childId),200)).persisted,true);
+    const blank=await expect(manageSplit(alternateChildId),200);
+    assert.equal(blank.persisted,false);
+    const init={expectedRevision:blank.revision,operations:[{type:'ensure'}]};
+    const candidate=await expect(manageSplit(alternateChildId,'POST',init),200);
+    assert.equal(candidate.canSave,true);
+    assert.deepEqual(await snapshot(),splitBefore);
+    await expect(manageSplit(alternateChildId,'PUT',{...init,proof:candidate.proof}),200);
+    assert.equal((await expect(manageSplit(alternateChildId),200)).persisted,true);
+    await expect(manageSplit('excluded'),404,disabledParent);
+    await expect(manageSplit(childId,'GET',undefined,'guardian-split-invalid'),404,disabledParent);
+    await expect(manageSplit(childId,'GET',undefined,'guardian-split-empty'),404,disabledParent);
+    await expect(read({worker:'guardian-split'}),200);
+    await expect(readOther({worker:'guardian-split'}),404,disabledBrowser);
+    await expect(fixture.read({worker:'runtime-guardian-split'}),200);
+    await expect(machineOther({worker:'runtime-guardian-split'}),404,disabledMachine);
+    const splitRollover=Date.parse('2026-12-28T00:02:00+08:00');
+    assert.equal(await fixture.prepareWeeks(splitRollover,'runtime-guardian-split'),3);
+    assert.equal(await fixture.prepareWeeks(splitRollover,'runtime-guardian-split'),0);
+    const splitWeeks=await gd.prepare('SELECT profile_id FROM usage_plan_weeks_v1 WHERE week_start=? ORDER BY profile_id')
+      .bind('2027-01-04').all();
+    assert.deepEqual(splitWeeks.results,[{profile_id:childId},{profile_id:alternateChildId}]);
+    assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(splitBefore));
+    console.log('PASS split profile gates: two preview and rollover profiles, one browser and machine execution profile');
     console.log('PASS single target profile and rollover: two valid Guardian and machine bindings; parent init and save with execution off; denied GET/POST/PUT and machine read; missing/empty/changed target; plans, raw ledgers and ACK retained');
   }});

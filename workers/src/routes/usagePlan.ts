@@ -6,7 +6,7 @@ import { budgetOverview, canonicalHash, normalizeUsageEvidence, unavailable } fr
 import { applyBudgetDayEnd, decideBudgetRequest } from '../services/usagePlanLifecycle.mjs';
 
 import { readPublishedUsagePlanEvidence, type PublishedEvidenceEnv } from '../services/usagePlanPublishedEvidence';
-import { usagePlanTargetProfile, type UsagePlanTargetEnv } from '../services/usagePlanTarget';
+import { usagePlanPreviewProfiles, type UsagePlanTargetEnv } from '../services/usagePlanTarget';
 
 export type PlanEnv = PublishedEvidenceEnv & UsagePlanTargetEnv & {
   USAGE_PLAN_PREVIEW_ENABLED?: string;
@@ -92,21 +92,19 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
     const requestedWeek = query.get('weekStart');
     if (requestedWeek !== null) requirePlan(monday(requestedWeek) === requestedWeek,'INVALID_WEEK_START');
     const nextWeek = addDays(time.week,7);
-    const target=usagePlanTargetProfile(env);
-    if(!target) return reply({code:'PLAN_PREVIEW_DISABLED'},404);
+    if(!usagePlanPreviewProfiles(env).includes(profileId)) return reply({code:'PLAN_PREVIEW_DISABLED'},404);
     const [owner,templatesResult,weeksResult] = await env.DB.batch([
       env.DB.prepare('SELECT id,config,version FROM profiles WHERE id=? AND account_id=?').bind(profileId,accountId),
       env.DB.prepare(`SELECT data_json,revision FROM usage_plan_templates_v1
-        WHERE profile_id=? AND profile_id=? AND EXISTS (SELECT 1 FROM profiles WHERE id=? AND account_id=?)`)
-        .bind(profileId,target,profileId,accountId),
+        WHERE profile_id=? AND EXISTS (SELECT 1 FROM profiles WHERE id=? AND account_id=?)`)
+        .bind(profileId,profileId,accountId),
       env.DB.prepare(`SELECT week_start, data_json, revision FROM usage_plan_weeks_v1
-        WHERE profile_id=? AND profile_id=? AND week_start IN (?,?,?)
+        WHERE profile_id=? AND week_start IN (?,?,?)
           AND EXISTS (SELECT 1 FROM profiles WHERE id=? AND account_id=?)`)
-        .bind(profileId,target,time.week,nextWeek,requestedWeek,profileId,accountId),
+        .bind(profileId,time.week,nextWeek,requestedWeek,profileId,accountId),
     ]);
     const profile=owner.results[0] as {id:string;config:string;version:number|null}|undefined;
     if(!profile) return reply({code:'PROFILE_NOT_FOUND'},404);
-    if(profile.id!==target) return reply({code:'PLAN_PREVIEW_DISABLED'},404);
     const config = JSON.parse(profile.config);
     migrateLegacyTimeWindows(config);
     const templatesRow = templatesResult.results[0] as {data_json:string;revision:number}|undefined;
@@ -213,13 +211,14 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
 
 /** 仅为已初始化的隔离计划滚动准备周表。重复准备和并发模板编辑均受版本保护。 */
 export async function maintainUsagePlanPreview(env: Env & UsagePlanTargetEnv & {USAGE_PLAN_PREVIEW_ENABLED?:string}, now=Date.now()) {
-  const target=usagePlanTargetProfile(env);
-  if(env.USAGE_PLAN_PREVIEW_ENABLED!=='true'||!target) return 0;
+  const targets=usagePlanPreviewProfiles(env);
+  if(env.USAGE_PLAN_PREVIEW_ENABLED!=='true'||!targets.length) return 0;
   const time=clock(now), next=addDays(time.week,7);
-  const {results}=await env.DB.prepare(`SELECT profile_id,revision,data_json FROM usage_plan_templates_v1 t
+  const batches=await env.DB.batch(targets.map(target=>env.DB.prepare(`SELECT profile_id,revision,data_json FROM usage_plan_templates_v1 t
     WHERE (SELECT COUNT(*) FROM usage_plan_weeks_v1 w WHERE w.profile_id=t.profile_id AND w.week_start IN (?,?)) < 2
     AND t.profile_id=?`).bind(time.week,next,target)
-    .all<{profile_id:string;revision:number;data_json:string}>();
+    ));
+  const results=batches.flatMap(batch=>batch.results) as Array<{profile_id:string;revision:number;data_json:string}>;
   if(!results.length) return 0;
   const statements=results.flatMap(row=>[time.week,next].map(week=>{
     const plan=generatedWeek(JSON.parse(row.data_json),week);

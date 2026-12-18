@@ -8006,3 +8006,9 @@ Checklist：
 PR278/279已合入master c50d2860964452ad9e3bc15f48355172c7df2ba3，实施提交d862963/e3b009b。精确SHA主控制台CI38793778388通过，生产38793856611成功，仅部署主Pages b1b61088-2302-4fb7-8208-e228475de247。稳定及部署域名index/access-config-domains均匹配Git blob；index SHA256 dcb171488f6943904fcdf928e20496723aa6c3bcfccc47e7d7da6f4fc7456c18。
 
 现有1.7.47 unpacked包完整备份后更新Admin两文件及quota-facts，196文件树SHA256 08a5d677a5711d02e79262a16ed212df000ce0879dfa57395acc5e7745463755；稳定扩展ID、key及部署配置不变，隔离SW/Admin启动通过，更新后差异为0。等待用户重载，不能据文件更新宣称当前运行实例已切换。没有Worker、Runtime、migration、家庭配置、Native或正式CRX/feed变更；原有脏改保留。
+
+## 使用计划预览、滚周与执行档案门禁
+
+- 标准云端工作线。以生产源码 `199da4a` 为固定基线。Guardian 的预览和滚周使用独立允许列表，网页及机器执行保留单档案门禁。目标安排为 HornburgXW 与 T.xia 可预览和滚周，仅 T.xia 可在另获授权后启用执行。
+- 已复用固定基线的隔离 D1 专项 `node tests/manual/usage-plan-target-profile-local.mjs` 通过证据。双档案可预览、初始化及幂等滚周，第三档案及未初始化档案不生成周表，只有单目标可走网页和机器执行。关闭、缺省兼容、空值和非法值拒绝均通过，旧配置、原账与原回执对照一致。
+- 本轮仅本地源码和隔离测试。生产配置、执行状态及历史原账未改，未部署。提醒留待下一版本，Mac 原 Issue 评论 7855692020 已原位标记延期，当时无领取回报。本轮未安排 Mac 开发。
