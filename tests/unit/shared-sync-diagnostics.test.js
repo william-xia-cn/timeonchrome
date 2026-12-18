@@ -109,6 +109,24 @@ async function run() {
   const staleSources = structuredClone(missingLocal);
   staleSources.source_statistics_shadow_cache_v1.applicationSources.other.readAtMs = now - 9 * 86400000;
   assert.equal(mod.projectSharedV2Observation(staleSources, contextV2, { ok: false }, null, now).applicationSources.available, false);
+  const cloudStored = structuredClone(missingLocal);
+  cloudStored.source_statistics_shadow_cache_v1.applicationOrigin = 'cloud';
+  Object.assign(cloudStored.source_statistics_shadow_v1, { scopeHash: contextV2.scopeHash, cloudAttempts: [
+    { requestId: '12345678-1234-4123-8123-123456789abc', source: 'application', details: true,
+      hasProof: true, elapsedMs: 6500, stage: 'http', httpStatus: 503,
+      publicCode: 'APPLICATION_SOURCE_UNAVAILABLE', raw: 'PRIVATE_PAYLOAD' },
+    { source: 'web', stage: 'format', requestId: 'PRIVATE_ID', publicCode: 'PRIVATE_CODE' },
+    { source: 'application', stage: 'http', httpStatus: 503, publicCode: 'APPLICATION_SCOPE_UNAVAILABLE' },
+  ] });
+  const cloudView = mod.projectSharedV2Observation(cloudStored, contextV2, { ok: false }, null, now);
+  assert.equal(cloudView.cloudAttempts.length, 3);
+  assert.equal(cloudView.cloudAttempts[0].publicCode, 'APPLICATION_SOURCE_UNAVAILABLE');
+  assert.equal(cloudView.cloudAttempts[1].requestId, null);
+  assert.equal(cloudView.cloudAttempts[2].publicCode, 'APPLICATION_SCOPE_UNAVAILABLE');
+  assert.equal(cloudView.applicationSources.available, true);
+  assert(!JSON.stringify(cloudView.cloudAttempts).includes('PRIVATE'));
+  assert.deepEqual(mod.projectSharedV2Observation(cloudStored, { ...contextV2, scopeHash: 'new-scope' },
+    { ok: false }, null, now).cloudAttempts, []);
   assert.equal(v2.scopeCurrent, true); assert.equal(v2.debuggerGranted, true);
   assert.equal(v2.nativePeerSameChild, null, 'a cached Native source never claims current peer verification');
   const currentNative = { connected: true, connectionGeneration: 7 };
@@ -312,6 +330,10 @@ async function run() {
   const doc = { hidden: false, createElement: () => new Element(doc) };
   const container = new Element(doc), handlers = {}, pending = [];
   const contents = element => [element.textContent, ...element.children.map(contents)].join(' ');
+  ui.renderSharedSyncDiagnostics(container, { ...model, v2: cloudView });
+  assert.match(contents(container), /应用来源明细读取诊断.*HTTP 503.*APPLICATION_SOURCE_UNAVAILABLE.*6500 毫秒.*已附证明/);
+  assert.match(contents(container), /应用合计读取诊断.*HTTP 503.*APPLICATION_SCOPE_UNAVAILABLE/);
+  assert(!contents(container).includes('PRIVATE'));
   ui.renderSharedSyncDiagnostics(container, { ...model, connection: { lastSuccessAtMsHistorical: now, lastErrorCodeHistorical: 'native_port_disconnected', connectedCurrent: false } });
   assert(contents(container).includes('历史连接成功时间')); assert(contents(container).includes('native_port_disconnected'));
   ui.renderSharedSyncDiagnostics(container, { ...model, v2, days: [] });

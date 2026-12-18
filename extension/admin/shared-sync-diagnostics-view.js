@@ -92,6 +92,17 @@ export function renderSharedSyncDiagnostics(container, model, failure = null, pa
       SOURCE_UNAVAILABLE: '来源不可用', UNKNOWN_REASON: '原因未知' };
     const applicationSources = v2.applicationSources;
     row('V2 应用来源范围', applicationSources?.available ? '本机与其他设备分别显示；合计不重复相加' : '应用合计，无法区分本机');
+    const cloudStages = { accepted: '已接受', timeout: '读取超时', cancelled: '读取取消', http: '云端请求失败',
+      transport: '连接或传输失败', size: '体积超限', format: '格式错误', scope: '范围不符', stale: '数据过期或时间异常',
+      details_missing: '无来源明细', details_invalid: '来源明细未通过校验', details_unpaired: '明细与合计不一致',
+      details_revoked: '明细读取期间证明失效或变化' };
+    for (const trace of v2.cloudAttempts || []) {
+      const label = trace.source === 'web' ? '网页合计' : trace.details ? '应用来源明细' : '应用合计';
+      row(`${label}读取诊断`, [cloudStages[trace.stage], trace.httpStatus ? `HTTP ${trace.httpStatus}` : null,
+        trace.publicCode, trace.elapsedMs == null ? null : `${trace.elapsedMs} 毫秒`,
+        trace.details ? (trace.hasProof ? '已附证明' : '未附证明') : null,
+        trace.requestId ? `请求 ${trace.requestId}` : null].filter(Boolean).join(' · '));
+    }
     const sourceDay = (label, day) => {
       const usage = day.bucketsSeconds
         ? `学习${day.bucketsSeconds.study ?? '未知'}秒／复合${day.bucketsSeconds.composite ?? '未知'}秒／休息${day.bucketsSeconds.rest ?? '未知'}秒`
