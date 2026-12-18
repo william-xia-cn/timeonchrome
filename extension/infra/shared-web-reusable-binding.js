@@ -10,6 +10,12 @@ const hash = async value => [...new Uint8Array(await crypto.subtle.digest('SHA-2
 const clone = value => JSON.parse(JSON.stringify(value));
 const scopeKeys = ['applicationSourceKey', 'childScopeHash', 'assignmentVersion'];
 const fail = errorCode => ({ ok: false, errorCode });
+const DIAGNOSTIC_CODES = new Set([...SHARED_WEB_IDENTITY_ERRORS, 'shared_web_identity_changed',
+  'shared_web_identity_unverified', 'shared_web_invalid_receipt', 'shared_web_scope_unavailable', 'shared_web_proof_unavailable',
+  'shared_web_invalid_reusable_proof', 'shared_access_unavailable', 'shared_access_timeout',
+  'shared_access_unauthorized', 'shared_access_unbound', 'shared_access_cancelled', 'shared_access_invalid_policy',
+  'application_identity_usage_binding_busy', 'application_identity_usage_binding_unavailable',
+  'managed_marker_unavailable', 'native_response_timeout', 'native_port_disconnected']);
 
 // Proofs stay in this process; they never enter ledger, diagnostics or persisted queues.
 export function createReusableSharedWebBinding({ native, exchange, now = Date.now } = {}) {
@@ -18,23 +24,29 @@ export function createReusableSharedWebBinding({ native, exchange, now = Date.no
     if (!cache || cache.scopeHash !== context?.scopeHash || cache.proof.claims.issuedAtMs > now()
       || cache.proof.claims.expiresAtMs <= now()) return null;
     return clone(cache.proof);
-  }, async bind(context, connection, current, expectedSourceKey = null) {
+  }, async bind(context, connection, current, expectedSourceKey = null, attempt = null) {
+    const trace = (stage, result) => attempt?.trace(stage, result);
+    const expected = attempt ? { connection, connectionGeneration: attempt.generation, current, trace } : undefined;
     try {
-      const scoped = await native('getSharedWebSourceScope', {});
+      const scoped = await native('getSharedWebSourceScope', {}, expected);
       if (!await current(connection)) return fail('shared_web_identity_changed');
-      if (!scoped?.ok) return fail(SHARED_WEB_IDENTITY_ERRORS.has(scoped?.errorCode)
-        ? scoped.errorCode : 'shared_web_scope_unavailable');
+      if (!scoped?.ok) {
+        trace('scope_rejected', scoped);
+        return fail(SHARED_WEB_IDENTITY_ERRORS.has(scoped?.errorCode) ? scoped.errorCode : 'shared_web_scope_unavailable');
+      }
       const scopeProof = clone(scoped.value);
       validateSharedWebReusableProofV2(scopeProof, 'timeonchrome:shared-web-machine-scope:v2');
       const scope = scopeProof.claims;
       if (scope.issuedAtMs > now() || scope.expiresAtMs <= now()) return fail('WEB_SOURCE_PROOF_EXPIRED');
+      trace('scope_received');
       const matches = cache && cache.scopeHash === context.scopeHash
         && scopeKeys.every(key => cache.proof.claims[key] === scope[key])
         && (!expectedSourceKey || cache.proof.claims.webSourceKey === expectedSourceKey);
       if (!matches) cache = null;
       let proof = cache?.proof;
       if (!proof || proof.claims.issuedAtMs > now() || proof.claims.expiresAtMs <= now()) {
-        const issued = await exchange(context, scopeProof);
+        const issued = await exchange(context, scopeProof, attempt?.id);
+        trace('exchange', issued);
         if (!await current(connection)) return fail('shared_web_identity_changed');
         if (!issued?.ok) return fail(SHARED_WEB_IDENTITY_ERRORS.has(issued?.errorCode)
           ? issued.errorCode : 'shared_web_proof_unavailable');
@@ -47,16 +59,18 @@ export function createReusableSharedWebBinding({ native, exchange, now = Date.no
         return fail('WEB_SOURCE_SCOPE_MISMATCH');
       }
       if (proof.claims.issuedAtMs > now() || proof.claims.expiresAtMs <= now()) return fail('WEB_SOURCE_PROOF_EXPIRED');
-      const bound = await native('bindSharedWebSourceV2', { proof: clone(proof) });
+      const bound = await native('bindSharedWebSourceV2', { proof: clone(proof) }, expected);
       if (!await current(connection)) return fail('shared_web_identity_changed');
       if (!bound?.ok) {
         cache = null;
+        trace('bind_rejected', bound);
         return fail(SHARED_WEB_IDENTITY_ERRORS.has(bound?.errorCode) ? bound.errorCode : 'shared_web_identity_unverified');
       }
       const identity = bound.value;
       if (!identity || Object.keys(identity).length !== 3 || identity.status !== 'verified'
         || identity.webSourceKey !== proof.claims.webSourceKey || identity.expiresAtMs !== proof.claims.expiresAtMs
         || identity.expiresAtMs <= now()) return fail('shared_web_identity_unverified');
+      trace('bind_ack_accepted');
       cache = { scopeHash: context.scopeHash, proof: clone(proof) };
       return { ok: true, binding: { protocolVersion: 2, webSourceKey: identity.webSourceKey,
         applicationSourceKey: scope.applicationSourceKey, bindingEpochHash: proof.claims.bindingEpochHash,
@@ -70,6 +84,7 @@ export function createApplicationIdentityBinding({ readContext = readSharedAcces
   exchangeV2 = requestCloudSharedWebSourceBindingV2, identityNative = requestApplicationIdentityBindingNative,
   readIdentityConnection = readApplicationIdentityBindingConnection, now = Date.now, onIdentityReady = () => {} } = {}) {
   let epoch = 0, confirmedIdentityBinding = null, identityBindingPromise = null, identityBindingEpoch = 0;
+  let diagnostic = null, diagnosticScope = null;
   const reusableBinding = createReusableSharedWebBinding({ native: identityNative, exchange: exchangeV2, now });
   async function captureIdentity() {
     const context = await readContext();
@@ -126,9 +141,22 @@ export function createApplicationIdentityBinding({ readContext = readSharedAcces
           && currentConnection.connectionGeneration === initialConnection.connectionGeneration
           && currentConnection.reusableSourceSupported === true;
       };
-      const bound = await reusableBinding.bind(context, connection, currentIdentity);
+      const id = crypto.randomUUID();
+      const diagnosticRow = { id, generation: initialConnection.connectionGeneration, startedAt: now(), stages: {} };
+      diagnostic = diagnosticRow;
+      diagnosticScope = context.scopeHash;
+      const trace = (stage, result) => {
+        if (diagnostic !== diagnosticRow || generation !== epoch) return;
+        diagnosticRow.stages[stage] = { at: now(),
+          ...(Number.isInteger(result?.httpStatus) ? { httpStatus: result.httpStatus } : {}),
+          ...(result?.errorCode ? { code: DIAGNOSTIC_CODES.has(result.errorCode)
+            ? result.errorCode : 'shared_web_binding_failed' } : {}) };
+      };
+      const bound = await reusableBinding.bind(context, connection, currentIdentity, null,
+        { id, generation: initialConnection.connectionGeneration, trace });
       if (!bound.ok || !await currentIdentity(connection)) {
         reusableBinding.invalidate();
+        trace('finished', { errorCode: bound.errorCode || 'shared_web_identity_changed' });
         return fail(bound.errorCode || 'application_identity_usage_binding_unavailable');
       }
       const bindingContextId = await hash({ schemaVersion: 1, scopeHash: context.scopeHash,
@@ -137,10 +165,18 @@ export function createApplicationIdentityBinding({ readContext = readSharedAcces
         childScopeHash: bound.claims.childScopeHash, assignmentVersion: bound.claims.assignmentVersion,
         webSourceKey: bound.claims.webSourceKey, bindingEpochHash: bound.claims.bindingEpochHash,
         expiresAtMs: bound.binding.expiresAtMs });
-      if (!await currentIdentity(connection)) return fail('application_identity_usage_binding_unavailable');
+      if (!await currentIdentity(connection)) {
+        trace('finished', { errorCode: 'shared_web_identity_changed' });
+        return fail('shared_web_identity_changed');
+      }
+      if (bound.binding.expiresAtMs <= now()) {
+        trace('finished', { errorCode: 'WEB_SOURCE_PROOF_EXPIRED' });
+        return fail('WEB_SOURCE_PROOF_EXPIRED');
+      }
       confirmedIdentityBinding = { scopeHash: context.scopeHash, connection,
         connectionGeneration: initialConnection.connectionGeneration,
         bindingContextId, expiresAtMs: bound.binding.expiresAtMs };
+      trace('confirmed');
       try { Promise.resolve(onIdentityReady()).catch(() => {}); } catch (_) { /* Readiness notification is best-effort. */ }
       return { ok: true, bindingContextId, expiresAtMs: bound.binding.expiresAtMs };
     })();
@@ -174,11 +210,22 @@ export function createApplicationIdentityBinding({ readContext = readSharedAcces
   }
 
   return { ensureApplicationIdentityBinding, readApplicationIdentityBinding, readApplicationIdentityConfirmation, readApplicationSourceProof,
-    invalidate() { epoch++; confirmedIdentityBinding = null; reusableBinding.invalidate(); } };
+    async readDiagnostic() {
+      const captured = diagnostic;
+      if (!captured) return null;
+      const context = await captureIdentity().catch(() => null);
+      return diagnostic === captured && context?.scopeHash === diagnosticScope ? clone(captured) : null;
+    },
+    invalidate(clearDiagnostic = true) {
+      if (clearDiagnostic) diagnostic = null;
+      else if (diagnostic) diagnostic.stages.connection_changed = { at: now(), code: 'shared_web_identity_changed' };
+      epoch++; confirmedIdentityBinding = null; reusableBinding.invalidate();
+    } };
 }
 let sync;
 export function ensureApplicationIdentityBinding() { return sync?.ensureApplicationIdentityBinding() || Promise.resolve(fail('application_identity_usage_binding_unavailable')); }
 export function readCurrentApplicationIdentityConfirmation(expected) { return sync?.readApplicationIdentityConfirmation(expected) || Promise.resolve({ confirmed: null }); }
+export async function readApplicationIdentityBindingDiagnostic() { return sync?.readDiagnostic() ?? null; }
 export function readApplicationStatisticsSourceProof(expected) { return sync?.readApplicationSourceProof(expected) || Promise.resolve(null); }
 export function initApplicationIdentityBinding({ identityAllowed = () => false, onIdentityReady = () => {} } = {}) {
   if (sync) return;
@@ -214,11 +261,14 @@ export function initApplicationIdentityBinding({ identityAllowed = () => false, 
     if (['cloud_device_token', 'cloud_device_id', 'cloud_profile_id'].some(k => Object.hasOwn(changes, k))) sync.invalidate();
     if (['cloud_device_token', 'cloud_device_id', 'cloud_profile_id'].some(k => Object.hasOwn(changes, k))) refresh();
   });
-  let previous = false;
+  let previous = null;
   observeSharedAccessPolicyCapability(available => {
-    if (available !== previous) { sync.invalidate(); if (available) refresh(); }
-    previous = available;
-    refreshIdentity();
+    const current = readApplicationIdentityBindingConnection();
+    const key = available ? current.connectionGeneration : null;
+    if (key === previous) { if (available) refresh(); return; }
+    previous = key;
+    sync.invalidate(false);
+    if (available) refresh();
   });
   refresh();
 }

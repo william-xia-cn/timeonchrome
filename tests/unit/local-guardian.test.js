@@ -136,7 +136,7 @@ async function testAutomaticBindingLifecycle(policy, holdCloud = false) {
   const proofAvailable = new Promise(resolve => { releaseProof = resolve; });
   let releaseCloud;
   const cloudAvailable = new Promise(resolve => { releaseCloud = resolve; });
-  const cloudControl = { hold: holdCloud, reads: 0 };
+  const cloudControl = { hold: holdCloud, reads: 0, proofReads: 0, staleReads: 0 };
   const host = await loadGuardian({ policy,
     storage: store,
     connectNative: () => {
@@ -213,11 +213,13 @@ async function testAutomaticBindingLifecycle(policy, holdCloud = false) {
       usage:{studySeconds:0,compositeSeconds:0,restSeconds:0},completeness:{complete:true}});
     const budgetedLocalSet=async values=>{Object.assign(fixture.store,structuredClone(values));return {ok:true};};
     const readCloudSourceStatistics=async(options,q)=>{fixture.cloudControl.reads++;
-      if(fixture.cloudControl.hold)await fixture.cloudAvailable;
+      const hasProof=q.source==='application' && !!q.sourceProof;
+      if(hasProof)fixture.cloudControl.proofReads++;
+      if(fixture.cloudControl.hold&&q.source==='application'&&!hasProof){await fixture.cloudAvailable;if(options.signal.aborted)fixture.cloudControl.staleReads++;}
       return {ok:true,snapshot:{schemaVersion:2,durationUnit:'seconds',
-      source:'application',childId:fixture.context.childId,fromDate:q.fromDate,toDate:q.toDate,readAtMs:Date.now(),
+      source:q.source,childId:fixture.context.childId,fromDate:q.fromDate,toDate:q.toDate,readAtMs:Date.now(),
       days:sourceStatisticsContract.sourceStatisticsDates(q.fromDate,q.toDate).map(date=>({date,
-      bucketsSeconds:{study:0,composite:0,rest:0},settledThroughMs:null,complete:false,reasonCodes:['SOURCE_PARTIAL']}))}};};
+      bucketsSeconds:{study:0,composite:0,rest:hasProof?45:0},settledThroughMs:null,complete:false,reasonCodes:['SOURCE_PARTIAL']}))}};};
   `;
   const shadow = await import('data:text/javascript;base64,' + Buffer.from(shadowPrefix + shadowSource + `\n// lifecycle-${holdCloud}`).toString('base64'));
   sourceInstance = shadow.initSourceStatisticsShadow({ isEnabled: () => true });
@@ -235,18 +237,20 @@ async function testAutomaticBindingLifecycle(policy, holdCloud = false) {
   await waitFor(() => cloudControl.reads > 0, 1000);
   if (!holdCloud) {
     await waitFor(() => store.source_statistics_shadow_v1?.source?.application?.origin === 'cloud', 1000);
-    assert.equal(store.source_statistics_shadow_v1.nativeAttempt.sent, false,
+    assert.equal(cloudControl.proofReads, 0,
       'first read must not wait for delayed independent cloud proof preparation');
   } else assert.equal(sourceInstance.inspect().busy, true, 'old cloud fallback remains in flight');
   releaseProof();
   await readReady();
-  await waitFor(() => store.source_statistics_shadow_v1?.nativeAttempt?.accepted === true, 1000);
-  assert.equal(store.source_statistics_shadow_v1.source.application.origin, 'native',
-    'identity readiness must automatically read Native without waiting for the periodic alarm');
+  await waitFor(() => cloudControl.proofReads > 0
+    && store.source_statistics_shadow_v1?.source?.application?.days?.at(-1)?.bucketsSeconds?.rest === 45, 1000);
+  assert.equal(store.source_statistics_shadow_v1.source.application.origin, 'cloud',
+    'identity readiness must automatically refresh with the current proof without waiting for the periodic alarm');
   releaseCloud();
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(store.source_statistics_shadow_v1.source.application.origin, 'native',
-    'a late cloud fallback from an invalidated generation must not replace Native');
+  assert.equal(store.source_statistics_shadow_v1.source.application.days.at(-1).bucketsSeconds.rest, 45,
+    'a late cloud read from an invalidated generation must not replace the proof-backed result');
+  if (holdCloud) assert.ok(cloudControl.staleReads > 0, 'the retired cloud read was actually released');
   const notificationsBeforeCachedRead = readyNotifications;
   assert.equal((await binding.ensureApplicationIdentityBinding()).ok, true);
   assert.equal(readyNotifications, notificationsBeforeCachedRead, 'cached ready binding does not notify again');
@@ -260,8 +264,7 @@ async function testAutomaticBindingLifecycle(policy, holdCloud = false) {
   await host.module.readSourceStatisticsNativeContext({ prepare: true, quotaBuckets: true });
   await readReady();
   assert(payloads.filter(p => p.messageType === 'bindSharedWebSourceV2').length > bindingsBeforeReconnect);
-  await waitFor(() => store.source_statistics_shadow_v1?.nativeAttempt?.accepted === true
-    && store.source_statistics_shadow_v1.nativeAttempt.connectionGeneration === first.connectionGeneration + 2, 1000);
+  assert.equal(host.module.readApplicationIdentityBindingConnection().connectionGeneration, first.connectionGeneration + 2);
   assert.equal((await host.module.requestQuotaBucketsExchange(query)).ok, true);
   const beforePolicyRefresh = payloads.filter(p => p.messageType === 'bindSharedWebSourceV2').length;
   chrome.storage.onChanged.listeners.forEach(listener => listener({ shared_access_policy_lkg_v1: {
@@ -380,6 +383,38 @@ async function run() {
     managedDeviceToken: 'secret-token-a',
     managedProfileEmail: 'child@example.test',
   };
+  if (process.argv.includes('--binding-queue-generation-only')) {
+    let sent = [], held = null, blockHealth = false;
+    const { module } = await loadGuardian({ storage: {}, policy, connectNative: () => createPort((request, responses) => {
+      sent.push(request.messageType);
+      const answer = () => responses.listeners.forEach(listener => listener({ ok: true, requestId: request.requestId,
+        receivedAt: Date.now(), supportedProtocols: [3], capabilities: ['shared-web-source-reusable-v2'] }));
+      if (blockHealth) held = answer;
+      else queueMicrotask(answer);
+    }) });
+    await module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
+    const first = module.readApplicationIdentityBindingConnection();
+    const expired = { ...first, connectionGeneration: first.connectionGeneration - 1 };
+    sent = [];
+    const result = await module.requestApplicationIdentityBindingNative('getSharedWebSourceScope', {}, expired);
+    assert.equal(result.ok, false);
+    assert.deepEqual(sent, []);
+    blockHealth = true;
+    const occupied = module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
+    await waitFor(() => held !== null, 1000);
+    let scopeCurrent = true;
+    const queued = module.requestApplicationIdentityBindingNative('getSharedWebSourceScope', {},
+      { ...first, current: async () => scopeCurrent });
+    await new Promise(resolve => setImmediate(resolve));
+    scopeCurrent = false;
+    blockHealth = false;
+    held();
+    await occupied;
+    assert.equal((await queued).errorCode, 'shared_web_identity_changed');
+    assert(!sent.includes('getSharedWebSourceScope'));
+    console.log('[Shared Web Queue] stale generation and queued scope change never reach Native');
+    process.exit(0);
+  }
   if (process.argv.includes('--usage-plan-refresh-only')) {
     const messages = [];
     let proof = null, capability = true, invalidateOnProbe = false, validScope = true, stripAck = false;

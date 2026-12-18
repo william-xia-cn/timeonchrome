@@ -6,7 +6,7 @@ const root = path.resolve(__dirname, '../..');
 const url = p => pathToFileURL(path.join(root, p)).href;
 const clone = v => structuredClone(v);
 async function run() {
-  const vectors = JSON.parse(fs.readFileSync(path.join(root, 'extension/core/shared-contracts/1.58.0/shared-web-sync-v2.vectors.json'), 'utf8'));
+  const vectors = JSON.parse(fs.readFileSync(path.join(root, 'app-runtime-management/contracts/shared-web-sync-v2.vectors.json'), 'utf8'));
   const fixed = await import(url('extension/core/shared-contracts/1.58.0/shared-web-sync.js'));
   const nativeCore = await import(url('extension/core/shared-web-native.js'));
   globalThis.__bindingContract = fixed;
@@ -81,12 +81,17 @@ async function run() {
       ? {ok:true,value:clone(vectors.machineProof)} : {ok:true,value:{status:'verified',webSourceKey:payload.proof.claims.webSourceKey,expiresAtMs:payload.proof.claims.expiresAtMs}} });
   assert.equal((await lifecycle.ensureApplicationIdentityBinding()).ok,true);
   assert.equal((await lifecycle.readApplicationIdentityConfirmation(liveContext)).confirmed,true);
+  const diag = await lifecycle.readDiagnostic();
+  assert.match(diag.id, /^[0-9a-f-]{14}4[0-9a-f-]{21}$/);
+  assert.ok(diag.stages.scope_received && diag.stages.exchange && diag.stages.bind_ack_accepted && diag.stages.confirmed);
+  assert.deepEqual(Object.keys(diag).sort(), ['generation', 'id', 'stages', 'startedAt']);
   assert.deepEqual(await lifecycle.readApplicationSourceProof(liveContext),vectors.webProof);
   liveConnection={}; generation++;
   assert.equal((await lifecycle.readApplicationIdentityConfirmation(liveContext)).confirmed,null);
   assert.equal((await lifecycle.ensureApplicationIdentityBinding()).ok,true);
   assert.equal(proofRequests,1,'reconnect reuses unexpired cloud proof but confirms the new connection');
   liveContext={...liveContext,childId:'child-b'};
+  assert.equal(await lifecycle.readDiagnostic(), null);
   assert.equal((await lifecycle.readApplicationIdentityBinding()).ok,false);
   assert.equal(await lifecycle.readApplicationSourceProof(liveContext),null);
   lifecycle.invalidate();
@@ -126,7 +131,15 @@ async function run() {
     response = new Response(JSON.stringify(proof), { status: 200 });
     assert.deepEqual(await cloud.requestCloudSharedWebSourceBindingV2({ deviceToken: 'fixture-token', apiBase: 'https://fixture.invalid' }, scope), { ok: true, value: proof });
     assert(requests[0].url.endsWith('/device/shared-web-source-binding/v2'));
+    assert.equal(requests[0].options.headers['X-TimeOnChrome-Request-Id'], undefined);
     assert.deepEqual(JSON.parse(requests[0].options.body), { scopeProof: scope });
+    const attemptId = '12345678-1234-4123-8123-123456789abc';
+    response = new Response(JSON.stringify({ code: 'SOURCE_SCOPE_LIMIT', private: 'not exposed' }), { status: 503 });
+    assert.deepEqual(await cloud.requestCloudSharedWebSourceBindingV2(
+      { deviceToken: 'fixture-token', apiBase: 'https://fixture.invalid' }, scope, attemptId),
+    { ok: false, errorCode: 'SOURCE_SCOPE_LIMIT', httpStatus: 503 });
+    assert.equal(requests.at(-1).options.headers['X-TimeOnChrome-Request-Id'], attemptId);
+    assert.deepEqual(JSON.parse(requests.at(-1).options.body), { scopeProof: scope });
     response = new Response(JSON.stringify({ code: 'WEB_SOURCE_SCOPE_MISMATCH', message: 'private detail' }), { status: 409 });
     assert.equal((await cloud.requestCloudSharedWebSourceBindingV2({ deviceToken: 'fixture-token', apiBase: 'https://fixture.invalid' }, scope)).errorCode, 'WEB_SOURCE_SCOPE_MISMATCH');
     response = new Response(JSON.stringify({ code: 'private detail' }), { status: 403 });

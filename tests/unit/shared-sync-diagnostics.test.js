@@ -13,7 +13,7 @@ async function run() {
   const mod = await load('const SHARED_WEB_IDENTITY_ERRORS=globalThis.__sharedIdentityErrors;\n'
     + 'const sourceStatisticsContract=globalThis.__sourceStatisticsContract;\n'
     + 'const {PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY,isProfileAccountShadowScopeCurrent}=globalThis.__profileShadow;\n'
-    + 'const readCurrentApplicationIdentityConfirmation=async()=>({confirmed:null}),readNativeHostDiagnosticState=()=>({});\n'
+    + 'const readCurrentApplicationIdentityConfirmation=async()=>({confirmed:null}),readNativeHostDiagnosticState=()=>({}),readApplicationIdentityBindingDiagnostic=async()=>null;\n'
     + read('extension/infra/shared-sync-diagnostics.js').replace(/^import .*;\r?\n/gm, ''));
   const now = Date.parse('2026-10-03T04:00:00Z');
   const stored = { local_guardian_status_v1: { lastSuccessAt: now, lastErrorCode: 'private_identifier' } };
@@ -134,6 +134,10 @@ async function run() {
     'identity confirmation errors do not hide same-scope statistics');
   assert.equal((await observePeer({ readNative: () => ({ connected: true, connectionGeneration: 8 }) })).nativePeerSameChild, null);
   assert.equal((await observePeer({ readNative: () => ({ connected: false, connectionGeneration: 7 }) })).nativePeerSameChild, null);
+  const bindingAttempt = { id: '12345678-1234-4123-8123-123456789abc', generation: 7, stages: {} };
+  assert.deepEqual((await observePeer({ readBindingDiagnostic: async () => bindingAttempt })).bindingAttempt, bindingAttempt);
+  assert.equal((await observePeer({ readBindingDiagnostic: async () => bindingAttempt,
+    readNative: () => ({ connected: true, connectionGeneration: 8 }) })).bindingAttempt, null);
   let contextReads = 0;
   assert.equal((await observePeer({ readConfirmation: async () => confirmation,
     readContext: async () => ++contextReads === 1 ? fullContext : { ...fullContext, childId: 'different-child' } })).nativePeerSameChild, null);

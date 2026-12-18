@@ -1,5 +1,6 @@
 import { readNativeHostDiagnosticState } from './native-host-client.js';
 import { readCurrentApplicationIdentityConfirmation } from './shared-web-reusable-binding.js';
+import { readApplicationIdentityBindingDiagnostic } from './shared-web-reusable-binding.js';
 import { SHARED_WEB_IDENTITY_ERRORS } from '../core/shared-web-native.js';
 import { readSharedAccessPolicyContext, readSharedAccessPolicyV2Lkg } from './shared-access-policy-reader.js';
 import * as sourceStatisticsContract from '../core/shared-contracts/1.58.0/source-statistics.js';
@@ -188,11 +189,13 @@ export function projectSharedV2Observation(stored, context, policyResult, debugg
 export async function readSharedV2Observation(stored, permissions, {
   readContext = readSharedAccessPolicyContext, readPolicy = readSharedAccessPolicyV2Lkg,
   readConfirmation = readCurrentApplicationIdentityConfirmation, readNative = readNativeHostDiagnosticState,
+  readBindingDiagnostic = readApplicationIdentityBindingDiagnostic,
   now = Date.now, nativeState = {} } = {}) {
   const [context, policy, granted] = await Promise.all([
     Promise.resolve().then(readContext).catch(() => null), Promise.resolve().then(readPolicy).catch(() => null),
     permissions?.contains ? Promise.resolve().then(() => permissions.contains({ permissions: ['debugger'] })).catch(() => null) : null]);
   let confirmation = null, currentContext = context;
+  let bindingAttempt = context ? await Promise.resolve().then(readBindingDiagnostic).catch(() => null) : null;
   try { confirmation = await readConfirmation(context); } catch (_) { /* Identity read failure does not invalidate local statistics. */ }
   try {
     const latestContext = await readContext();
@@ -202,9 +205,13 @@ export async function readSharedV2Observation(stored, permissions, {
   try {
     const latestNative = readNative();
     if (!currentContext || latestNative?.connected !== true
-      || latestNative.connectionGeneration !== nativeState.connectionGeneration) confirmation = null;
-  } catch (_) { confirmation = null; }
-  return projectSharedV2Observation(stored, currentContext, policy, granted, now(), nativeState, confirmation);
+      || latestNative.connectionGeneration !== nativeState.connectionGeneration) {
+      confirmation = null;
+      bindingAttempt = null;
+    }
+  } catch (_) { confirmation = null; bindingAttempt = null; }
+  const observation = projectSharedV2Observation(stored, currentContext, policy, granted, now(), nativeState, confirmation);
+  return { ...observation, bindingAttempt };
 }
 export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, now = Date.now(), version = null, v2 = null) {
   const host = stored.local_guardian_status_v1;
