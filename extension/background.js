@@ -1,6 +1,7 @@
 // background-new.js — 完整 wiring 入口
 
 import { initSignal } from './core/signal.js';
+import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution } from './product/usage-plan-runtime.js';
 import { initCompositePageObserver } from './infra/composite-page-observer.js';
 import { initSharedReminderContentBridge } from './product/shared-reminder-content-bridge.js';
 import { initSharedAccessPolicyV2Reader } from './infra/shared-access-policy-reader.js';
@@ -79,6 +80,7 @@ initCompositePageObserver();
 initSharedReminderContentBridge();
 let sourceStatisticsShadow = null;
 initApplicationIdentityBinding({ identityAllowed: isMonitoringEnabled, onIdentityReady: () => {
+  void flushUsagePlanNativeRefresh().catch(() => {});
   sourceStatisticsShadow?.invalidate();
   return sourceStatisticsShadow?.refresh({ force: true });
 } });
@@ -400,6 +402,12 @@ function syncNowWithRuntimeEffects(options = {}, source = 'cloud_sync') {
     afterClassificationSync: (payload = {}) => runPostClassificationSyncEffects({
       source: payload.source || source,
     }),
+  }).then(async result => {
+    if (await refreshUsagePlanExecution() === 'adopted') {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+      if (tab?.id) await reevaluateTabById(tab.id, { source: 'usage_plan_execution_refresh' }).catch(() => {});
+    }
+    return result;
   });
 }
 

@@ -7,6 +7,7 @@ import { recordSyncHealth } from './diagnostic-evidence.js';
 import { DEFAULT_CONFIG } from './storage.js';
 import { normalizeRuntimeSiteAccessConfig } from '../core/site-access-config-normalizer.js';
 import { readDowntimeConfig } from '../core/downtime.js';
+import { isUsagePlanEndpoint } from '../core/usage-plan-execution.js';
 import * as sourceStatisticsContract from '../core/shared-contracts/1.58.0/source-statistics.js';
 import {
   buildSiteClassificationRequestsUploadPayload,
@@ -501,6 +502,18 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
 }
 
 // Dedicated derived protocol: never calls original ledger or aggregate upload ACKs.
+export async function readCloudUsagePlanExecution(options, cursor = null) {
+  if (!isUsagePlanEndpoint(options.apiBase)) return { ok: false, errorCode: 'PLAN_EXECUTION_DISABLED' };
+  const query = new URLSearchParams({ contract: 'usage-plan-execution-v1' });
+  if (cursor) for (const field of ['childId', 'bindingId', 'policyVersion', 'revision', 'usageRevision', 'digest']) {
+    query.set(field, String(cursor[field]));
+  }
+  return readCapturedSharedDeviceJson(options, '/device/usage-plan-execution/v1?' + query,
+    undefined, new Set(['PLAN_EXECUTION_DISABLED', 'PLAN_CONTRACT_UNSUPPORTED', 'PLAN_SCOPE_UNAVAILABLE',
+      'PLAN_SCOPE_CHANGED', 'PLAN_NOT_READY', 'PLAN_EVIDENCE_UNAVAILABLE', 'PLAN_EXECUTION_UNAVAILABLE',
+      'PLAN_VERSION_ROLLBACK', 'PLAN_DIGEST_CONFLICT']));
+}
+
 export async function readCloudSourceStatistics(options = {}, query = {}) {
   let body, includeSources;
   try {

@@ -416,11 +416,34 @@ async function run() {
     assert.strictEqual(await refresh(), false);
     assert.strictEqual(await refresh(), false);
     assert.strictEqual(messages.length, 4);
+    // The same proof outlives the retry window. Windows can adopt after the first probe.
+    const systemNow = Date.now;
+    let time = systemNow();
+    Date.now = () => time;
+    try {
+      proof = { ok: true, bindingContextId: 'proof-startup-order', expiresAtMs: time + 180_000 };
+      const before = messages.length;
+      assert.strictEqual(await refresh(), false);
+      assert.strictEqual(messages.length, before + 1);
+      capability = true;
+      time += 59_999;
+      assert.strictEqual(await refresh(), false);
+      assert.strictEqual(messages.length, before + 1);
+      time += 1;
+      assert.strictEqual(await refresh(), true);
+      assert.deepStrictEqual(messages.slice(before).map(row => row.messageType),
+        ['probe', 'probe', 'refreshUsagePlan']);
+      assert.deepStrictEqual(messages.at(-1).payload, {});
+    } finally {
+      Date.now = systemNow;
+    }
+
+    const beforeScopeSwap = messages.length;
     installProof('proof-swapped');
     capability = true;
     invalidateOnProbe = true;
     assert.strictEqual(await refresh(), false);
-    assert.strictEqual(messages.length, 5);
+    assert.strictEqual(messages.length, beforeScopeSwap + 1);
     installProof('proof-new');
     validScope = true;
     invalidateOnProbe = false;
