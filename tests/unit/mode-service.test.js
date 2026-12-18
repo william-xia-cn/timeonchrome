@@ -51,6 +51,8 @@ function loadModeService(stubs = {}) {
   code = code.replace(/export\s*\{[^}]*\};?\s*$/gm, '');
 
   const context = {
+    selectUsagePlanExecution: async () => null,
+    usagePlanFacts: () => null,
     ...downtime,
     ...autonomy,
     scheduleConfirmationRuleIdentity: (_classification, host) => ['host', host],

@@ -9,6 +9,7 @@ return function load(file){if(cache.has(file))return cache.get(file).exports;
 const module={exports:{}};cache.set(file,module);
 const source=ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 vm.runInNewContext(source,{module,exports:module.exports,crypto:webcrypto,TextEncoder,TextDecoder,Uint8Array,URL,URLSearchParams,Date,Map,Set,Error,Request,Response,console,require:name=>{
+if(name==='./usagePlanMachine' && file==='workers/src/services/computerUsage.ts')return {readMachineUsagePlanExecution(){throw Error('Usage-plan machine requests use the dedicated fixture');}};
 if(name==='cloudflare:workers')return {WorkerEntrypoint:class{constructor(_,env){this.env=env;}}};
 if(name in overrides)return overrides[name];
 if(name==='@timeonchrome/app-runtime-contracts/web-usage-buckets')return require('../../app-runtime-management/contracts/web-usage-buckets.cjs');

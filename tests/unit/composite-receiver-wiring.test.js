@@ -17,7 +17,7 @@ for(const value of [null,[],true,'true',{}, {enabled:1},{enabled:'true'},{enable
   assert.ok(validate({compositeReviewConfig:value}));
 }
 // Execute the actual dispatch function with unrelated routers refusing matches.
-const globals={URL,Response,PROFILE_STATS_ROUTE_RE:/^never$/,notificationSettingsRouter:{matches:()=>false},taskModuleRouter:{matches:()=>false},
+const globals={URL,Response,USAGE_PLAN_DEVICE_ROUTE:'/device/usage-plan-execution/v1',PROFILE_STATS_ROUTE_RE:/^never$/,notificationSettingsRouter:{matches:()=>false},taskModuleRouter:{matches:()=>false},
   compositePageReviewsRouter:{matches:p=>p.includes('/composite-reviews/v1'),handle:async()=>new Response('denied',{status:401})}};
 const route=extract('workers/src/index.ts','routeRequest',globals);
 (async()=>{

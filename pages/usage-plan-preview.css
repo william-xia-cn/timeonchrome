@@ -1,0 +1,50 @@
+#usage-plan-preview-entry { margin-top: .65rem; }
+#usage-plan-preview-entry[hidden] { display: none; }
+#usage-plan-preview {
+  width: min(70rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  border: 1px solid #bbd6d0;
+  border-radius: 14px;
+  padding: clamp(.75rem, 3vw, 1.5rem);
+  color: #183733;
+  background: #fcfefd;
+  overflow: auto;
+}
+#usage-plan-preview::backdrop { background: #102b27a0; }
+#usage-plan-preview :is(h2,h3,h4,p) { margin: .45rem 0 .65rem; }
+.plan-header,.plan-fields,.plan-tabs,.plan-footer,.plan-row-actions { display: flex; gap: .55rem; align-items: center; flex-wrap: wrap; }
+.plan-header { justify-content: space-between; position: sticky; top: -1px; z-index: 1; background: #fcfefd; }
+.plan-tabs { border-bottom: 1px solid #dce8e4; padding-bottom: .65rem; }
+.plan-notice { padding: .65rem .8rem; border-radius: .4rem; background: #e8f4ef; }
+.plan-editor { display: grid; gap: .65rem; margin: .75rem 0; }
+.plan-field { display: inline-flex; flex-direction: column; gap: .3rem; font-size: .90rem; }
+.plan-fields { padding: .42rem 0; }
+.plan-field input:not([type="checkbox"]),.plan-field select {
+  border: 1px solid #aac6bf;
+  border-radius: .28rem;
+  padding: .38rem;
+  background: white;
+  color: inherit;
+  width: 8.5rem;
+  max-width: 100%;
+  font: inherit;
+}
+.plan-field input[type="color"] { width: 3rem; padding: .1rem; }
+.plan-subcard { padding: .6rem; border: 1px solid #dce8e4; border-radius: .4rem; }
+.plan-table-wrap { max-width: 100%; overflow-x: auto; margin: .45rem 0 .75rem; }
+#usage-plan-preview table { width: 100%; border-collapse: collapse; min-width: 30rem; }
+#usage-plan-preview :is(td,th) { text-align: left; padding: .45rem; vertical-align: top; border-bottom: 1px solid #dce8e4; overflow-wrap: anywhere; }
+#usage-plan-preview th { background: #eff6f3; }
+.plan-footer { position: sticky; bottom: -1px; justify-content: flex-end; padding: .65rem 0; border-top: 1px solid #dce8e4; background: #fcfefd; }
+#usage-plan-preview button { cursor: pointer; }
+#usage-plan-preview button:disabled { cursor: default; opacity: .55; }
+
+@media (max-width: 560px) {
+  #usage-plan-preview table { display: block; min-width: 0; }
+  #usage-plan-preview thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #usage-plan-preview tbody,#usage-plan-preview tr { display: block; }
+  #usage-plan-preview tr { margin: .5rem 0; padding: .28rem; border: 1px solid #dce8e4; border-radius: .4rem; }
+  #usage-plan-preview td { display: grid; grid-template-columns: minmax(5.1rem, 32%) 1fr; gap: .3rem; border-bottom: 0; }
+  #usage-plan-preview td::before { content: attr(data-column-label); font-weight: 600; }
+}

@@ -1,5 +1,57 @@
 # TimeOnChrome — 技术设计文档
 
+## 使用管理：受控档案启用与撤回
+
+Guardian 使用单值 `USAGE_PLAN_TARGET_PROFILE_ID` 指定受控档案。只接受完整档案 ID 的精确匹配，空值、无效格式或其他档案关闭计划入口。家长路由使用已通过账号所有权校验的档案，Chrome 使用现有设备 Bearer 解析的档案。私有机器读取核对当前 Runtime 保护分配及 Guardian 所有权，并使用同一配置。Runtime 沿既有私有 404 映射回设备，保持原分配和版本复查。
+
+先指定一个档案并打开 `USAGE_PLAN_PREVIEW_ENABLED` 即可走家长预览和保存。浏览器执行和两侧机器执行开关可以保持关闭。定时周表准备只续为这一档案已初始化的计划准备本周和下周。验证发布证据和计划后再独立打开执行。将档案设置清空或撤除会关闭家长与终端入口并停止周表自动续准备，已存模板、实际周和原账继续保留。终端通过现有 404 拒绝采用及回退路径处理撤回。
+
+回环夹具继续使用原路由和可信本地注入，显式绑定其合成档案 ID。专项 `node tests/manual/usage-plan-target-profile-local.mjs` 使用两个都有计划、设备凭据及受保护机器分配的隔离档案，覆盖初始化、定时准备、正式 GET／POST、归属限制、配置缺失或为空及撤回。
+
+## 使用管理：已发布占用证据的只读接线
+
+- Guardian 与 Runtime 的已发布证据入口均由 `USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED` 启用，默认关闭。沿用授权、内部 Service Binding 和单一北京时间周范围。
+- 网页消费当前发布头、原段审计和既有整周有效更正。清单 generatedAt 绑定原始证据范围，不能冒充网页结算时间。以发布证据截止范围内已建立的来源验证覆盖；有明确完整零清单才确认零，缺来源、缺原段或更正不完整则待核。
+- 应用消费 Runtime 同一固定身份 application/all 配额读取器的非特殊桶与完整发布引用。读取仅用 SELECT。安全补记、整周准备未完成暂不采用。特殊 Chrome 已从非特殊量排除；黑名单使用已核定的休息并集，标签覆盖仍有重叠或不能守恒时待核。
+- 用量序号取两端有效修订及 Guardian 配置版本之和的两倍，再加北京时间证据自然日序号及本周已启用标记。此序号不取当前毫秒时间。周切换时自然日推进覆盖启用标记回落，逐端复核发布视图和配置版本。没有新发布的较晚绑定不延伸上一份证据的范围。任一端并发变化或无法确认周状态即拒绝；未知来源不能用无记录推零。
+- 验收入口为 `node tests/manual/usage-plan-published-evidence-local.mjs`，经本地真实路由、原生 Service Binding、D1 和合成清单。范围限计划只读投影，不引入迁移、生产配置或账本写入。若底层损坏或非标准维护未推进来源计数，缺证不确认；浏览器与 Native 的现有同版本异摘要防护拒绝替换，云端本期不主动撤销终端已采用状态。
+
+## 使用管理第四阶段：Runtime 机器身份只读授权
+
+Windows reader 调用 `GET /v2/machines/usage-plan-execution/v1?contract=usage-plan-execution-v1&localUserId=…&assignmentVersion=…` 并使用 Runtime 机器 Bearer。仅接受规定查询项。机器、账户与孩子由机器认证和当前受保护分配确定。按 Runtime 已有在线窗口及离线状态判断失联，读取前后复核本次令牌、所有权、机器和完整分配。读取期间变化返回 409 `USAGE_PLAN_SCOPE_CHANGED`。初始凭据无效返回 401；分配无效或失联返回 403；入口关闭返回 404；可信计划证据服务不可用返回 503。读取使用 `requireMachine(..., false)`。当前受保护分配可以在会话未活动时读取。读取中会话状态变化仍触发范围复核，机器或已选用户明确离线、或机器最近在线时间超出既有十分钟窗口时拒绝读取。Runtime 对执行 JSON 严格校验，按 UTF-8 字节限制在 512 KiB。
+
+Runtime 通过 `GUARDIAN_COMPUTER_USAGE` 私有能力 `POST /readMachineUsagePlanExecution` 传入 schemaVersion、accountId、childId、machineId、localUserId、assignmentVersion、bindingId，Guardian 校验所属档案、读取前后同一配置和周修订，复用执行投影。机器 bindingId 是 `machine-` 加 `applicationSharedQuotaSourceKey` 的小写十六进制 SHA-256。输入字节是紧凑 UTF-8 的 `application\nmachineId\nlocalUserId\nassignmentVersion`，分隔符是换行，末尾无换行。该来源键也用于已有同孩子来源证明，关联需由各端现有授权独立确认。机器 ID 与网页设备 ID 各用自己的范围和摘要。
+
+Runtime 与 Guardian 分别以 `USAGE_PLAN_MACHINE_EXECUTION_ENABLED` 开启，两个开关默认关闭。本地专项通过 workerd 命名服务绑定、独立 D1 和合成占用证据调用两端真实路由；证据服务的正式接线不在本期验收范围。Windows 浏览器桥保持空请求刷新，机器隔离候选从自身认证、会话和分配取得请求参数。
+
+## 使用管理第四阶段：隔离执行计划与孩子调整（2026-12-18）
+
+依据 [使用管理阶段四](USAGE_MANAGEMENT.md#adoption)，Guardian 的独立执行契约为 `usage-plan-execution-v1`。设备凭现有绑定令牌访问 `/device/usage-plan-execution/v1?contract=usage-plan-execution-v1`，需开启执行开关并显式选择正式 HTTPS 或隔离回环。读取及在线确认均只消费已保存的本周和下周计划。旧 V2 载荷、家长预览鉴权及终端确认入口沿用原设计。
+
+正式模式由 Worker 绑定 `USAGE_PLAN_EXECUTION_ENABLED=true` 与 `USAGE_PLAN_EXECUTION_TRANSPORT=https` 共同启用。请求 URL 的 origin 与 `GUARDIAN_PUBLIC_BASE_URL` 都必须是 `https://guardian-api.william-xia-cn.workers.dev`。忽略客户端 `Origin`、`Host` 转发信息和 `X-Forwarded-*`，未知模式、HTTP、其他主机或端口返回 404。`loopback` 只供隔离夹具，允许 HTTP(S) 回环地址及夹具可信注入。正式模式仅使用开启的 Guardian／Runtime 已发布证据，证据服务不可用时返回 503，局部缺证维持原待核余额语义。默认配置不启用这两种模式。
+
+设备继续凭现有 Bearer 并复核设备、孩子、账号与档案范围。正式和回环共用原 GET cursor 和 POST expected 契约。POST 在读取请求体后取占用证据，继续使用绑定、档案及周计划修订条件原子保存。验收使用 `node tests/manual/usage-plan-device-https-local.mjs`，经实际 Worker、两端命名 Service Binding 与本地 D1。正式域名只作为隔离请求 URL。
+
+输出带档案及设备绑定、基础配置版本、计划与用量修订、北京周一、十四日实际计划、七日默认模板及当日余额。执行时段为分钟左闭右开，同归类相邻段合并，整日无开放区间仅映射为 23:59 至 24:00。用量由 Guardian 内部证据服务提供单调序号，结合北京日期和计划修订生成执行用量修订。北京换日同时推进执行计划修订，使周中预排模板变更后的回退周表有对应新版本。本地 bindingId 沿设备 ID；正式同机衔接还需核验现有来源证明的绑定代际及 Runtime 分配版本。余额另带 compositeRemainingSeconds，由云端以实际复合用量扣减当日缓冲得到。confirmed 表示当日已确认，当日缺证时五项秒数均为 null。weekUsedRestSeconds 仅在当日已确认且本周截至当日的证据完整时取已确认周占用。端上用 usedRestSeconds 和 weekUsedRestSeconds 分别复核原有日、周正数超额上限，周余额归零本身不足以判断是否达到周超额上限。当日确认而有限周预算缺证时周余额为 null，仍保留日限制；唯有计划周上限本身为 null 时才表示周不限。复合保持自身模式，缓冲为零且休息日周任一余额为零时才有公共预算原因。所有字段按冻结契约取名，摘要覆盖除摘要外的递归字段名有序 JSON。
+
+孩子调整只接受指定日期的预算、插入例程或取消新增意图。Guardian 取当前绑定、已存周表和可信占用，复用云端授权与秒级预算校验。请求携带发起时的计划、用量修订和摘要。仅在绑定和版本仍一致时原子保存实际周，确认响应直接返回新载荷；不推进设备采用状态。最小验收为本地 D1 主路由的真实保存、鉴权与旧版拒绝、往返摘要、跨日换周、默认关闭与待确认占用，并导出固定前后样本供 Windows 联测。范围限周计划、独立入口及配套测试。
+
+Windows 浏览器桥沿用 V3 的认证与请求 ID，计划刷新使用独立能力 `usage-plan-execution-v1`。当前会话和绑定具备读取能力时通过健康探测协商。刷新使用 `channel: usagePlan`、`messageType: refreshUsagePlan` 与空对象载荷。Service 根据当前用户和机器分配自行取数，浏览器请求无时间、余额、孩子、令牌或地址。响应保留请求 ID，计划刷新结果只返回状态及计划、用量修订。显示回执仍须由当前 Windows 会话代理提交。Guardian 的设备令牌与 Runtime 的机器分配各自保持其有效范围，在本地验收中使用事先匹配的隔离绑定。
+
+## 使用管理第三阶段：隔离预算占用、日终与下周申请（2026-12-18）
+
+依据 [使用管理 04 至 07、阶段三](USAGE_MANAGEMENT.md#budget-validation) 和 [复合借用还原](TIME_MANAGEMENT.md#borrow-evidence)。计划路由需同时开启隔离预览及第三阶段开关。Guardian 只接受内部只读证据服务，隔离验证由夹具承担；请求体没有用量或授权输入。证据按档案、账户、北京时间自然周、清单修订、已校验事实覆盖范围、截止及有效分类修订绑定。同日缺来源、缺段、重复内容有冲突或更正版本不一致时整日标缺证。应用只采用已核实的非特殊范围。旧网页中仍属复合且已入休息桶的原段只在计划占用投影中还原。每个自然日共用一次复合缓冲，中心日周以秒校验，预览摘要与保存绑定同一份证据，重新读取时若依据变化需重做预览。
+
+日终处理限已结束的本周日期，按当日结余、周未安排空间及后续获准日的剩余上限取最小值，按已安排量分配。日终记录与周表在同一条件写批次保存，成功的零增量也记一次。缺证待处理，迟到或改类只改变当前余额。下周申请只接受隔离夹具固定的申请记录；家长审批、部分批准及拒绝与下周实际周表一并落库，模板保持独立。没有接儿童端申请入口。跨周后不补上周日终，也不再审批已过期的下周申请。隔离验证覆盖原路由、D1 回滚与并发。正式证据绑定、结算触发和终端采用另行验收。
+
+## 使用管理第二阶段：实际周计划与管理预览（2026-12-18）
+
+依据 [使用管理设计](USAGE_MANAGEMENT.md#templates) 与 [固定对照基线](../TASK_BOARD.md#usage-plan-baseline)，Guardian 增加家长隔离管理路由 `/profiles/:id/usage-plan/v1`。环境开关默认关闭，沿用家长 Bearer 鉴权和档案所有权校验。模板各自按生效日或周接替，实际周按档案与北京时间周一唯一保存。仅为已初始化的隔离档案滚动准备本周和下周，重复准备保留既有调整。
+
+家长端区分默认例程模板、默认预算模板和实际周。例程保留来源、模板条目、名称、图标、颜色、归类及权限。每天以日常补齐空档，跨午夜拆分；直接编辑重叠时整组拒绝。模板只更新受影响的未来安排，保留过去并在预览列出冲突校正。用隔离预览覆盖孩子插入、锁定、新增时段授权、每日累计及取消恢复，未知授权默认关闭。
+
+日预算分别保存复合和休息的下限、标准值、上限及调整权限，周预算只计休息。手动联动只影响当周后续日期，按调整前标准值分配并尊重上下限。阶段二仅用夹具注入确认占用，缺证的下调、范围校正和联动只预览。保存以档案、计划修订与预览摘要复核，模板及受影响周在同一 D1 批次提交。旧配置只读取学习限制、复合与休息的逐分钟差异及整日关闭兼容开放 1 分钟。终端采用、结算和用量另阶段接入。
+
 ## 当日累计休息提醒的独立保存（2026-12-16）
 
 家长主控制台复用档案配置 PUT 和 expectedVersion 校验。累计提醒仅提交 restConfig.dailyReminderEnabled、firstReminderMinutes、repeatReminderMinutes。关闭允许仅提交开关，保留原阈值；开启须提供有效的分钟数。Guardian 的提醒专用补丁保留存量的其他配置，包括原周提醒及未归一化的旧设置。现有读取与终端契约沿用已发布版本。

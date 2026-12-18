@@ -1238,6 +1238,8 @@
         <div class="page-header">
           <h2 id="rules-management-heading">访问管理</h2>
           <p id="rules-management-subtitle">管理网页与应用共用的时间配额、自主度、时间段与停用时间配置。</p>
+          <button class="tab-btn" type="button" id="usage-plan-preview-entry" hidden>周计划管理预览</button>
+          <dialog id="usage-plan-preview" aria-labelledby="usage-plan-heading"></dialog>
         </div>
         <div class="tabs" id="access-management-tabs" aria-label="访问管理功能" style="margin-bottom:16px;">
           <button class="tab-btn active" data-rules-management-tab="quota">时间配额</button>
@@ -2158,6 +2160,8 @@
 <script src="runtime-management-component/web-usage-buckets.js"></script>
 <script src="computer-usage-view.js"></script>
 <script src="runtime-management-loader.js"></script>
+<link rel="stylesheet" href="usage-plan-preview.css">
+<script defer src="usage-plan-preview.js"></script>
 <script src="access-config-domains.js"></script>
 <script type="module" src="downtime-config.js"></script>
 <script>
@@ -2769,6 +2773,7 @@ function syncRulesManagementTabs() {
 }
 
 function renderRulesManagementPage() {
+  void window.refreshUsagePlanPreviewEntry?.();
   syncRulesManagementTabs();
   const siteMode = cloudRulesManagementActiveTab === 'site-management';
   document.getElementById('access-management-tabs').hidden = siteMode;
@@ -10509,6 +10514,10 @@ async function saveConfig() {
 
 // ── API helper ────────────────────────────────────────────────
 async function api(path, method='GET', body=null, conditionalHeaders=null) {
+  const localPlan = /^\/profiles\/[^/]+\/usage-plan\/v1(?:\?|$)/.test(path)
+    && ['127.0.0.1','localhost','[::1]'].includes(location.hostname)
+    && new URLSearchParams(location.search).get('usagePlanPreview') === '1';
+  const base = localPlan ? location.origin : API_BASE;
   const generation = accountSessionGeneration;
   const sentToken = accountToken;
   const protectedRequest = !['/auth/login','/auth/register','/auth/refresh','/auth/logout'].includes(path);
@@ -10530,9 +10539,9 @@ async function api(path, method='GET', body=null, conditionalHeaders=null) {
     return opts;
   };
 
-  let r = await fetch(API_BASE + path, makeOptions());
+  let r = await fetch(base + path, makeOptions());
   assertCurrent();
-  if (r.status === 401 && protectedRequest) {
+  if (r.status === 401 && protectedRequest && !localPlan) {
     const refreshed = accountToken !== sentToken || await refreshAccountTokenForPage();
     assertCurrent();
     if (refreshed) {
@@ -10545,12 +10554,13 @@ async function api(path, method='GET', body=null, conditionalHeaders=null) {
   if (r.status === 401 && protectedRequest && responseToken !== accountToken) {
     throw Object.assign(new Error('登录会话已变化'), {code:'ACCOUNT_SESSION_CHANGED'});
   }
-  if (r.status === 401 && protectedRequest) clearAccountSession('登录已失效，请重新登录。');
+  if (r.status === 401 && protectedRequest && !localPlan) clearAccountSession('登录已失效，请重新登录。');
   if (!r.ok) {
     const error = new Error(data.message || data.error?.message || (typeof data.error==='string'?data.error:null) || `HTTP ${r.status}`);
     error.status = r.status;
     const code=data.code||data.error?.code;
     error.code = typeof code==='string'&&/^[A-Z][A-Z0-9_]{1,95}$/.test(code)?code:null;
+    if (localPlan) error.planDetails = data;
     error.currentVersion = data.currentVersion;
     error.updatedAt = data.updated_at;
     throw error;

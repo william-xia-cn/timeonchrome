@@ -1,0 +1,153 @@
+import { requireMachine, machineTokenHash } from './auth';
+import { applicationSharedQuotaSourceKey } from './applicationSharedQuota';
+import { sha256Hex } from './crypto';
+import { HttpError, errorResponse, jsonResponse, methodNotAllowed } from './http';
+import { isRecord } from './validation';
+
+export const MACHINE_USAGE_PLAN_ROUTE='/v2/machines/usage-plan-execution/v1';
+const CONTRACT='usage-plan-execution-v1';
+const ONLINE_MS=600_000; // 与机器列表的 online 窗口一致。
+const MAX_RESPONSE=512*1024;
+const keys=['contract','localUserId','assignmentVersion'];
+type MachinePlanEnv=Env & {USAGE_PLAN_MACHINE_EXECUTION_ENABLED?:string};
+type Grant={
+  child_id:string; assignment_version:number; local_user_id:string; machine_id:string; account_id:string;
+  protected:number; assignment_source:string; effective_at_ms:number; created_at_ms:number;
+  machine_policy:string; user_policy:string; desired_policy_version:number; session_active:number; last_seen_at_ms:number;
+};
+
+function exact(value:unknown, keys:string[]):value is Record<string,unknown> {
+  return isRecord(value) && Object.keys(value).length===keys.length && keys.every(key=>Object.hasOwn(value,key));
+}
+function version(value:unknown,min=0,max=Number.MAX_SAFE_INTEGER):value is number {
+  return typeof value==='number' && Number.isSafeInteger(value) && value>=min && value<=max;
+}
+const limit=(value:unknown,max=Number.MAX_SAFE_INTEGER)=>value===null||version(value,0,max);
+function intervals(value:unknown) {
+  if(!Array.isArray(value)||!value.length||value.length>720) return false;
+  let previous=-1;
+  for(const span of value) {
+    if(!Array.isArray(span)||span.length!==2||!version(span[0],0,1439)||!version(span[1],1,1440)||
+      span[0]<=previous||span[0]>=span[1]) return false;
+    previous=span[1];
+  }
+  return true;
+}
+
+async function readProjectedPlan(response:Response,childId:string,bindingId:string,now:number) {
+  const reader=response.body?.getReader();
+  if(!reader) throw Error('empty plan');
+  let length=0;
+  const parts:Uint8Array[]=[];
+  try {
+    for (;;) {
+      const {done,value}=await reader.read();
+      if(done) break;
+      length+=value.byteLength;
+      if(length>MAX_RESPONSE) {await reader.cancel();throw Error('oversize plan');}
+      parts.push(value);
+    }
+  } finally {reader.releaseLock();}
+  const bytes=new Uint8Array(length);
+  let start=0;
+  for(const part of parts) {bytes.set(part,start);start+=part.byteLength;}
+  const value:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+  if (!exact(value,['schemaVersion','childId','bindingId','policyVersion','revision','usageRevision',
+    'digest','weekStart','days','fallback','balance']) || value.schemaVersion!==1 || value.childId!==childId ||
+    value.bindingId!==bindingId || !version(value.policyVersion,1) || !version(value.revision,1) ||
+    !version(value.usageRevision) || typeof value.digest!=='string' || !/^[a-f0-9]{64}$/.test(value.digest))
+    throw Error('plan scope');
+  const beijing=new Date(now+8*3600000), index=(beijing.getUTCDay()+6)%7;
+  const monday=new Date(Date.UTC(beijing.getUTCFullYear(),beijing.getUTCMonth(),beijing.getUTCDate()-index))
+    .toISOString().slice(0,10);
+  if(value.weekStart!==monday||!Array.isArray(value.days)||value.days.length!==14||
+    !Array.isArray(value.fallback)||value.fallback.length!==7) throw Error('plan week');
+  for(const day of [...value.days,...value.fallback]){
+    if(!exact(day,['composite','rest','compositeSeconds','restSeconds','weekRestSeconds'])||
+      !intervals(day.composite)||!intervals(day.rest)||!limit(day.compositeSeconds,86400)||
+      !limit(day.restSeconds,86400)||!limit(day.weekRestSeconds,7*86400)) throw Error('plan day');
+  }
+  const balance=value.balance;
+  const amounts=['compositeRemainingSeconds','dayRemainingSeconds','weekRemainingSeconds','usedRestSeconds','weekUsedRestSeconds'];
+  if(!exact(balance,['date','confirmed',...amounts])||balance.date!==beijing.toISOString().slice(0,10) ||
+    typeof balance.confirmed!=='boolean'||amounts.some(key=>!limit(balance[key]))||
+    (!balance.confirmed&&amounts.some(key=>balance[key]!==null))) throw Error('plan balance');
+  if(balance.confirmed) {
+    const {restSeconds,weekRestSeconds,compositeSeconds}=value.days[index];
+    const {usedRestSeconds,weekUsedRestSeconds,dayRemainingSeconds,weekRemainingSeconds,compositeRemainingSeconds}=balance;
+    if(!version(usedRestSeconds)||
+      dayRemainingSeconds!==(restSeconds===null?null:Math.max(0,restSeconds-usedRestSeconds))||
+      (compositeSeconds===null?compositeRemainingSeconds!==null:!version(compositeRemainingSeconds,0,compositeSeconds))||
+      (weekUsedRestSeconds!==null&&!version(weekUsedRestSeconds,usedRestSeconds))||
+      weekRemainingSeconds!==(weekRestSeconds===null||weekUsedRestSeconds===null?null:Math.max(0,weekRestSeconds-weekUsedRestSeconds)))
+      throw Error('plan balance mismatch');
+  }
+  const {digest,...signed}=value;
+  const canonical=JSON.stringify(signed,(_,item:unknown)=>isRecord(item)?
+    Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])):item);
+  if(await sha256Hex(canonical)!==digest) throw Error('plan digest');
+  return value;
+}
+
+function online(grant:Grant,at:number) {
+  return grant.machine_policy!=='offline' && grant.user_policy!=='offline' &&
+    version(grant.last_seen_at_ms,0,at) && at-grant.last_seen_at_ms<=ONLINE_MS;
+}
+function sameGrant(before:Grant,after:Grant) {
+  const {last_seen_at_ms:_lastSeen,...left}=before;
+  const {last_seen_at_ms:_currentSeen,...right}=after;
+  return Object.keys(left).every(key=>left[key as keyof typeof left]===right[key as keyof typeof right]);
+}
+const scopeChanged=()=>new HttpError(409,'USAGE_PLAN_SCOPE_CHANGED','机器或当前受保护分配已变化。');
+
+export async function routeMachineUsagePlan(request:Request,env:MachinePlanEnv,now:number):Promise<Response> {
+  if(env.USAGE_PLAN_MACHINE_EXECUTION_ENABLED!=='true')
+    return errorResponse(404,'USAGE_PLAN_EXECUTION_DISABLED','机器使用计划读取尚未启用。');
+  if(request.method!=='GET') return methodNotAllowed('GET');
+  const started=performance.now();
+  const currentTime=()=>now+Math.max(0,Math.floor(performance.now()-started));
+  const machine=await requireMachine(request,env.RUNTIME_DB,now,false);
+  const search=new URL(request.url).searchParams;
+  const localUserId=search.get('localUserId')??'', generation=search.get('assignmentVersion')??'';
+  const assignmentVersion=Number(generation);
+  if([...search.keys()].length!==keys.length || keys.some(key=>search.getAll(key).length!==1) ||
+    search.get('contract')!==CONTRACT || !/^[A-Za-z0-9_-]{32,128}$/.test(localUserId) ||
+    !/^[1-9]\d*$/.test(generation) || !version(assignmentVersion,1))
+    throw new HttpError(400,'USAGE_PLAN_INVALID_QUERY','机器计划请求范围无效。');
+
+  const tokenHash=await machineTokenHash(request);
+  // 同一次读中重新绑定本次令牌、机器所有权和当前分配，无须刷新活动状态。
+  const readGrant=(at:number)=>env.RUNTIME_DB.prepare(`SELECT a.child_id,a.assignment_version,a.local_user_id,a.machine_id,
+    m.account_id,a.protected,a.assignment_source,a.effective_at_ms,a.created_at_ms,m.policy_state AS machine_policy,
+    u.policy_state AS user_policy,m.desired_policy_version,u.session_active,m.last_seen_at_ms
+    FROM runtime_machines_v2 m JOIN runtime_user_assignments_v2 a ON a.machine_id=m.id
+    JOIN runtime_machine_users_v2 u ON u.machine_id=a.machine_id AND u.local_user_id=a.local_user_id
+    WHERE m.id=?1 AND m.account_id=?2 AND m.token_hash=?3 AND m.revoked_at_ms IS NULL
+    AND a.local_user_id=?4 AND a.assignment_version=?5 AND a.effective_at_ms<=?6 AND a.protected=1 AND a.child_id IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM runtime_user_assignments_v2 newer
+      WHERE newer.machine_id=a.machine_id AND newer.local_user_id=a.local_user_id AND newer.assignment_version>a.assignment_version)`)
+    .bind(machine.machineId,machine.accountId,tokenHash,localUserId,assignmentVersion,at).first<Grant>();
+  const before=await readGrant(now);
+  if(!before) throw new HttpError(403,'SHARED_ACCESS_ASSIGNMENT_UNAVAILABLE','当前用户没有有效孩子分配。');
+  if(!online(before,now)) throw new HttpError(403,'USAGE_PLAN_MACHINE_OFFLINE','机器或本机会话已失联。');
+  const bindingId='machine-'+await applicationSharedQuotaSourceKey(machine.machineId,localUserId,assignmentVersion);
+  const capability=env.GUARDIAN_COMPUTER_USAGE;
+  if(!capability) throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');
+  let plan:Record<string,unknown>|undefined,capabilityStatus=0;
+  try {
+    const response=await capability.fetch(new Request('https://guardian-capability/readMachineUsagePlanExecution',{
+      method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(5000),
+      body:JSON.stringify({schemaVersion:1,accountId:machine.accountId,childId:before.child_id,machineId:machine.machineId,
+        localUserId,assignmentVersion,bindingId}),
+    }));
+    capabilityStatus=response.status;
+    if(response.ok) plan=await readProjectedPlan(response,before.child_id,bindingId,currentTime());
+    else await response.body?.cancel();
+  } catch { /* 已读结果仍须通过最终的机器和分配复核。 */ }
+  const after=await readGrant(currentTime());
+  if(!after || !online(after,currentTime()) || !sameGrant(before,after)) throw scopeChanged();
+  if(capabilityStatus===403||capabilityStatus===409) throw scopeChanged();
+  if(capabilityStatus===404) return errorResponse(404,'USAGE_PLAN_EXECUTION_DISABLED','计划读取能力尚未启用。');
+  if(!plan) throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');
+  return jsonResponse(plan,{headers:{'cache-control':'no-store'}});
+}

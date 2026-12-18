@@ -1,0 +1,144 @@
+import { addDays, dateMs, amountSeconds } from './usagePlanCalendar.mjs';
+
+const HASH = /^[a-f0-9]{64}$/;
+const KEY = /^[a-zA-Z0-9:_-]{1,128}$/;
+const CATEGORIES = ['study','composite','unclassified','rest','blocked','other'];
+const BUCKETS = ['study','composite','unclassified','rest','other'];
+const composite = kind => kind === 'composite' || kind === 'unclassified';
+export const validSeconds = n => Number.isSafeInteger(n) && n >= 0;
+
+export async function canonicalHash(value) {
+  const json = JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key,item[key]])) : item);
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(json)))]
+    .map(n => n.toString(16).padStart(2,'0')).join('');
+}
+const sourceKey = ({kind,source}) => kind + ':' + source;
+const validSource = source => source && ['web','application'].includes(source.kind) &&
+  KEY.test(source.source ?? '') && KEY.test(source.manifestId ?? '') && validSeconds(source.revision) && source.revision > 0 &&
+  HASH.test(source.rawHash ?? '') && validSeconds(source.factCount) && HASH.test(source.projectionHash ?? '') &&
+  validSeconds(source.evidenceCutoffMs);
+const sourceIdentity = value => [value.kind,value.source,value.manifestId,value.revision,value.rawHash,
+  value.factCount,value.projectionHash,value.evidenceCutoffMs];
+
+export const unavailable = () => ({complete:false,days:{},fingerprint:null});
+const invalidDay = code => ({status:'unconfirmed',code});
+
+async function summarizeDay(day, scope, basis, now) {
+  if (!day || day.coverageComplete !== true || !Array.isArray(day.expected) || !Array.isArray(day.manifests) ||
+    day.expected.length > 128 || day.manifests.length > 256) return invalidDay('SOURCE_COVERAGE_UNKNOWN');
+  const start = dateMs(day.date)-8*3600000, end = start+86400000;
+  const expected = new Map();
+  let applicationSources=0;
+  for (const source of day.expected) {
+    const key = sourceKey(source ?? {});
+    if (!validSource(source) || expected.has(key) || source.evidenceCutoffMs < start ||
+      source.evidenceCutoffMs > now) return invalidDay('SOURCE_SCOPE_MISMATCH');
+    if(source.kind==='application' && ++applicationSources>1) return invalidDay('APPLICATION_UNION_AMBIGUOUS');
+    expected.set(key,source);
+  }
+  const emptyKinds=day.emptyKinds??[];
+  if(!Array.isArray(emptyKinds) || new Set(emptyKinds).size!==emptyKinds.length ||
+    emptyKinds.some(kind=>!['web','application'].includes(kind))) return invalidDay('SOURCE_COVERAGE_UNKNOWN');
+  for(const kind of ['web','application']) {
+    const sources=[...expected.values()].some(source=>source.kind===kind);
+    if(sources===emptyKinds.includes(kind)) return invalidDay('SOURCE_COVERAGE_UNKNOWN');
+  }
+  const seen = new Map();
+  let actualCompositeSeconds=0, actualRestSeconds=0, legacyBorrowSeconds=0;
+  for (const manifest of day.manifests) {
+    const key = sourceKey(manifest ?? {});
+    if (!validSource(manifest) || !expected.has(key) ||
+      JSON.stringify(sourceIdentity(expected.get(key))) !== JSON.stringify(sourceIdentity(manifest)) ||
+      manifest.accountId !== scope.accountId || manifest.profileId !== scope.profileId || manifest.date !== day.date ||
+      manifest.effectiveRevision !== basis || manifest.published !== true || manifest.originalVerified !== true ||
+      manifest.complete !== true || !Array.isArray(manifest.rows) ||
+      (manifest.kind==='web' && manifest.rows.length !== manifest.factCount) ||
+      (manifest.kind==='application' && manifest.nonSpecialUnion !== true) ||
+      manifest.rows.length > 20000) return invalidDay('PUBLISHED_BASIS_MISMATCH');
+    // 此哈希保护只读证据服务返回的投影。原发布原段的对账由服务证明。
+    const rows = [...manifest.rows].sort((a,b) => String(a?.id).localeCompare(String(b?.id)));
+    const projection = await canonicalHash({effectiveRevision:basis,rows});
+    if (manifest.projectionHash !== projection) return invalidDay('FACT_PROJECTION_MISMATCH');
+    const duplicate=seen.has(key);
+    seen.set(key,sourceIdentity(manifest));
+    const ids = new Set();
+    for (const row of rows) {
+      if (!row || !KEY.test(row.id ?? '') || ids.has(row.id) || !validSeconds(row.seconds) || row.seconds > 86400*(manifest.kind==='application'?128:1) ||
+        !validSeconds(row.endMs) || row.endMs < start || row.endMs > Math.min(end,manifest.evidenceCutoffMs) ||
+        !CATEGORIES.includes(row.category) || !CATEGORIES.includes(row.originalCategory) ||
+        !BUCKETS.includes(row.quotaBucket) || typeof row.duplicateWeb !== 'boolean' ||
+        row.duplicateWeb && (manifest.kind !== 'application' || manifest.webOverlapVerified !== true))
+        return invalidDay('FACT_SCOPE_MISMATCH');
+      ids.add(row.id);
+      if (duplicate || row.duplicateWeb) continue;
+      if (composite(row.category)) {
+        actualCompositeSeconds += row.seconds;
+        if (manifest.kind === 'web' && row.quotaBucket === 'rest' && composite(row.originalCategory))
+          legacyBorrowSeconds += row.seconds;
+      } else if (row.category === 'rest' || row.category === 'blocked') actualRestSeconds += row.seconds;
+    }
+  }
+  if (seen.size !== expected.size) return invalidDay('SOURCE_MISSING');
+  return { status:'confirmed',actualCompositeSeconds,actualRestSeconds,legacyBorrowSeconds,
+    basis:await canonicalHash({basis,sources:[...seen].sort(([a],[b])=>a.localeCompare(b))}) };
+}
+
+/** 内部服务固定到当前档案授权。缺证只给出状态，不向占用投影写零。 */
+export async function normalizeUsageEvidence(input, scope, now) {
+  const {accountId,profileId,weekStart,through}=scope;
+  if (!input || input.accountId !== accountId || input.profileId !== profileId ||
+    input.weekStart !== weekStart || input.through !== through ||
+    !KEY.test(input.effectiveRevision ?? '') || !Array.isArray(input.days) || input.days.length > 7) return unavailable();
+  const days = new Map();
+  const results = {};
+  for (const day of input.days) {
+    if (typeof day?.date !== 'string' || day.date < weekStart || day.date > through || days.has(day.date))
+      return unavailable();
+    days.set(day.date,day);
+  }
+  for (let i=0;i<7;i++) {
+    const date=addDays(weekStart,i);
+    if (date > through) break;
+    results[date]=await summarizeDay(days.get(date),scope,input.effectiveRevision,now);
+  }
+  if (Object.keys(results).length < days.size) return unavailable();
+  return {complete:Object.values(results).every(row=>row.status==='confirmed'),days:results,
+    fingerprint:await canonicalHash({weekStart,through,effectiveRevision:input.effectiveRevision,days:results})};
+}
+
+export function occupancy(day, usage) {
+  if (usage?.status !== 'confirmed') return null;
+  const borrowedSeconds=Math.max(0,usage.actualCompositeSeconds-amountSeconds(day.budgets.composite.standard));
+  const restSeconds=usage.actualRestSeconds+borrowedSeconds;
+  return {actualCompositeSeconds:usage.actualCompositeSeconds,actualRestSeconds:usage.actualRestSeconds,
+    legacyBorrowSeconds:usage.legacyBorrowSeconds,borrowedSeconds,restSeconds,
+    dailyRemainingSeconds:day.budgets.rest.standard===null
+      ? null : Math.max(0,amountSeconds(day.budgets.rest.standard)-restSeconds)};
+}
+
+export function budgetOverview(week, evidence, today) {
+  const days={};
+  let used=0;
+  let complete=true;
+  for (const day of week.days) {
+    if(day.date>today) {days[day.date]={status:'future'};continue;}
+    const effective=occupancy(day,evidence?.days?.[day.date]);
+    const source=evidence?.days?.[day.date];
+    if(!effective) {
+      days[day.date]={status:'unconfirmed',code:source?.code ?? 'SOURCE_COVERAGE_UNKNOWN'};
+      complete=false;
+    } else {
+      days[day.date]={status:'confirmed',...effective};
+      used+=effective.restSeconds;
+    }
+  }
+  if(today<week.weekStart) return {status:'future',days,weekUsedSeconds:null,weekRemainingSeconds:null,weekUnlimited:week.weekRest===null,todayAvailableSeconds:null};
+  const remaining=complete?Math.max(0,amountSeconds(week.weekRest)-used):null;
+  const active=days[today];
+  const dailyRest=active?.status==='confirmed' ? active.dailyRemainingSeconds ?? Infinity : null;
+  const effective=dailyRest!==null&&remaining!==null ? Math.min(dailyRest,remaining) : null;
+  return {status:complete?'confirmed':'unconfirmed',days,weekUsedSeconds:complete?used:null,
+    weekRemainingSeconds:Number.isFinite(remaining)?remaining:null,weekUnlimited:week.weekRest===null,
+    todayAvailableSeconds:Number.isFinite(effective)?effective:null};
+}
