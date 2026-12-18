@@ -3,7 +3,7 @@ import * as sourceStatisticsContract from '../core/shared-contracts/1.58.0/sourc
 import { readSharedAccessPolicyContext } from './shared-access-policy-reader.js';
 import { readCloudSourceStatistics } from './cloud-sync.js';
 import { readApplicationStatisticsSourceProof } from './shared-web-reusable-binding.js';
-import { budgetedLocalSet } from './storage-budget.js';
+import { runStorageMutation } from './storage-budget.js';
 
 export const SOURCE_STATISTICS_SHADOW_KEY = 'source_statistics_shadow_v1';
 export const SOURCE_STATISTICS_SHADOW_CACHE_KEY = 'source_statistics_shadow_cache_v1';
@@ -118,7 +118,10 @@ const status = selected => ({ origin: selected.origin, missing: !selected.snapsh
 
 export function createSourceStatisticsShadow({ readContext = readSharedAccessPolicyContext,
   readSourceProof = readApplicationStatisticsSourceProof, cloudRead = readCloudSourceStatistics,
-  storage = chrome.storage.local, write = budgetedLocalSet, isEnabled = () => false, now = Date.now } = {}) {
+  write = (items, guard) => runStorageMutation(async store => {
+    if (await guard()) await store.set(items, { allowMaintenance: false });
+  }, { priority: 'derived', source: 'source_statistics_shadow' }),
+  isEnabled = () => false, now = Date.now } = {}) {
   let active = true, generation = 0, busy = false, controller = null, lastRunAt = 0;
   async function cloudContext() {
     const context = await readContext();
@@ -127,25 +130,47 @@ export function createSourceStatisticsShadow({ readContext = readSharedAccessPol
     }
     return context;
   }
-  async function readCloud(context, range, source, signal, details = false) {
-    const sourceProof = details && source === 'application'
-      ? await Promise.resolve().then(() => readSourceProof(context)).catch(() => null) : null;
-    const unavailable = { snapshot: null, origin: 'unavailable', errorCode: 'source_statistics_' + source + '_unavailable' };
-    if (signal.aborted) return unavailable;
+  async function readCloud(context, range, source, signal, sourceProof = null) {
+    const details = sourceProof !== null;
+    const unavailable = (stage, diagnostic) => ({ snapshot: null, origin: 'unavailable',
+      errorCode: 'source_statistics_' + source + '_unavailable',
+      diagnostic: { ...(diagnostic || { source, details, hasProof: !!sourceProof }), stage } });
+    if (signal.aborted) return unavailable('cancelled');
     const response = await Promise.resolve().then(() => cloudRead({ deviceToken: context.deviceToken,
       apiBase: context.apiBase, childId: context.childId, signal }, { schemaVersion: 2, source,
       fromDate: range.fromDate, toDate: range.toDate, scope: 'all',
       ...(details && source === 'application' ? { includeSources: true, ...(sourceProof ? { sourceProof } : {}) } : {}) })).catch(() => null);
-    if (!response?.ok || !validSnapshot(response.snapshot, expected(source, context.childId, range), now())
-      || now() - response.snapshot.readAtMs > 120_000 || signal.aborted) return unavailable;
-    return { snapshot: response.snapshot, origin: 'cloud', errorCode: null,
-      applicationSources: validApplicationSources(response.applicationSources, context, range, now()) };
+    const diagnostic = response?.diagnostic;
+    if (signal.aborted) return unavailable('cancelled', diagnostic);
+    if (!response?.ok) return unavailable(diagnostic?.stage || 'transport', diagnostic);
+    if (!response.snapshot || !Number.isSafeInteger(response.snapshot.readAtMs)) return unavailable('format', diagnostic);
+    const at = now();
+    if (response.snapshot.readAtMs > at + 300_000 || at - response.snapshot.readAtMs > 120_000) {
+      return unavailable('stale', diagnostic);
+    }
+    if (!validSnapshot(response.snapshot, expected(source, context.childId, range), at)) return unavailable('format', diagnostic);
+    const applicationSources = validApplicationSources(response.applicationSources, context, range, at);
+    return { snapshot: response.snapshot, origin: 'cloud', errorCode: null, applicationSources,
+      diagnostic: { ...(diagnostic || { source, details, hasProof: !!sourceProof }), stage: details && !applicationSources
+        ? response.applicationSources != null || diagnostic?.stage === 'details_invalid' ? 'details_invalid' : 'details_missing'
+        : 'accepted' } };
   }
-  function readBoth(context, range, signal, details = false) {
-    return Promise.all([readCloud(context, range, 'web', signal), readCloud(context, range, 'application', signal, details)]);
+  function readBoth(context, range, signal) {
+    return Promise.all([readCloud(context, range, 'web', signal), readCloud(context, range, 'application', signal)]);
   }
-  async function writeBestEffort(key, value) {
-    try { await write({ [key]: value }, { priority: 'derived', source: 'source_statistics_shadow' }); } catch (_) {}
+  async function writeBestEffort(values, guard) {
+    try { await write(values, guard); } catch (_) {}
+  }
+  const sameFacts = (first, second) => !!first && !!second && first.days.every((day, index) => {
+    const other = second.days[index];
+    return day.date === other.date && day.complete === other.complete && day.settledThroughMs === other.settledThroughMs
+      && ['study', 'composite', 'rest'].every(bucket => day.bucketsSeconds[bucket] === other.bucketsSeconds[bucket])
+      && day.reasonCodes.length === other.reasonCodes.length && day.reasonCodes.every(code => other.reasonCodes.includes(code));
+  });
+  async function current(epoch, signal, context, range) {
+    const latest = await cloudContext().catch(() => null);
+    return epoch === generation && !signal.aborted && isEnabled() && range.toDate === dayAt(now())
+      && latest?.childId === context.childId && latest.scopeHash === context.scopeHash && latest.apiBase === context.apiBase;
   }
   async function refresh({ force = false } = {}) {
     if (!active || !isEnabled() || busy || !force && now() - lastRunAt < REFRESH_INTERVAL_MINUTES * 60_000) {
@@ -157,25 +182,44 @@ export function createSourceStatisticsShadow({ readContext = readSharedAccessPol
     const signal = controller.signal;
     try {
       const range = sourceStatisticsWeekRange(now()), context = await cloudContext();
-      const [web, application] = await readBoth(context, range, signal, true);
-      const latest = await cloudContext();
-      if (epoch !== generation || signal.aborted || latest.childId !== context.childId
-        || latest.scopeHash !== context.scopeHash || latest.apiBase !== context.apiBase) {
+      const [web, application] = await readBoth(context, range, signal);
+      const isCurrent = () => current(epoch, signal, context, range);
+      if (!await isCurrent() || epoch !== generation || signal.aborted) {
         return { ok: false, errorCode: 'source_statistics_context_changed' };
       }
-      if (epoch !== generation || signal.aborted) return { ok: false, errorCode: 'source_statistics_context_changed' };
       const report = { schemaVersion: 2, scopeHash: context.scopeHash,
         status: web.snapshot && application.snapshot ? 'available' : 'incomplete',
         fromDate: range.fromDate, toDate: range.toDate, readAtMs: now(),
-        nativeAttempt: application.nativeAttempt, source: { web: status(web), application: status(application) },
+        cloudAttempts: [web.diagnostic, application.diagnostic], source: { web: status(web), application: status(application) },
         webErrorCode: web.errorCode, applicationErrorCode: application.errorCode };
-      await writeBestEffort(SOURCE_STATISTICS_SHADOW_CACHE_KEY, { schemaVersion: 2, childId: context.childId,
+      const cache = { schemaVersion: 2, childId: context.childId,
         scopeHash: context.scopeHash, fromDate: range.fromDate, toDate: range.toDate,
-        web: web.snapshot, webSources: web.webSources, application: application.snapshot, applicationSources: application.applicationSources || null,
-        webOrigin: web.origin, applicationOrigin: application.origin });
-      if (epoch !== generation || signal.aborted) return { ok: false, errorCode: 'source_statistics_context_changed' };
-      await writeBestEffort(SOURCE_STATISTICS_SHADOW_KEY, report);
-      return { ok: true, report };
+        web: web.snapshot, application: application.snapshot, applicationSources: null,
+        webOrigin: web.origin, applicationOrigin: application.origin };
+      await writeBestEffort({ [SOURCE_STATISTICS_SHADOW_CACHE_KEY]: cache, [SOURCE_STATISTICS_SHADOW_KEY]: report }, isCurrent);
+      if (!application.snapshot) return { ok: true, report };
+      const sourceProof = await Promise.resolve().then(() => readSourceProof(context)).catch(() => null);
+      if (!await isCurrent() || epoch !== generation || signal.aborted) {
+        return { ok: false, errorCode: 'source_statistics_context_changed' };
+      }
+      if (!sourceProof) return { ok: true, report };
+      const details = await readCloud(context, range, 'application', signal, sourceProof);
+      const currentProof = details.applicationSources && !signal.aborted
+        ? await Promise.resolve().then(() => readSourceProof(context)).catch(() => null) : null;
+      if (!await isCurrent() || epoch !== generation || signal.aborted) {
+        return { ok: false, errorCode: 'source_statistics_context_changed' };
+      }
+      const proofCurrent = !!currentProof && currentProof.signature === sourceProof.signature;
+      const matches = sameFacts(application.snapshot, details.snapshot);
+      const detailStage = details.applicationSources
+        ? !proofCurrent ? 'details_revoked' : !matches ? 'details_unpaired' : details.diagnostic.stage
+        : details.diagnostic.stage;
+      const finalReport = { ...report, readAtMs: now(), cloudAttempts: [...report.cloudAttempts,
+        { ...details.diagnostic, stage: detailStage }] };
+      await writeBestEffort({ [SOURCE_STATISTICS_SHADOW_CACHE_KEY]: { ...cache,
+        applicationSources: proofCurrent && matches ? details.applicationSources : null },
+      [SOURCE_STATISTICS_SHADOW_KEY]: finalReport }, isCurrent);
+      return { ok: true, report: finalReport };
     } catch (_) { return { ok: false, errorCode: 'source_statistics_unavailable' }; }
     finally { if (epoch === generation) { busy = false; controller = null; } }
   }

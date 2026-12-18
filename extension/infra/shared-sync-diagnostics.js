@@ -61,6 +61,25 @@ const statisticsReasons = new Set(['WEB_LOCAL_DAY_INCOMPLETE', 'WEB_QUOTA_READ_I
   'WEB_SOURCE_UNAVAILABLE', 'WEB_SOURCE_PARTIAL', 'APPLICATION_SOURCE_UNAVAILABLE', 'APPLICATION_SOURCE_PARTIAL']);
 const statisticsReasonCodes = value => Array.isArray(value)
   ? value.slice(0, 16).map(code => statisticsReasons.has(code) ? code : 'UNKNOWN_REASON') : null;
+const cloudStages = new Set(['accepted', 'timeout', 'cancelled', 'http', 'transport', 'size', 'format', 'scope', 'stale',
+  'details_missing', 'details_invalid', 'details_unpaired', 'details_revoked']);
+const cloudPublicCodes = new Set(['CHILD_NOT_FOUND', 'SOURCE_STATISTICS_INVALID', 'SOURCE_STATISTICS_CONTEXT_CHANGED',
+  'SOURCE_STATISTICS_UNAVAILABLE', 'SOURCE_STATISTICS_RESPONSE_LIMIT', 'APPLICATION_SOURCE_UNAVAILABLE',
+  'APPLICATION_SCOPE_UNAVAILABLE', 'APPLICATION_DATABASE_MEMORY_LIMIT', 'APPLICATION_SCHEMA_UNAVAILABLE',
+  'APPLICATION_ACCOUNT_CHILD_SCOPE_MISMATCH',
+  'APPLICATION_STATISTICS_SOURCE_LIMIT', 'APPLICATION_STATISTICS_ROW_LIMIT', 'APPLICATION_STATISTICS_DURATION_OVERFLOW',
+  'APPLICATION_STATISTICS_CHUNKS_MISSING', 'APPLICATION_STATISTICS_HASH_MISMATCH', 'APPLICATION_STATISTICS_INVALID_PUBLICATION',
+  'APPLICATION_STATISTICS_NOT_AVAILABLE', 'APPLICATION_STATISTICS_UNAVAILABLE', 'APPLICATION_STATISTICS_INCOMPLETE',
+  'APPLICATION_STATISTICS_SOURCE_UNAVAILABLE', 'APPLICATION_QUOTA_USAGE_INCOMPLETE']);
+function projectCloudAttempt(attempt) {
+  if (!['web', 'application'].includes(attempt?.source) || !cloudStages.has(attempt.stage)) return null;
+  return { source: attempt.source, details: boolean(attempt.details), hasProof: boolean(attempt.hasProof),
+    requestId: typeof attempt.requestId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(attempt.requestId) ? attempt.requestId : null,
+    elapsedMs: integer(attempt.elapsedMs), stage: attempt.stage,
+    httpStatus: integer(attempt.httpStatus) && attempt.httpStatus >= 100 && attempt.httpStatus <= 599 ? attempt.httpStatus : null,
+    publicCode: cloudPublicCodes.has(attempt.publicCode) ? attempt.publicCode : null };
+}
 
 function projectApplicationSources(value, context, fromDate, toDate, now) {
   const unknown = { available: false, local: null, other: null, otherState: 'unknown' };
@@ -150,6 +169,9 @@ export function projectSharedV2Observation(stored, context, policyResult, debugg
   }
   const record = stored.shared_access_policy_lkg_v2, policy = policyResult?.ok ? policyResult.policy : null;
   const attemptReport = stored.source_statistics_shadow_v1, attempt = attemptReport?.nativeAttempt;
+  const cloudAttempts = report?.scopeHash === context?.scopeHash && integer(report?.readAtMs) !== null
+    && report.readAtMs <= now && now - report.readAtMs <= 8 * 86400000 && Array.isArray(report.cloudAttempts)
+    ? report.cloudAttempts.slice(0, 3).map(projectCloudAttempt).filter(Boolean) : [];
   const attemptScoped = !!context?.scopeHash && attemptReport?.scopeHash === context.scopeHash
     && attemptReport.fromDate === monday && attemptReport.toDate === today
     && integer(attemptReport.readAtMs) !== null && attemptReport.readAtMs <= now
@@ -164,7 +186,7 @@ export function projectSharedV2Observation(stored, context, policyResult, debugg
     && ['schemaVersion', 'revision', 'effectiveAtMs', 'stage'].every(key => record.policy?.[key] === policy[key])
     && /^[a-f0-9]{64}$/.test(record.policyHash || '');
   return { debuggerGranted: boolean(debuggerGranted),
-    scopeCurrent, nativePeerSameChild: identityConfirmation?.confirmed === true && nativeState.connected === true
+    scopeCurrent, cloudAttempts, nativePeerSameChild: identityConfirmation?.confirmed === true && nativeState.connected === true
       && integer(nativeState.connectionGeneration) !== null
       && identityConfirmation.connectionGeneration === nativeState.connectionGeneration
       && integer(identityConfirmation.expiresAtMs) !== null && identityConfirmation.expiresAtMs > now ? true : null,
@@ -180,7 +202,7 @@ export function projectSharedV2Observation(stored, context, policyResult, debugg
     webSources: scopeCurrent ? projectWebSources(cache.webSources, context, stored[PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY], monday, today, now)
       : { available: false, local: null, other: null, otherState: 'unknown' },
     applicationSources: scopeCurrent && sources.application.available
-      && ['native', 'last_known_good'].includes(cache.applicationOrigin)
+      && ['native', 'last_known_good', 'cloud'].includes(cache.applicationOrigin)
       ? projectApplicationSources(cache.applicationSources, context, monday, today, now)
       : { available: false, local: null, other: null, otherState: 'unknown' },
     sources };

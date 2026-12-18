@@ -28,7 +28,7 @@ async function run() {
     + 'const readCapturedSharedDeviceJson=async(_options,route,body)=>{globalThis.__quotaCloudRequests.push({route,body});return {ok:true,value:globalThis.__quotaCloudValue??null};};\n'
     + cloudFunction);
   const query = { schemaVersion: 2, source: 'application', fromDate: '2026-10-12', toDate: '2026-10-12', scope: 'all' };
-  assert.equal((await cloudClient.readCloudSourceStatistics({}, query)).ok, true);
+  assert.equal((await cloudClient.readCloudSourceStatistics({}, query)).ok, false, 'empty body is not a valid aggregate');
   assert.deepEqual(cloudRequests[0], { route: '/device/source-statistics', body: query });
   assert.equal((await cloudClient.readCloudSourceStatistics({}, { ...query, childId: 'forbidden' })).ok, false);
   const { schemaVersion, ...oldQuery } = query;
@@ -41,9 +41,10 @@ async function run() {
       bucketsSeconds: { study: 0, composite: 0, rest: 900 }, settledThroughMs: null, complete: true, reasonCodes: [] }] };
   const transportOptions = { childId: 'synthetic-child' };
   globalThis.__quotaCloudValue = { snapshot: transportSnapshot, applicationSources: { synthetic: 'invalid-sidecar' } };
-  assert.deepEqual(await cloudClient.readCloudSourceStatistics(transportOptions, { ...query, includeSources: true }), {
-    ok: true, snapshot: transportSnapshot, applicationSources: null,
-  }, 'fixed helper rejects bad sidecar independently of the valid combined result');
+  const badDetails = await cloudClient.readCloudSourceStatistics(transportOptions, { ...query, includeSources: true });
+  assert.deepEqual(badDetails.snapshot, transportSnapshot);
+  assert.equal(badDetails.applicationSources, null);
+  assert.equal(badDetails.diagnostic.stage, 'details_invalid');
   globalThis.__quotaCloudValue = transportSnapshot;
   assert.equal((await cloudClient.readCloudSourceStatistics(transportOptions, { ...query, includeSources: true })).snapshot.days[0].bucketsSeconds.rest, 900,
     'direct old response remains compatible with opt-in new caller');
@@ -123,173 +124,123 @@ async function run() {
   empty.local.today = { complete: false, byQuotaBucket: { rest: 19 } };
   assert.deepEqual(split(empty).local.days[0].bucketsSeconds, { study: null, composite: null, rest: 19 });
   assert.equal(split({ ...splitModel, date: '2026-10-13' }).local.days[0].bucketsSeconds, null);
-  const snapshot = (rest, complete = true) => ({ schemaVersion: 2, durationUnit: 'seconds', source: 'application',
-    childId: currentChild, fromDate: day, toDate: day, readAtMs: time, days: [{ date: day,
-      bucketsSeconds: { study: 0, composite: 0, rest }, settledThroughMs: null, complete,
-      reasonCodes: complete ? [] : ['SOURCE_PARTIAL'] }] });
-  let webRest = 600, webReadable = true, bridge = snapshot(600), cloud = snapshot(900);
-  let bridgeSources = null, cloudSources = null, sourceProof = null;
-  let bridgeError = null, cloudError = null, preparationError = null, cloudReads = 0, exchanges = 0, preparations = 0;
-  let reboundDuringExchange = false;
-  const stored = {}, order = [];
-  const context = async () => ({ apiBase: 'https://example.invalid', deviceId: 'synthetic-device', deviceToken: 'synthetic-secret',
-    childId: currentChild, scopeHash: scope });
-  const readModel = async ({ date }) => {
-    order.push('web');
-    return webReadable ? { ok: true, date, usage: { studySeconds: 5, compositeSeconds: 7, restSeconds: webRest },
-      weekStart: date, weekEnd: '2026-10-18',
-      local: { complete: false, today: { complete: true, onlineSeconds: 1, byQuotaBucket: { rest: 1 } } },
-      otherDevices: { deviceIds: [], snapshotId: null, today: { byQuotaBucket: {} } }, completeness: { complete: true } } : { ok: false };
-  };
-  const dependencies = { isEnabled: () => true, now: () => time, readContext: context, readModel,
-    readSourceProof: async () => sourceProof,
-    storage: { get: async key => ({ [key]: stored[key] }) },
-    write: async values => { Object.assign(stored, structuredClone(values)); return { ok: true }; },
-    nativeContext: async options => {
-      if (options?.prepare) { preparations++; order.push('prepare'); }
-      return preparationError ? { ok: false, errorCode: preparationError }
-        : { ok: true, childId: currentChild, contextId: 'native-context', connectionGeneration: 7 };
+  const snapshot = (query, rest, readAtMs = time) => ({ schemaVersion: 2, durationUnit: 'seconds',
+    source: query.source, childId: currentChild, fromDate: query.fromDate, toDate: query.toDate, readAtMs,
+    days: mod.sourceStatisticsWeekRange(time).dates.map(date => ({ date, bucketsSeconds: { study: 0, composite: 0, rest },
+      settledThroughMs: null, complete: true, reasonCodes: [] })) });
+  let detailsFault = null, totalFault = null, detailHook = null, commitHook = null, proof = { signature: 'private-proof' };
+  let applicationSeconds = 900;
+  const requests = [], stored = {};
+  const reader = mod.createSourceStatisticsShadow({
+    isEnabled: () => true, now: () => time,
+    readContext: async () => ({ apiBase: 'https://example.invalid', deviceToken: 'private-token', childId: currentChild, scopeHash: scope }),
+    readSourceProof: async () => proof,
+    write: async (values, guard) => {
+      await commitHook?.();
+      if (await guard()) Object.assign(stored, structuredClone(values));
     },
-    nativeExchange: async request => {
-      exchanges++; order.push('bridge');
-      if (request.webUsage) {
-        assert.equal(request.webUsage.schemaVersion, 2);
-        assert.equal(request.webUsage.days[0].bucketsSeconds.rest, webRest);
-      } else assert.equal(webReadable, false);
-      assert.equal(Object.hasOwn(request, 'webStatistics'), false);
-      Object.assign(request.attempt, { sent: true, responseReceived: true, accepted: !bridgeError && !!bridge });
-      if (reboundDuringExchange) { currentChild = 'different-child'; scope = 'different-scope'; }
-      return bridgeError ? { ok: false, errorCode: bridgeError }
-        : { ok: true, snapshot: structuredClone(bridge), applicationSources: structuredClone(bridgeSources), connectionGeneration: 7 };
+    cloudRead: async (_context, query) => {
+      requests.push(query);
+      if (query.includeSources) {
+        await detailHook?.();
+        if (detailsFault === 'timeout') return { ok: false, diagnostic: { source: 'application', details: true, stage: 'timeout' } };
+        const local = snapshot(query, 300);
+        if (detailsFault === 'foreign') local.childId = 'foreign-child';
+        return { ok: true, snapshot: snapshot(query, detailsFault === 'different' ? 901 : 900, time + 20),
+          applicationSources: { local, other: null, otherState: 'unknown' } };
+      }
+      if (query.source === 'application' && totalFault === 'http') {
+        return { ok: false, diagnostic: { source: 'application', stage: 'http', httpStatus: 503, publicCode: 'APPLICATION_SOURCE_UNAVAILABLE' } };
+      }
+      const result = snapshot(query, query.source === 'application' ? applicationSeconds : 600,
+        query.source === 'application' && totalFault === 'stale' ? time - 120001 : time);
+      if (query.source === 'application' && totalFault === 'incomplete') {
+        Object.assign(result.days[0], { complete: false, reasonCodes: ['SOURCE_PARTIAL'] });
+      }
+      return { ok: true, snapshot: result };
     },
-    cloudRead: async (_credentials, query) => {
-      cloudReads++; order.push('cloud');
-      assert.deepEqual(query, { schemaVersion: 2, source: 'application', fromDate: day, toDate: day, scope: 'all',
-        includeSources: true, ...(sourceProof ? { sourceProof } : {}) });
-      if (cloudError === 'throw') throw Error('private-response');
-      return cloudError ? { ok: false, errorCode: cloudError } : { ok: true, snapshot: structuredClone(cloud), applicationSources: structuredClone(cloudSources) };
-    } };
-  const reader = mod.createSourceStatisticsShadow(dependencies);
-  const own = await mod.buildWebQuotaBucketsSnapshot({ childId: child, fromDate: day, toDate: day,
-    quotaModels: [await readModel({ date: day })], readAtMs: time });
-  assert.equal(own.days[0].bucketsSeconds.rest, 600, 'use the complete usage, never local.today');
-  for (const key of ['revision', 'includedSourceKeys', 'excludedSourceKeys']) assert.equal(Object.hasOwn(own, key), false);
-  order.length = 0;
-  const first = await reader.refresh({ force: true });
-  assert.equal(first.ok, true);
-  assert.deepEqual(order, ['web', 'prepare', 'bridge']);
-  assert.equal(cloudReads, 0, 'a valid bridge response excludes cloud fallback');
-  assert.equal(stored.source_statistics_shadow_cache_v1.webSources.local.days[0].bucketsSeconds.rest, 1);
-  assert.equal(stored.source_statistics_shadow_cache_v1.webSources.local.days[0].complete, true);
-  assert.equal(stored.source_statistics_shadow_cache_v1.webSources.otherState, 'unknown');
-  const readFirst = await reader.readSources(day);
-  assert.equal(readFirst.sourceStatistics.web.days[0].bucketsSeconds.rest, 600);
-  assert.equal(readFirst.sourceStatistics.application.days[0].bucketsSeconds.rest, 600);
-  assert.deepEqual(readFirst.missingSources, []);
-  assert.equal(exchanges, 1, 'cache reads never open the bridge');
-  assert.equal(preparations, 1, 'cache reads never prepare Native');
-  bridgeSources = { local: snapshot(163), other: null, otherState: 'unknown' };
-  bridge = snapshot(600, false);
+  });
+  const cache = () => stored.source_statistics_shadow_cache_v1;
+  const report = () => stored.source_statistics_shadow_v1;
+  detailHook = () => assert.equal(cache().application.days[0].bucketsSeconds.rest, 900, 'combined data is committed before requesting details');
+  assert.equal((await reader.refresh({ force: true })).ok, true);
+  detailHook = null;
+  assert.deepEqual(requests.map(query => [query.source, !!query.includeSources, !!query.sourceProof]),
+    [['web', false, false], ['application', false, false], ['application', true, true]]);
+  assert.equal(cache().applicationSources.local.days[0].bucketsSeconds.rest, 300);
+  assert.equal(report().cloudAttempts.length, 3);
+  assert(!JSON.stringify(stored).includes('private-'));
+  let releaseDetails, detailsStarted;
+  const pendingDetails = new Promise(resolve => { releaseDetails = resolve; });
+  const started = new Promise(resolve => { detailsStarted = resolve; });
+  detailHook = () => { detailsStarted(); return pendingDetails; };
+  const slowDetailsRefresh = reader.refresh({ force: true });
+  await started;
+  try {
+    assert.equal(cache().application.days[0].bucketsSeconds.rest, 900);
+    assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 900,
+      'runtime aggregate consumption does not await an in-flight diagnostics detail request');
+  } finally { releaseDetails(); }
+  await slowDetailsRefresh;
+  detailHook = null;
+  for (const [fault, stage] of [['timeout', 'timeout'], ['different', 'details_unpaired'], ['foreign', 'details_invalid']]) {
+    detailsFault = fault;
+    assert.equal((await reader.refresh({ force: true })).ok, true);
+    assert.equal(report().cloudAttempts[2].stage, stage);
+    assert.equal(cache().application.days[0].bucketsSeconds.rest, 900);
+    assert.equal(cache().applicationSources, null);
+  }
+  detailsFault = null;
+  detailHook = () => { proof = null; };
   await reader.refresh({ force: true });
-  assert.equal(stored.source_statistics_shadow_cache_v1.applicationSources.local.days[0].complete, true);
-  assert.equal(stored.source_statistics_shadow_cache_v1.application.days[0].complete, false);
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 600,
-    'execution still consumes the original combined snapshot');
-  bridgeError = 'source_statistics_native_unavailable'; cloudError = 'throw';
+  assert.equal(report().cloudAttempts[2].stage, 'details_revoked');
+  assert.equal(cache().application.days[0].bucketsSeconds.rest, 900);
+  assert.equal(cache().applicationSources, null);
+  detailHook = null;
+  proof = { signature: 'private-proof' };
+  for (const fault of ['http', 'stale']) {
+    const before = requests.length;
+    totalFault = fault;
+    await reader.refresh({ force: true });
+    assert.equal(cache().application, null, 'details cannot substitute for a failed aggregate');
+    assert.equal(cache().applicationSources, null);
+    assert.equal(report().cloudAttempts[1].stage, fault);
+    assert.equal(cache().web.days[0].bucketsSeconds.rest, 600);
+    assert.equal(requests.length - before, 2, 'failed aggregate never triggers application details');
+  }
+  totalFault = null;
+  proof = null;
+  requests.length = 0;
   await reader.refresh({ force: true });
-  assert.equal(stored.source_statistics_shadow_cache_v1.applicationSources.local.days[0].bucketsSeconds.rest, 163,
-    'same-scope last-known-good explanation remains attached to its snapshot');
-  bridgeError = null; cloudError = null;
-  bridgeSources = { local: { ...snapshot(163), childId: 'different-child' }, other: null, otherState: 'none' };
+  assert.equal(requests.length, 2, 'no proof means no optional details request');
+  assert.equal(cache().application.days[0].bucketsSeconds.rest, 900);
+  applicationSeconds = 100;
+  totalFault = 'incomplete';
   await reader.refresh({ force: true });
-  assert.equal(stored.source_statistics_shadow_cache_v1.applicationSources, null, 'wrong-child sources are not cached');
-  bridgeSources = { local: snapshot(163), other: null, otherState: 'none' };
-  await reader.refresh({ force: true });
-  bridgeError = 'source_statistics_native_unavailable';
-  await reader.refresh({ force: true });
-  assert.equal(stored.source_statistics_shadow_cache_v1.applicationSources, null, 'cloud all never inherits Native local explanation');
-  sourceProof = { signature: 'synthetic-proof-not-persisted' };
-  cloudSources = { local: snapshot(200), other: snapshot(700), otherState: 'available' };
-  await reader.refresh({ force: true });
-  assert.equal(stored.source_statistics_shadow_cache_v1.applicationSources.other.days[0].bucketsSeconds.rest, 700);
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 900,
-    'cloud combined is selected once, never added to Native or its own sidecar');
-  assert.equal(JSON.stringify(stored).includes('synthetic-proof-not-persisted'), false, 'proof never enters source caches or reports');
-  cloudError = 'shared_access_unavailable';
-  await reader.refresh({ force: true });
-  assert.equal(stored.source_statistics_shadow_cache_v1.applicationSources.other.days[0].bucketsSeconds.rest, 700,
-    'cloud sources stay paired with same-scope last confirmed combined cache');
-  cloudError = null;
-  cloudSources = { local: { ...snapshot(200), childId: 'different-child' }, other: snapshot(700), otherState: 'available' };
-  await reader.refresh({ force: true });
-  assert.equal(stored.source_statistics_shadow_cache_v1.applicationSources, null, 'invalid sidecar is discarded independently');
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 900);
-  cloudSources = null; sourceProof = null;
-  bridgeError = null; bridgeSources = null; bridge = snapshot(600);
-  await reader.refresh({ force: true });
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 600,
-    'duplicate reads replace, never accumulate');
-  bridge = snapshot(100);
-  await reader.refresh({ force: true });
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 100,
-    'a newer lower value replaces the old value');
-  bridgeError = 'SOURCE_STATISTICS_CONTEXT_CHANGED';
-  const fallback = await reader.refresh({ force: true });
-  assert.equal(fallback.report.source.application.origin, 'cloud');
-  assert.equal(fallback.report.nativeAttempt.errorCode, bridgeError);
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 900);
-  cloudError = 'shared_access_unavailable';
-  const cached = await reader.refresh({ force: true });
-  assert.equal(cached.report.source.application.origin, 'last_known_good');
-  assert.equal(cached.report.nativeAttempt.errorCode, bridgeError);
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 900);
-  bridgeError = null; bridge = snapshot(50, false);
-  await reader.refresh({ force: true });
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].bucketsSeconds.rest, 50,
-    'a partial fresh snapshot is not mixed with old days');
-  assert.equal((await reader.readSources(day)).sourceStatistics.application.days[0].complete, false);
-  bridge = snapshot(80); bridge.readAtMs = time + 2000;
-  assert.equal((await reader.refresh({ force: true })).report.source.application.origin, 'native',
-    'small clock skew does not reject an otherwise valid source');
-  bridge.readAtMs = time + 300001; cloud = snapshot(90); cloudError = null;
-  assert.equal((await reader.refresh({ force: true })).report.source.application.origin, 'cloud',
-    'a future timestamp beyond tolerance is rejected');
-  scope = 'fresh-empty-scope'; bridge = null; cloudError = 'throw';
-  const missing = await reader.refresh({ force: true });
-  assert.equal(missing.report.source.web.missing, false);
-  assert.equal(missing.report.source.application.missing, true);
-  assert.equal(missing.report.nativeAttempt.errorCode, 'source_statistics_application_unavailable');
-  assert.equal((await reader.readSources(day)).sourceStatistics.application, null);
-  assert.equal((await reader.readSources(day)).sourceStatistics.web.days[0].bucketsSeconds.rest, 600);
-  assert.deepEqual((await reader.readSources(day)).missingSources, ['application']);
-  preparationError = 'native_port_disconnected';
-  const beforeExchanges = exchanges;
-  const unavailable = await reader.refresh({ force: true });
-  assert.equal(exchanges, beforeExchanges);
-  assert.equal(unavailable.report.nativeAttempt.sent, false);
-  assert.equal(unavailable.report.nativeAttempt.errorCode, preparationError);
-  preparationError = null; bridge = snapshot(600); cloudError = null;
-  webReadable = false;
-  const appOnly = await reader.refresh({ force: true });
-  assert.equal(appOnly.report.source.web.missing, true, 'the existing web reader owns its cache; no second bridge cache');
-  assert.equal(appOnly.report.source.application.missing, false);
-  scope = 'no-web-cache';
-  const noWebCache = await reader.refresh({ force: true });
-  assert.equal(noWebCache.report.source.web.missing, true);
-  assert.equal(noWebCache.report.source.application.missing, false);
-  webReadable = true; reboundDuringExchange = true;
-  const keysBefore = structuredClone(stored);
+  assert.equal(cache().application.days[0].bucketsSeconds.rest, 100, 'new lower totals replace old data without accumulating');
+  assert.equal(cache().application.days[0].complete, false, 'validated partial statistics stay partial');
+  applicationSeconds = 900;
+  totalFault = null;
+  proof = { signature: 'private-proof' };
+  requests.length = 0;
+  const execution = await reader.readSources(day);
+  assert.equal(execution.sourceStatistics.application.days[0].bucketsSeconds.rest, 900);
+  assert.equal(requests.length, 2);
+  assert(requests.every(query => !query.includeSources));
+  commitHook = () => { scope = 'other-scope'; };
+  const saved = structuredClone(stored);
   assert.equal((await reader.refresh({ force: true })).errorCode, 'source_statistics_context_changed');
-  assert.deepEqual(stored, keysBefore, 'identity changes cannot publish the preceding child results');
-  reboundDuringExchange = false;
-  assert.equal((await reader.readSources(day)).sourceStatistics.application, null, 'different-child cache is rejected');
-  time = Date.parse('2026-10-19T10:00:00+08:00');
-  const newWeek = await reader.readSources('2026-10-19');
-  assert.equal(newWeek.sourceStatistics.application, null, 'previous-week cache cannot be reused');
-  assert.equal((await reader.readSources(day)).errorCode, 'source_statistics_period_changed');
+  assert.deepEqual(stored, saved);
+  commitHook = null;
+  detailHook = () => reader.invalidate();
+  assert.equal((await reader.refresh({ force: true })).errorCode, 'source_statistics_context_changed');
+  assert.equal(report().cloudAttempts.length, 2, 'aborted generation cannot append detail diagnostics');
+  assert.equal(cache().applicationSources, null);
+  detailHook = () => { time = Date.parse('2026-10-19T10:00:00+08:00'); };
+  assert.equal((await reader.refresh({ force: true })).errorCode, 'source_statistics_context_changed');
+  assert.equal(report().toDate, day);
   reader.configure(false);
-  assert.equal((await reader.refresh({ force: true })).skipped, true);
   assert.equal((await reader.readSources('2026-10-19')).errorCode, 'source_statistics_disabled');
 }
-run().then(() => console.log('source-statistics-shadow: V2 usage / bridge / cloud / cache / identity PASS'))
+run().then(() => console.log('source-statistics-shadow: aggregate / details / identity / generation PASS'))
   .catch(error => { console.error(error); process.exitCode = 1; });
