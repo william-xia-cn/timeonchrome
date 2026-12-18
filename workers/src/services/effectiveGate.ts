@@ -15,6 +15,8 @@ function plan(env:Env,child:string,week:string):Rollout|null {
   }catch{return null;}
 }
 
+export const configuredWebUsageRollout=(env:Env,child:string,week:string)=>!!plan(env,child,week);
+
 export async function activeWeb(db:D1Database,child:string,week:string) {
   return !!await db.prepare('SELECT 1 FROM effective_web_week_v1 WHERE profile_id=? AND week=?').bind(child,week).first();
 }

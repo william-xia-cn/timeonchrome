@@ -360,7 +360,7 @@ function injectEffectiveTimeQuota(config: Record<string, unknown>): void {
 }
 
 // 将旧全局 timeWindows 懒迁移为 per-day 结构（内存中转换，不写入 DB）
-function migrateLegacyTimeWindows(config: Record<string, unknown>): void {
+export function migrateLegacyTimeWindows(config: Record<string, unknown>): void {
   const tw = config.timeWindows as any;
   if (!tw) return;
 

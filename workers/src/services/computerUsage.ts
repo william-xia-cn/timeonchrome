@@ -13,6 +13,7 @@ import { applyCorrectionsToV1StatsRows } from './usageAccountingCorrections';
 import { generateToken } from '../db/middleware';
 import { statsRouter } from '../routes/stats';
 import { readDailyRestReminderForChild, readSharedAccessPolicyV2ForChild } from '../routes/profiles';
+import { readMachineUsagePlanExecution } from './usagePlanMachine';
 import { createSharedWebMachineScope, readSharedWebVerificationKey } from './sharedWebSourceBinding';
 import { validateQuotaBucketsQuery,validateQuotaBucketsSnapshot } from '@timeonchrome/app-runtime-contracts/source-statistics';
 import { readWebQuotaBuckets,readSourceStatisticsResponse } from './sourceStatistics';
@@ -344,7 +345,7 @@ export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
   async fetch(request:Request):Promise<Response> {
     const operation=new URL(request.url).pathname;
     if(request.method!=='POST'||!['/effectiveGate','/verifyChildAccess','/readSharedAccessPolicy','/readDailyRestReminder',
-      '/createSharedWebMachineScope','/readSharedWebVerificationKey','/readSourceStatistics'].includes(operation))
+      '/createSharedWebMachineScope','/readSharedWebVerificationKey','/readSourceStatistics','/readMachineUsagePlanExecution'].includes(operation))
       return Response.json({code:'METHOD_NOT_ALLOWED'},{status:405});
     const reader=request.body?.getReader();
     if(!reader)return Response.json({code:'INVALID_SCOPE'},{status:400});
@@ -362,6 +363,7 @@ export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
     }
     if(!input||['accountId','childId'].some(key=>typeof input[key]!=='string'||!String(input[key]).length||String(input[key]).length>200))return Response.json({code:'INVALID_SCOPE'},{status:400});
     try {
+      if(operation==='/readMachineUsagePlanExecution') return await readMachineUsagePlanExecution(this.env,input);
       if(operation==='/effectiveGate'){
         if(Object.keys(input).length===3 && 'lookupWeek' in input)
           return await lookupApplicationWeek(this.env.DB,String(input.accountId),String(input.childId),input.lookupWeek,Date.now());

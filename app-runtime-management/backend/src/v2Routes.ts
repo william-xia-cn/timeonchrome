@@ -1,5 +1,6 @@
 import {appOffer,appAck,appQuotaGuard,quotaAdoption,reconcileSafety,beijingWeek} from './effectiveGate';
 import { requireAccountModule, requireMachine, requireEffectiveSource, machineTokenHash } from './auth';
+import { MACHINE_USAGE_PLAN_ROUTE, routeMachineUsagePlan } from './usagePlanMachine';
 import {readNativeApplicationStatisticsSeconds as effectiveStats,readEffectiveSourceWeek} from './applicationStatisticsNative';
 import {effectiveRevision,pendingGroup,type Projection} from './effectiveApplication';
 import {validateEffectiveUsageWeek,type ApplicationEvidence} from '@timeonchrome/app-runtime-contracts/effective-usage';
@@ -134,6 +135,7 @@ async function readSharedAccessPolicy(env: Env, accountId: string, childId: stri
 export async function routeV2(request: Request, env: Env, nowMs: number, defer?:(work:Promise<unknown>)=>void): Promise<Response | null> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith('/v2/') && url.pathname !== '/v1/devices/self/retire') return null;
+  if (url.pathname===MACHINE_USAGE_PLAN_ROUTE) return routeMachineUsagePlan(request,env,nowMs);
 
   if (url.pathname === '/v1/devices/self/retire') {
     if (request.method !== 'POST') return methodNotAllowed('POST');

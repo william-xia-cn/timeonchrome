@@ -380,6 +380,61 @@ async function run() {
     managedDeviceToken: 'secret-token-a',
     managedProfileEmail: 'child@example.test',
   };
+  if (process.argv.includes('--usage-plan-refresh-only')) {
+    const messages = [];
+    let proof = null, capability = true, invalidateOnProbe = false, validScope = true, stripAck = false;
+    let receipt = { status: 'adopted', revision: 1, usageRevision: 2 };
+    const { module } = await loadGuardian({ storage: {}, policy, connectNative: () => createPort((message, responses) => {
+      const negotiated = message.payload.capabilities?.includes('usage-plan-execution-v1');
+      if (negotiated || message.channel === 'usagePlan') messages.push(message);
+      if (negotiated && invalidateOnProbe) validScope = false;
+      const requestId = stripAck && message.channel === 'usagePlan' ? undefined : message.requestId;
+      queueMicrotask(() => responses.listeners.forEach(listener => listener({ ok: true, requestId,
+        receivedAt: Date.now(), supportedProtocols: [3],
+        ...(message.channel === 'usagePlan' ? { usagePlanRefresh: receipt } : {}),
+        capabilities: negotiated && capability ? ['usage-plan-execution-v1'] : ['shared-web-source-reusable-v2'],
+      })));
+    }) });
+    await module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
+    messages.length = 0;
+    module.setApplicationIdentityBindingReader(async () => proof);
+    const refresh = () => module.requestNativeUsagePlanRefresh(async () => validScope);
+    assert.strictEqual(await refresh(), false);
+    assert.strictEqual(messages.length, 0);
+    const installProof = id => { proof = { ok: true, bindingContextId: id, expiresAtMs: Date.now() + 30_000 }; };
+    installProof('proof-one');
+    assert.strictEqual(await refresh(), true);
+    assert.deepStrictEqual(messages.map(row => [row.protocolVersion, row.channel, row.messageType]),
+      [[3, 'health', 'probe'], [3, 'usagePlan', 'refreshUsagePlan']]);
+    assert.deepStrictEqual(messages[0].payload.capabilities, ['usage-plan-execution-v1']);
+    assert.deepStrictEqual(messages[1].payload, {});
+    assert.notStrictEqual(messages[0].requestId, messages[1].requestId);
+    assert.strictEqual(await refresh(), true);
+    assert.strictEqual(messages[2].messageType, 'refreshUsagePlan');
+    installProof('proof-old-host');
+    capability = false;
+    assert.strictEqual(await refresh(), false);
+    assert.strictEqual(await refresh(), false);
+    assert.strictEqual(messages.length, 4);
+    installProof('proof-swapped');
+    capability = true;
+    invalidateOnProbe = true;
+    assert.strictEqual(await refresh(), false);
+    assert.strictEqual(messages.length, 5);
+    installProof('proof-new');
+    validScope = true;
+    invalidateOnProbe = false;
+    stripAck = true;
+    assert.strictEqual(await refresh(), false);
+    assert.strictEqual(messages.at(-1).messageType, 'refreshUsagePlan');
+    stripAck = false;
+    receipt = { status: 'adopted', revision: -1, usageRevision: 2 };
+    assert.strictEqual(await refresh(), false);
+    receipt = { status: 'unchanged', revision: 1, usageRevision: 2 };
+    assert.strictEqual(await refresh(), true);
+    console.log('[Usage plan] real client: proof, V3 probe, empty refresh, old Host, scope and ACK passed');
+    process.exit(0);
+  }
   await testColdProtocolNegotiation(policy);
   if (process.argv.includes('--current-protocol-only')) { process.exit(0); }
   if (process.argv.includes('--current-binding-only')) {

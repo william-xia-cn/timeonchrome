@@ -6,6 +6,8 @@ import { handleComputerUsage } from './routes/computerUsage';
 import { handleAppRuntimeManagement } from './services/appRuntimeManagementGateway';
 export { ComputerUsageService } from './services/computerUsage';
 import { profilesRouter } from './routes/profiles';
+import { handleUsagePlan, maintainUsagePlanPreview } from './routes/usagePlan';
+import { handleUsagePlanExecution, USAGE_PLAN_DEVICE_ROUTE } from './routes/usagePlanExecution';
 import { deviceRouter } from './routes/device';
 import { statsRouter } from './routes/stats';
 import { deviceAccountsV2Router } from './routes/deviceAccountsV2';
@@ -159,6 +161,10 @@ async function routeRequest(request: Request, env: Env, ctx?: ExecutionContext):
   const path = url.pathname;
 
   if (path.startsWith('/app-runtime/manage/v1/')) return handleAppRuntimeManagement(request, env);
+
+  const usagePlan = path.match(/^\/profiles\/([^/]+)\/usage-plan\/v1$/);
+  if (usagePlan) return handleUsagePlan(request,env,usagePlan[1]);
+  if (path===USAGE_PLAN_DEVICE_ROUTE) return handleUsagePlanExecution(request,env);
 
   // 路由分发
   const computerUsage = path.match(/^\/profiles\/([^/]+)\/computer-usage\/v1$/);
@@ -348,7 +354,8 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    const auditRequest = path.startsWith('/device/') ? request.clone() : null;
+    // 隔离执行读写只涉及计划表。既有设备路径继续使用原审计。
+    const auditRequest = path.startsWith('/device/') && path!==USAGE_PLAN_DEVICE_ROUTE ? request.clone() : null;
     const auditStartedAt = Date.now();
     let response: Response;
 
@@ -407,6 +414,7 @@ export default {
         }
       }).catch(() => console.warn('COMPOSITE_MAINTENANCE_FAILED')),
     ];
+    work.push(maintainUsagePlanPreview(env).catch(() => console.warn('USAGE_PLAN_PREVIEW_PREPARATION_FAILED')));
     if (event.cron === '0 12 * * *') work.push(sendPendingReviewNotifications(env));
     ctx.waitUntil(Promise.all(work));
   },

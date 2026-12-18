@@ -25,6 +25,7 @@ const policy = load('forced-use-policy.js', {
   './forced-use-reminder-progress.js': progress,
 });
 const admission = load('forced-use-admission.js', {
+  './usage-plan-execution.js': load('usage-plan-execution.js'),
   './forced-use-policy.js': policy,
   './forced-use-quota-facts.js': quotaFacts,
   './forced-use-reminder-progress.js': progress,

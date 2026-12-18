@@ -13,7 +13,7 @@ type Publication={date:string;manifest_id:string;revision:number;machine_id:stri
 type Filters={display?:boolean;machineId?:string;localUserId?:string;platform?:string;fixedIdentityOnly?:boolean;emptyAsZero?:boolean;
   effective?:{result?:Projection;post?:ApplicationEvidence;accepted?:boolean};
   groupStatus?:Map<string,boolean>;
-  quotaRead?:boolean;onlySource?:{machineId:string;localUserId:string;assignmentVersion:number};
+  quotaRead?:boolean;rejectReadFailure?:boolean;onlySource?:{machineId:string;localUserId:string;assignmentVersion:number};
   excludeSources?:ReadonlyArray<{machineId:string;localUserId:string;assignmentVersion:number}>};
 type StatisticsRow=ProjectedRow&{target?:NativeApplicationManagementTarget};
 
@@ -257,7 +257,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
           projection={day:pendingGroup(projection.day)};
         }
       }catch(error){
-        if(filters.effective)throw error;
+        if(filters.effective||filters.rejectReadFailure)throw error;
         projection=null;projectionError=true;
         complete=false;reasonCodes.add('EFFECTIVE_USAGE_INCOMPLETE');
       }
@@ -285,7 +285,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
       }else merged.set(key,{...row,subjectKey,...(detail===undefined?{}:{effectiveUsage:detail}),...(target?{target}:{}),...(row.classifications?{classifications:[...row.classifications]}:{})});
     }
     } catch(error) {
-      if(filters.effective)throw error;
+      if(filters.effective||filters.rejectReadFailure)throw error;
       // 校验失败的来源不参加合并；孩子隔离和读取预算不是可降级的来源故障。
       if(error instanceof HttpError&&(/CHILD_SCOPE_MISMATCH$/.test(error.code)
         ||/_(SOURCE_LIMIT|ROW_LIMIT|DURATION_OVERFLOW)$/.test(error.code)))throw error;

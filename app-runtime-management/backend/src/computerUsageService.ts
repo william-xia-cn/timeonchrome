@@ -8,6 +8,7 @@ import { verifySharedWebSourceAssignment, verifySharedWebSourceScope, resolveSha
 import { validateQuotaBucketsQuery,validateQuotaBucketsSnapshot } from '@timeonchrome/app-runtime-contracts/source-statistics';
 import { readApplicationQuotaBuckets,readApplicationQuotaBucketsSources } from './sourceStatistics';
 import { readApplicationIdentityUsage } from './applicationProductProjections';
+import { readUsagePlanApplication, usagePlanApplicationScope } from './usagePlanApplication';
 
 /** Capability-bound entrypoint; this is never exposed by the public fetch router. */
 export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
@@ -29,13 +30,22 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
   async fetch(request:Request):Promise<Response> {
     const operation=new URL(request.url).pathname.slice(1);
     if(request.method!=='POST'||!['effectiveConsumers','applicationEvidenceRevision','readApplicationEvidence','getApplicationUsage','getApplicationIdentityUsage',
-      'verifySharedWebSourceAssignment','verifySharedWebSourceScope','getApplicationSourceStatistics'].includes(operation))
+      'verifySharedWebSourceAssignment','verifySharedWebSourceScope','getApplicationSourceStatistics','readUsagePlanApplication'].includes(operation))
       return jsonResponse({code:'METHOD_NOT_ALLOWED'},{status:405});
     try {
       const input=await readJsonBody(request,2048) as Record<string,unknown>;
       if(operation==='effectiveConsumers')return jsonResponse(await effectiveConsumers(this.env.RUNTIME_DB,input,Date.now()));
       if(operation==='verifySharedWebSourceAssignment')return jsonResponse({owned:await verifySharedWebSourceAssignment(this.env.RUNTIME_DB,input)});
       if(operation==='verifySharedWebSourceScope')return jsonResponse({owned:await verifySharedWebSourceScope(this.env.RUNTIME_DB,input)});
+      if(operation==='readUsagePlanApplication') {
+        if((this.env as Env & {USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED?:string}).USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED!=='true')
+          return jsonResponse({code:'PLAN_PUBLISHED_EVIDENCE_DISABLED'},{status:404});
+        const now=Date.now(),scope=usagePlanApplicationScope(input,now);
+        await this.requireChildScope(scope.accountId,scope.childId);
+        const result=await readUsagePlanApplication(this.env.RUNTIME_DB,scope,now);
+        await this.requireChildScope(scope.accountId,scope.childId);
+        return jsonResponse(result);
+      }
       if(operation==='getApplicationSourceStatistics') {
         if(typeof input.accountId!=='string'||typeof input.childId!=='string')throw new HttpError(400,'INVALID_SCOPE','统计范围无效。');
         let query;
