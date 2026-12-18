@@ -5,6 +5,8 @@ import { canonicalSharedAccessPolicyV2, createSharedAccessPolicyIdentityV2 } fro
 import { sourceStatisticsDates } from '../core/shared-contracts/1.58.0/source-statistics.js';
 import * as sourceStatisticsContract from '../core/shared-contracts/1.58.0/source-statistics.js';
 
+const effectiveUsagePending = row => row.reasonCodes.includes('EFFECTIVE_USAGE_INCOMPLETE')
+  || row.reasonCodes.includes('APPLICATION_EFFECTIVE_USAGE_UNCONFIRMED');
 const failure = errorCode => ({ ok: false, errorCode, executionEnabled: false });
 export function createIndependentSharedAccessRuntime({ enabled = false, readPolicy = readSharedAccessPolicyV2Lkg,
   readSources = readCurrentSourceStatistics, readScope = readSharedAccessPolicyContext,
@@ -13,10 +15,12 @@ export function createIndependentSharedAccessRuntime({ enabled = false, readPoli
     return { version: data.cloud_profile_config_version, config: data.guardian_config };
   }, fence = browserExecutionFence } = {}) {
   const reject = code => { fence.invalidate(); return failure(code); };
-  return { schemaVersion: 2, enabled: () => enabled, async read(date) {
+  return { schemaVersion: 2, enabled: () => enabled, async read(date, expectedScope) {
     if (!enabled) return failure('shared_access_execution_disabled');
     try {
       const scope = await readScope(), local = await readConfigContext(), result = await readPolicy();
+      if (expectedScope && ['apiBase','deviceToken','deviceId','childId'].some(key => scope?.[key] !== expectedScope[key]))
+        return reject('shared_access_source_scope_changed');
       const policy = result?.policy;
       if (!result?.ok || policy?.schemaVersion !== 2 || policy.stage !== 'shared'
         || !Number.isSafeInteger(local?.version) || local.version < 0
@@ -36,8 +40,16 @@ export function createIndependentSharedAccessRuntime({ enabled = false, readPoli
         (key, value) => ['readAtMs', 'settledThroughMs'].includes(key) ? undefined : value));
       const executionRevision = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
         .map(value => value.toString(16).padStart(2, '0')).join('');
-      return { ok: true, policy, policyIdentity, sourceStatistics: sources?.ok ? sources.sourceStatistics : null,
-        statisticsAvailable: sources?.ok === true, sourceErrorCode: sources?.ok ? null : sources?.errorCode || 'shared_access_source_unavailable', localConfig: local.config,
+      const pendingDays = Object.values(sources?.sourceStatistics || {}).flatMap(source =>
+        source?.days?.filter(effectiveUsagePending) || []);
+      const eitherSourceMissing = !sources?.ok || sources.cloudOnly && ['web', 'application'].some(key => !sources.sourceStatistics?.[key]);
+      const unconfirmedDays = sources?.cloudOnly
+        ? Object.values(sources.sourceStatistics || {}).flatMap(source => source?.days?.filter(row => !row.complete) || []) : [];
+      const pendingQuotaReasons = eitherSourceMissing || pendingDays.length || unconfirmedDays.length ? ['weeklyRest'] : [];
+      if (eitherSourceMissing || [...pendingDays, ...unconfirmedDays].some(row => row.date === date))
+        pendingQuotaReasons.push('dailyStudy', 'dailyComposite', 'dailyRest');
+      return { ok: true, policy, policyIdentity, pendingQuotaReasons, sourceStatistics: sources?.ok ? sources.sourceStatistics : null,
+        cloudOnly: sources?.cloudOnly === true || !sources?.ok, statisticsAvailable: sources?.ok === true, sourceErrorCode: sources?.ok ? null : sources?.errorCode || 'shared_access_source_unavailable', localConfig: local.config,
         executionRevision, source: 'shared_source_statistics_v2', executionEnabled: false };
     } catch (_) { return reject('shared_access_runtime_unavailable'); }
   } };
@@ -50,7 +62,7 @@ export function configureSharedAccessRuntime({ enabled = false, schemaVersion = 
 }
 export function isSharedAccessRuntimeEnabled() { return runtime.enabled(); }
 export function isSharedAccessRuntimeV2Enabled() { return runtime.enabled() && runtime.schemaVersion === 2; }
-export function readSharedAccessRuntime(date) { return runtime.read(date); }
+export function readSharedAccessRuntime(date, expectedScope) { return runtime.read(date, expectedScope); }
 
 // Ephemeral projection only: it never writes Guardian configuration or accounting.
 export function projectSharedRuntimeQuota(config, model, webUsage, date) {
@@ -75,6 +87,10 @@ export function projectIndependentSharedRuntimeQuota(config, model, webUsage, da
     const project = sourceStatisticsContract.projectQuotaBucketsSeconds;
     const days = dates.map(day => project(policy, day, web || null, application || null));
     const day = days.at(-1), complete = days.every(row => row.complete);
+    // 普通缺源沿用已确认用量。仅未决更正禁止使用受影响的日桶及周累计。
+    const dayPending = effectiveUsagePending(day) || webUsage?.effectiveDayIncomplete === true || model.cloudOnly === true && !day.complete;
+    const weekPending = dayPending || days.some(effectiveUsagePending) || webUsage?.weekRestIncomplete === true
+      || model.cloudOnly === true && !complete;
     const weekRestSeconds = days.reduce((seconds, row) => seconds + row.usedSeconds.rest, 0);
     if (!Number.isSafeInteger(weekRestSeconds)) return invalid();
     const daily = {}, windows = {};
@@ -95,16 +111,18 @@ export function projectIndependentSharedRuntimeQuota(config, model, webUsage, da
         timeWindowAdvisoryEnabled: policy.autonomy.timeWindowAdvisoryEnabled,
         softReminderTimeoutAction: policy.autonomy.softReminderTimeoutAction },
       forcedUsePolicyV1: policy.forcedUsePolicyV1 ?? undefined, downtimeConfig: policy.downtimeConfig },
-      usage: { ...webUsage, ok: true, source: 'shared_source_statistics_v2',
+      usage: { ...webUsage, ok: !dayPending, source: 'shared_source_statistics_v2',
         studySeconds: day.usedSeconds.study, studyMinutes: day.usedSeconds.study / 60,
         undeterminedSeconds: day.usedSeconds.composite, undeterminedMinutes: day.usedSeconds.composite / 60,
         compositeSeconds: day.usedSeconds.composite, compositeMinutes: day.usedSeconds.composite / 60,
         restSeconds: day.usedSeconds.rest, restMinutes: day.usedSeconds.rest / 60,
-        weekRestSeconds, weekRestMinutes: weekRestSeconds / 60,
-        sharedIncomplete: !complete,
+        weekRestSeconds: weekPending ? null : weekRestSeconds,
+        weekRestMinutes: weekPending ? null : weekRestSeconds / 60,
+        effectiveDayIncomplete: dayPending, weekRestIncomplete: weekPending,
+        sharedIncomplete: !complete || weekPending,
         missingSources: [!web ? 'web' : null, !application ? 'application' : null].filter(Boolean),
         executionRevision: model.executionRevision },
-      completeness: { complete, missingSources: [!web ? 'web' : null, !application ? 'application' : null].filter(Boolean),
+      completeness: { complete: complete && !weekPending, missingSources: [!web ? 'web' : null, !application ? 'application' : null].filter(Boolean),
         reasonCodes: [...new Set(days.flatMap(row => row.reasonCodes))] }, sourceStatistics: model.sourceStatistics };
   } catch (_) { return invalid(); }
 }

@@ -7,7 +7,6 @@ import { recordSyncHealth } from './diagnostic-evidence.js';
 import { DEFAULT_CONFIG } from './storage.js';
 import { normalizeRuntimeSiteAccessConfig } from '../core/site-access-config-normalizer.js';
 import { readDowntimeConfig } from '../core/downtime.js';
-import { isUsagePlanEndpoint } from '../core/usage-plan-execution.js';
 import * as sourceStatisticsContract from '../core/shared-contracts/1.58.0/source-statistics.js';
 import {
   buildSiteClassificationRequestsUploadPayload,
@@ -92,6 +91,7 @@ import {
   prepareDeviceAccountV2Upload, buildDeviceAccountRows, buildDeviceAccountSnapshot,
   validateDeviceAccountRows, hashDeviceAccountValue,
 } from '../core/device-account-v2.js';
+import { checkWebWeek, effectiveWebView } from '../core/effective-web-usage.js';
 import { getBeijingWeekPeriod } from '../core/profile-account-v2.js';
 import {
   storeProfileAccountShadowSnapshot,
@@ -446,9 +446,14 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
   const timeout = setTimeout(abort, CLOUD_CONFIG.REQUEST_TIMEOUT_MS);
   try {
     if (signal?.aborted) return { ok: false, errorCode: 'shared_access_cancelled' };
+    const effective = path.startsWith('/device/effective-usage/v1?');
+    const snapshot = path.startsWith('/device/accounts/v2/snapshot?');
+    const clientVersion = effective || snapshot ? getCloudClientVersion() : null;
     const response = await fetch(`${apiBase}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      headers: { ...(effective ? { 'X-Effective-Consumer':'effective-usage-1.60.1', 'X-TimeOnChrome-Version':clientVersion }
+        : snapshot && clientVersion ? { 'X-TimeOnChrome-Version': clientVersion } : {}),
+        Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal,
       redirect: 'error', cache: 'no-store',
     });
@@ -471,7 +476,8 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
           errorCode: signal?.aborted ? 'shared_access_cancelled' : 'shared_access_unavailable' };
         if (done) break;
         bytes += value.byteLength;
-        if (bytes > 64 * 1024) {
+        if (bytes > (path.startsWith('/device/effective-usage/v1?') || path.startsWith('/device/accounts/v2/snapshot?')
+          ? 4 * 1024 * 1024 : 64 * 1024)) {
           cancelReader();
           return { ok: false, errorCode: 'shared_access_invalid_policy' };
         }
@@ -485,7 +491,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
     let result;
     try { result = JSON.parse(text); } catch (_) { return { ok: false, errorCode: 'shared_access_invalid_policy' }; }
     if (!response.ok) return { ok: false, errorCode: acceptedErrorCodes.has(result?.code) ? result.code : httpError };
-    return { ok: true, value: result };
+    return { ok: true, value: result, ...(effective ? {offer:response.headers.get('X-Effective-Offer')} : {}) };
   } catch (_) {
     return { ok: false, errorCode: signal?.aborted ? 'shared_access_cancelled' : 'shared_access_unavailable' };
   } finally {
@@ -495,18 +501,6 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
 }
 
 // Dedicated derived protocol: never calls original ledger or aggregate upload ACKs.
-export async function readCloudUsagePlanExecution(options, cursor = null) {
-  if (!isUsagePlanEndpoint(options.apiBase)) return { ok: false, errorCode: 'PLAN_EXECUTION_DISABLED' };
-  const query = new URLSearchParams({ contract: 'usage-plan-execution-v1' });
-  if (cursor) for (const field of ['childId', 'bindingId', 'policyVersion', 'revision', 'usageRevision', 'digest']) {
-    query.set(field, String(cursor[field]));
-  }
-  return readCapturedSharedDeviceJson(options, '/device/usage-plan-execution/v1?' + query,
-    undefined, new Set(['PLAN_EXECUTION_DISABLED', 'PLAN_CONTRACT_UNSUPPORTED', 'PLAN_SCOPE_UNAVAILABLE',
-      'PLAN_SCOPE_CHANGED', 'PLAN_NOT_READY', 'PLAN_EVIDENCE_UNAVAILABLE', 'PLAN_EXECUTION_UNAVAILABLE',
-      'PLAN_VERSION_ROLLBACK', 'PLAN_DIGEST_CONFLICT']));
-}
-
 export async function readCloudSourceStatistics(options = {}, query = {}) {
   let body, includeSources;
   try {
@@ -1200,15 +1194,27 @@ export async function readDeviceCorrectionEvidenceWeek() {
 }
 
 // BrowserBridge-only temporary interval evidence; never modifies sync/outbox/ledger state.
-export async function readDeviceIntervalEvidenceDay(date) {
+export async function readDeviceIntervalEvidenceDay(date, effectiveRevision = null) {
   if (!syncState.deviceToken) throw new Error('INTERVAL_EVIDENCE_UNAVAILABLE');
+  const verified = effectiveRevision !== null;
+  if (verified && (!Number.isSafeInteger(effectiveRevision) || effectiveRevision < 0))
+    throw new Error('INTERVAL_EVIDENCE_INCOMPLETE');
+  const scope = verified ? { token:syncState.deviceToken, profile:syncState.profileId,
+    device:syncState.deviceId, api:getCloudApiBase() } : null;
+  const checkScope = () => {
+    if (scope && (scope.token !== syncState.deviceToken || scope.profile !== syncState.profileId
+      || scope.device !== syncState.deviceId || scope.api !== getCloudApiBase()))
+      throw new Error('INTERVAL_EVIDENCE_REVISION_CHANGED');
+  };
   const items = [];
   let anchorAtMs = null;
   let revision = null;
   let total = null;
   let week = null;
   for (let offset = 0, page = 0; page < 100; page++) {
+    checkScope();
     const params = new URLSearchParams({ date, offset: String(offset) });
+    if (verified) params.set('effectiveRevision',String(effectiveRevision));
     if (anchorAtMs !== null) params.set('anchorAtMs', String(anchorAtMs));
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8_000);
@@ -1220,6 +1226,7 @@ export async function readDeviceIntervalEvidenceDay(date) {
       if (!response.ok) throw new Error('INTERVAL_EVIDENCE_UNAVAILABLE');
       result = await response.json();
     } finally { clearTimeout(timeout); }
+    checkScope();
     if (!result || result.schemaVersion !== 3 || result.date !== date || !Array.isArray(result.items)
       || result.items.length > 100 || !Number.isSafeInteger(result.anchorAtMs)
       || !Number.isSafeInteger(result.total) || result.total < 0 || result.total > 10000
@@ -1748,6 +1755,78 @@ function logCloudSchemaIncompatibility(endpoint, error) {
   });
 }
 
+// 独立读取派生结果。读取失败不能改变配置同步、原始分段或上传确认。
+let effectiveReadGeneration = 0;
+export async function refreshEffectiveWebUsage(now = Date.now()) {
+  const generation = ++effectiveReadGeneration;
+  const {weekStart} = getBeijingWeekPeriod(new Date(now + 28800000).toISOString().slice(0,10));
+  const {profileId:childId,deviceId:sourceId,deviceToken} = syncState;
+  const apiBase = getCloudApiBase(), version = getCloudClientVersion();
+  if (!sourceId || !childId || !deviceToken || syncState.monitoringEnabled === 0) return;
+  const response = await readCapturedSharedDeviceJson({deviceToken,apiBase},
+    '/device/effective-usage/v1?weekStart=' + weekStart);
+  const keys = ['cloud_device_token','cloud_device_id','cloud_profile_id','effective_web_usage_v1',
+    'ledger_binding_scope_v1','daily_usage_stats_v1','hourly_usage_stats_v1','usage_segments_index_v1',
+    'usage_segments_v1','device_account_v2_state','guardian_config','segment_sync_outbox_v1','browser_bridge_v2_state_v1',
+    'stats_sync_outbox_v1','target_stats_sync_outbox_v1','hourly_stats_sync_outbox_v1','hourly_target_stats_sync_outbox_v1',
+    'usage_compacted_facts_v1','usage_settlement_journal_v1'];
+  const current = data => generation === effectiveReadGeneration && data.cloud_device_token === deviceToken
+    && data.cloud_device_id === sourceId && data.cloud_profile_id === childId && syncState.profileId === childId
+    && syncState.deviceId === sourceId && syncState.deviceToken === deviceToken && syncState.monitoringEnabled !== 0
+    && apiBase === getCloudApiBase() && version === getCloudClientVersion()
+    && getBeijingWeekPeriod(new Date(Date.now()+28800000).toISOString().slice(0,10)).weekStart === weekStart;
+  const options = {priority:'derived',source:'effective_web_usage_v1'};
+  let candidate;
+  await runStorageMutation(async storage => {
+    const data = await storage.get(keys);
+    if (!current(data)) return;
+    const old = data.effective_web_usage_v1;
+    const prior = !old?.unverified && old?.apiBase === apiBase && old.week?.weekStart === weekStart && old.week.childId === childId
+      && old.week.sourceId === sourceId ? old.week : null;
+    if (response.ok && prior && response.value?.revision < prior.revision) return;
+    let week;
+    try {
+      if (!response.ok) throw Error();
+      week = checkWebWeek(response.value,{childId,sourceId,weekStart},prior);
+      const view = await effectiveWebView({...data,effective_web_usage_v1:{week,apiBase,version,validUntil:now+240000}},weekStart);
+      if (!view.invalid && !view.issues.length && current(data)) {
+        if (response.offer === 'legacy' && !week.days.length && !(prior && old.activated)) {
+          await storage.set({effective_web_usage_v1:{week,apiBase,version,failed:false,validUntil:now+240000}},{allowMaintenance:false});
+          return;
+        }
+        if (/^[0-9a-f-]{36}$/.test(response.offer)) candidate = week;
+      }
+    } catch {
+      if (!prior && response.errorCode === 'shared_access_unsupported') return;
+    }
+    if (!current(data)) return;
+    if (candidate && prior?.revision === candidate.revision && !old.failed && old.version===version && old.validUntil > now) return;
+    const cache = {week:week || prior || {schemaVersion:1,source:'web',sourceId,childId,localUserId:null,
+      assignmentVersion:null,weekStart,revision:0,days:[]},apiBase,failed:true,unverified:!week && !prior,
+      activated:!!(prior && old.activated)};
+    await storage.set({effective_web_usage_v1:cache},{allowMaintenance:false});
+  },options);
+  if (!candidate || generation !== effectiveReadGeneration) return;
+  // 网络往返不占用记账队列。确认返回后再次比对本地发布头和当前绑定。
+  const ack = await readCapturedSharedDeviceJson({deviceToken,apiBase},'/device/effective-usage-ack/v1',
+    {capability:'effective-usage-1.60.1',version,weekStart,revision:candidate.revision,challenge:response.offer});
+  await runStorageMutation(async storage => {
+    const data = await storage.get(keys), old = data.effective_web_usage_v1;
+    if (!current(data) || old?.apiBase !== apiBase || old.week?.revision !== candidate.revision) return;
+    let confirmed = false;
+    try {
+      checkWebWeek(old.week,{childId,sourceId,weekStart},candidate);
+      const view = await effectiveWebView({...data,effective_web_usage_v1:{week:candidate,apiBase,version,validUntil:now+240000}},weekStart);
+      confirmed = !view.invalid && !view.issues.length && ack.ok && ack.value?.weekStart === weekStart
+        && ack.value.revision === candidate.revision && (ack.value.state === 'active'
+          || (ack.value.state === 'legacy' && !old.activated && !candidate.days.length));
+    } catch { /* 待核 */ }
+    if (current(data)) await storage.set({effective_web_usage_v1:{week:candidate,apiBase,version,
+      activated:!!old.activated || ack.value?.state === 'active' || ack.value?.state === 'pending',
+      failed:!confirmed,validUntil:now+240000}},{allowMaintenance:false});
+  },options);
+}
+
 // ── Pull config ─────────────────────────────────────────────────────────────────
 
 /**
@@ -2114,6 +2193,7 @@ export async function syncNow(getConfigFn, saveConfigFn, updateDeclarativeRulesF
       statsUploaded = true; // monitoring disabled, intentionally skipped
     }
 
+    await refreshEffectiveWebUsage().catch(() => errors.push('effective_usage_sync_failed'));
     let quotaSynced = false;
     if (syncState.monitoringEnabled !== 0) {
       const currentConfig = await getConfigFn();
@@ -3667,6 +3747,22 @@ async function retryPendingDeviceAccountReconciliationsV2Shadow({ enabled = fals
     }
   }
   return result;
+}
+
+export async function readCloudQuotaProfileAccount(scope, weekStart) {
+  const base = '/device/accounts/v2/snapshot?weekStart=' + encodeURIComponent(weekStart);
+  const first = await readCapturedSharedDeviceJson(scope, base + '&page=0');
+  if (!first.ok || !first.value?.found) return null;
+  const pages = [first.value];
+  const count = first.value.pageCount;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 128) return null;
+  for (let page = 1; page < count; page++) {
+    const result = await readCapturedSharedDeviceJson(scope,
+      base + '&snapshotId=' + encodeURIComponent(first.value.snapshotId) + '&page=' + page);
+    if (!result.ok) return null;
+    pages.push(result.value);
+  }
+  return validateProfileAccountSnapshotPages(pages);
 }
 
 async function syncProfileAccountV2ShadowSnapshot({ enabled = false } = {}) {

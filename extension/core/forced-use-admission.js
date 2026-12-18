@@ -1,7 +1,6 @@
 import { readForcedUsePolicy, decideForcedUseAccess } from './forced-use-policy.js';
 import { buildForcedUseQuotaFacts, selectForcedUseQuotaFacts } from './forced-use-quota-facts.js';
 import { acknowledgeForcedUseReminderProgress } from './forced-use-reminder-progress.js';
-import { executionPlanQuotaFacts } from './usage-plan-execution.js';
 
 function signature(policy, facts, quotaBucket, advisoryWindow) {
   const selected = selectForcedUseQuotaFacts(facts, quotaBucket);
@@ -41,27 +40,17 @@ export function nextForcedUseWindow(config, quotaBucket, observedAt) {
 
 export function prepareForcedUseAdmission({ config, usage, dateKey, domain, quotaBucket, classification, observedAt,
   absoluteBlocks = [], advisoryWindow = null, reminderState = null, identityKey, ruleKey,
-  forcedUsageSeconds, executionPlan = null } = {}) {
+  forcedUsageSeconds } = {}) {
   const policy = readForcedUsePolicy(config);
   if (!policy.enabled) return { ok: true, action: 'legacy', reason: policy.reason || null };
-  let facts = classification === 'study' ? { ok: true, quotas: [] }
-    : executionPlan ? buildForcedUseQuotaFacts(config, usage, policy, {
-      date: dateKey, domain, quotaBucket: 'other', allowIncomplete: true,
-    })
+  const facts = classification === 'study' ? { ok: true, quotas: [] }
     : buildForcedUseQuotaFacts(config, usage, policy, { date: dateKey, domain, quotaBucket });
-  if (executionPlan && facts.ok) {
-    const overrun = config?.autonomyConfig?.quotaOverrunConfirmationRequired === false
-      ? { dailyRest: 0, weeklyRest: 0 } : policy.quotaOverrunMinutes;
-    facts = { ok: true, quotas: [...facts.quotas,
-      ...executionPlanQuotaFacts(executionPlan, quotaBucket, overrun)] };
-  }
-  const evaluationBucket = executionPlan && quotaBucket === 'composite' ? 'rest' : quotaBucket;
-  const decision = decideForcedUseAccess({ policy, quotaFacts: facts, quotaBucket: evaluationBucket,
+  const decision = decideForcedUseAccess({ policy, quotaFacts: facts, quotaBucket,
     absoluteBlocks, advisoryWindow, reminderState, identityKey, dateKey,
     ruleKey, forcedUsageSeconds });
   if (!decision.ok) return decision;
   if (decision.action === 'block') return decision;
-  const policySignature = signature(policy, facts, evaluationBucket, advisoryWindow);
+  const policySignature = signature(policy, facts, quotaBucket, advisoryWindow);
   if (!policySignature) return { ok: false, action: 'block', reasons: ['quota_bucket_unavailable'] };
   const presentation = {
     kind: decision.kind,

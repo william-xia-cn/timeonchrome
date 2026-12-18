@@ -1,7 +1,6 @@
 // background-new.js — 完整 wiring 入口
 
 import { initSignal } from './core/signal.js';
-import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution } from './product/usage-plan-runtime.js';
 import { initCompositePageObserver } from './infra/composite-page-observer.js';
 import { initSharedReminderContentBridge } from './product/shared-reminder-content-bridge.js';
 import { initSharedAccessPolicyV2Reader } from './infra/shared-access-policy-reader.js';
@@ -80,7 +79,6 @@ initCompositePageObserver();
 initSharedReminderContentBridge();
 let sourceStatisticsShadow = null;
 initApplicationIdentityBinding({ identityAllowed: isMonitoringEnabled, onIdentityReady: () => {
-  void flushUsagePlanNativeRefresh().catch(() => {});
   sourceStatisticsShadow?.invalidate();
   return sourceStatisticsShadow?.refresh({ force: true });
 } });
@@ -136,24 +134,31 @@ const forcedUsePrompt = createForcedUsePromptRuntime({
     if (prompt.admission.identityKey !== await readScheduleConfirmationScope()) return { action: 'block' };
     const tab = await chrome.tabs.get(prompt.tabId).catch(() => null);
     if (!tab?.url || !/^https?:\/\//i.test(tab.url)
-      || new URL(tab.url).hostname !== prompt.host) return { action: 'block' };
+      || extractDomain(tab.url) !== prompt.host) return { action: 'block' };
     const decision = await handleModeEvent({ type: 'ACCESS_OBSERVED', tabId: tab.id, url: tab.url,
       foreground: tab.active === true, source: 'forced_use_confirmation_recheck',
       monitoringEnabled: getSyncState().monitoringEnabled });
     if (decision?.accountingUnavailable === true && decision.access === 'allow') {
       return { accountingUnavailable: true };
     }
-    return decision?.access === 'forced_confirmation' ? decision.forcedAdmission : { action: 'block' };
+    if (decision?.access === 'allow') return { action: 'allow' };
+    if (decision?.access === 'forced_confirmation') return decision.forcedAdmission;
+    return { action: 'block', reminder: decision?.reminder };
   },
   onAccepted: async () => ({ ok: true }),
   persistGrant: grant => persistForcedUseGrantEvidence(grant),
   closeGrants: (host, endedAt) => closeForcedUseGrantEvidence(host, endedAt),
-  block: async (prompt, reason) => {
+  block: async (prompt, reason, reminder) => {
     const tab = await chrome.tabs.get(prompt.tabId).catch(() => null);
     if (!tab?.url || !/^https?:\/\//i.test(tab.url)
-      || new URL(tab.url).hostname !== prompt.host) return { ok: true, skipped: 'target_changed' };
-    await redirectToReminder(tab.id, prompt.host, 'forced_use_confirmation_blocked', null,
-      { confirmationFailure: reason, targetUrl: tab.url });
+      || extractDomain(tab.url) !== prompt.host) return { ok: true, skipped: 'target_changed' };
+    if (reminder?.reason) {
+      await redirectToReminder(tab.id, prompt.host, reminder.reason, null,
+        { ...reminder.params, targetUrl: tab.url });
+    } else {
+      await redirectToReminder(tab.id, prompt.host, 'forced_use_confirmation_blocked', null,
+        { confirmationFailure: reason, targetUrl: tab.url });
+    }
     return { ok: true };
   },
 });
@@ -395,12 +400,6 @@ function syncNowWithRuntimeEffects(options = {}, source = 'cloud_sync') {
     afterClassificationSync: (payload = {}) => runPostClassificationSyncEffects({
       source: payload.source || source,
     }),
-  }).then(async result => {
-    if (await refreshUsagePlanExecution() === 'adopted') {
-      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-      if (tab?.id) await reevaluateTabById(tab.id, { source: 'usage_plan_execution_refresh' }).catch(() => {});
-    }
-    return result;
   });
 }
 
@@ -1034,15 +1033,16 @@ async function getPopupLocalSnapshot(tabHint = null) {
   if (getQuotaAccountingVersion(popupConfig) === 2) {
     const usage = await getQuotaUsageForConfig(popupConfig, getDateKey());
     snapshot.quotaReadModel = usage?.quotaReadModel || null;
-    if (usage?.ok !== false) {
+    if (usage?.quotaReadModel?.source === 'cloud_confirmed' || usage?.ok !== false) {
       snapshot.stats = {
         ...snapshot.stats,
-        studySeconds: usage.studySeconds,
-        restSeconds: usage.restSeconds,
-        compositeSeconds: usage.compositeSeconds,
-        onlineSeconds: usage.totalSeconds,
+        studySeconds: usage?.ok === false ? null : (usage?.studySeconds ?? null),
+        restSeconds: usage?.ok === false ? null : (usage?.restSeconds ?? null),
+        compositeSeconds: usage?.ok === false ? null : (usage?.compositeSeconds ?? null),
+        onlineSeconds: usage?.ok === false ? null : (usage?.totalSeconds ?? null),
       };
-      snapshot.config.quotaState = buildQuotaStateFromUsage(popupConfig, usage, getDateKey());
+      snapshot.config.quotaState = usage?.ok === false ? { accountingUnavailable: true }
+        : buildQuotaStateFromUsage(popupConfig, usage, getDateKey());
     } else {
       snapshot.config.quotaState = { accountingUnavailable: true };
     }

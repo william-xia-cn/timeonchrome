@@ -1,6 +1,7 @@
 // Read-only projection of the existing web V2 accounting outputs for BrowserBridge v3.
 // This module never writes or settles usage_segments_v1 or daily_usage_stats_v1.
 
+import { effectiveWebView, retainedDayStillCurrent } from '../core/effective-web-usage.js';
 import { buildLocalQuotaProjectionV2 } from '../core/quota-read-model-v2.js';
 import { getBeijingWeekPeriod } from '../core/profile-account-v2.js';
 import { splitSegmentByLocalHour } from '../core/usage-segments.js';
@@ -49,11 +50,11 @@ function dayKeys(weekStart, throughDate) {
 }
 
 export async function buildAuthoritativeDailySnapshots({
-  statsByDate = {}, segmentsById = {}, compactCorrections = [], correctionEvidence = null,
+  effective = null, statsByDate = {}, segmentsById = {}, compactCorrections = [], correctionEvidence = null,
   deviceId = null, weekStart, weekEnd, throughDate, now = Date.now(), intervalEvidenceByDate = {},
 } = {}) {
   const local = buildLocalQuotaProjectionV2(statsByDate, {
-    date: throughDate, weekStart, weekEnd, deviceId, corrections: compactCorrections,
+    date: throughDate, weekStart, weekEnd, deviceId, corrections: compactCorrections, effective,
   });
   const projectedDays = new Map(local.days.map((day) => [day.date, day]));
   const intervalsByDate = new Map();
@@ -101,6 +102,14 @@ export async function buildAuthoritativeDailySnapshots({
     }
     if (byDate.size > 0) inWeekSourceCount += 1;
     for (const [date, dateSlices] of byDate) {
+      const replacement = effective?.intervals.get(segmentId);
+      if (replacement && effective.coveredDates.has(date)) {
+        if (!intervalsByDate.has(date)) intervalsByDate.set(date,[]);
+        for (const p of replacement) intervalsByDate.get(date).push({
+          startMs:p.startMs,endMs:p.endMs,creditedSeconds:p.seconds,quotaBucket:p.bucket,
+        });
+        continue;
+      }
       const correction = correctionBySegmentDate.get(`${segmentId}\0${date}`);
       const originalBucket = String(segment.quotaBucketAtTime || segment.quotaBucket || segment.mode || 'unknown');
       const creditedTotal = dateSlices.reduce((sum, slice) => sum + seconds(slice.durationSeconds), 0);
@@ -133,7 +142,7 @@ export async function buildAuthoritativeDailySnapshots({
   }
   for (const issue of local.correctionIssues || []) {
     const row = (compactCorrections || []).find((item) => item.id === issue.id);
-    if (row?.date) addReason(row.date, 'AUTHORITATIVE_CORRECTION_INCOMPLETE');
+    if (issue.date || row?.date) addReason(issue.date || row.date, 'AUTHORITATIVE_CORRECTION_INCOMPLETE');
   }
   const snapshots = [];
   for (const date of dayKeys(weekStart, throughDate)) {
@@ -143,14 +152,20 @@ export async function buildAuthoritativeDailySnapshots({
       .map(([bucket, value]) => [bucket, seconds(value)]).filter(([, value]) => value > 0));
     let intervals = (intervalsByDate.get(date) || []).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
     const reasons = new Set(reasonsByDate.get(date) || []);
-    const recovered = intervalEvidenceByDate[date];
+    const retained = !effective?.invalid && effective?.retainedDays?.get(date);
+    const recovered = effective?.coveredDates.has(date) && !retained ? null : intervalEvidenceByDate[date];
     let recoveredValid = false;
     if (recovered && activeSeconds > 0 && recovered.date === date
       && recovered.weekStart === weekStart && recovered.weekEnd === weekEnd
       && typeof recovered.revision === 'string' && Array.isArray(recovered.items)) {
       const replacement = [];
-      let valid = true;
+      let valid = !retained || recovered.revision === `effective:${effective.revision}:${retained.baseRevision}:${retained.rawFactHash}`;
+      // V3 无目标 ID。按原段完整拆时序列核销，不能把临近的同桶时长拼成一笔更正。
+      const sequences = new Set();
       for (const row of recovered.items) {
+        if (retained && (row.endMs > retained.settledThroughMs || row.startMs < statsByDate[date].dayStartMs
+          || !row.timezone || row.timezone !== statsByDate[date].timezone
+          || !Object.hasOwn(retained.buckets,row.quotaBucket))) { valid = false; break; }
         if (!Number.isSafeInteger(row.durationSeconds) || row.durationSeconds <= 0
           || !Number.isSafeInteger(row.startMs) || !Number.isSafeInteger(row.endMs)
           || row.endMs <= row.startMs || typeof row.quotaBucket !== 'string'
@@ -160,9 +175,20 @@ export async function buildAuthoritativeDailySnapshots({
           || slices.reduce((sum, slice) => sum + seconds(slice.durationSeconds), 0) !== row.durationSeconds) {
           valid = false; break;
         }
+        if (retained) sequences.add(JSON.stringify(slices.map(s => [s.startMs,s.endMs,s.durationSeconds,row.quotaBucket])));
         for (const slice of slices) if (slice.durationSeconds > 0) replacement.push({
           startMs: slice.startMs, endMs: slice.endMs, creditedSeconds: slice.durationSeconds, quotaBucket: row.quotaBucket,
         });
+      }
+      if (retained) {
+        const pieces = new Map();
+        for (const p of retained.intervals) {
+          if (!pieces.has(p.segmentId)) pieces.set(p.segmentId,[]);
+          pieces.get(p.segmentId).push([p.startMs,p.endMs,p.seconds,p.bucket]);
+        }
+        for (const sequence of pieces.values()) {
+          if (!sequences.delete(JSON.stringify(sequence.sort((a,b) => a[0]-b[0])))) valid = false;
+        }
       }
       // Known local evidence cannot be contradicted by fallback, even when totals happen to match.
       const key = (row) => JSON.stringify([row.startMs, row.endMs, row.creditedSeconds, row.quotaBucket]);
@@ -194,7 +220,7 @@ export async function buildAuthoritativeDailySnapshots({
         reasons.add('SOURCE_ACTIVE_OUTSIDE_WEEK');
       }
     }
-    if (!evidenceValid) reasons.add('CORRECTION_EVIDENCE_UNAVAILABLE');
+    if (!evidenceValid && !effective?.coveredDates.has(date)) reasons.add('CORRECTION_EVIDENCE_UNAVAILABLE');
     if (day.complete !== true) reasons.add('AUTHORITATIVE_STATS_INCOMPLETE');
     if (!recoveredValid && seconds(statsByDate[date]?.compactedByChannel?.active) > 0) reasons.add('COMPACTED_INTERVAL_MISSING');
     if (intervals.length > 500) reasons.add('EVIDENCE_INTERVAL_LIMIT');
@@ -218,7 +244,8 @@ export async function buildAuthoritativeDailySnapshots({
     }
     const statisticsRevision = await digest(statsByDate[date] || null);
     const correctionRevision = await digest({
-      sourceRevision: evidenceValid ? correctionEvidence.revision : 'unavailable',
+      sourceRevision: effective?.coveredDates.has(date) ? 'effective:' + effective.revision
+        : evidenceValid ? correctionEvidence.revision : 'unavailable',
       compact: (compactCorrections || []).filter((row) => row.date === date),
       evidence: evidenceValid ? correctionEvidence.items.filter((row) => row.date === date) : [],
       intervalEvidenceRevision: recoveredValid ? recovered.revision : null,
@@ -238,29 +265,65 @@ export async function buildAuthoritativeDailySnapshots({
 export async function readCurrentWeekBrowserSnapshots(now = Date.now()) {
   const throughDate = new Date(now + 8 * 3_600_000).toISOString().slice(0, 10);
   const { weekStart, weekEnd } = getBeijingWeekPeriod(throughDate);
-  const stored = await chrome.storage.local.get([
-    'daily_usage_stats_v1', 'usage_segments_v1', 'guardian_config', 'usage_compacted_facts_v1',
-  ]);
+  const readKeys = [
+    'daily_usage_stats_v1', 'usage_segments_v1', 'guardian_config',
+    'stats_sync_outbox_v1','target_stats_sync_outbox_v1','hourly_stats_sync_outbox_v1','hourly_target_stats_sync_outbox_v1',
+      'browser_bridge_v2_state_v1','usage_settlement_journal_v1','usage_compacted_facts_v1',
+    'effective_web_usage_v1', 'device_account_v2_state', 'usage_segments_index_v1', 'ledger_binding_scope_v1','cloud_device_id','cloud_profile_id','segment_sync_outbox_v1',
+  ];
+  const stored = await chrome.storage.local.get(readKeys);
   const sync = getSyncState();
   const deviceId = sync?.deviceId || null;
   let correctionEvidence = null;
   try { correctionEvidence = await readDeviceCorrectionEvidenceWeek(); } catch (_) { /* Incomplete, never guessed. */ }
+  const effective = stored.effective_web_usage_v1 ? await effectiveWebView(stored,weekStart) : null;
+  if (effective?.revision !== undefined) {
+    if (deviceId !== stored.cloud_device_id || sync.profileId !== stored.cloud_profile_id) throw Error('bridge_scope_changed');
+    if (correctionEvidence) correctionEvidence = { ...correctionEvidence,
+      items:correctionEvidence.items.filter(c=>!effective.coveredDates.has(c.date)) };
+  }
   const options = {
-    statsByDate: stored.daily_usage_stats_v1 || {},
+    effective, statsByDate: effective?.daily || stored.daily_usage_stats_v1 || {},
     segmentsById: stored.usage_segments_v1 || {},
-    compactCorrections: stored.guardian_config?.usageAccountingCorrectionsV1 || [],
+    compactCorrections: effective?.corrections || stored.guardian_config?.usageAccountingCorrectionsV1 || [],
     correctionEvidence, deviceId, weekStart, weekEnd, throughDate, now,
   };
   const snapshots = await buildAuthoritativeDailySnapshots(options);
   const intervalEvidenceByDate = {};
   for (const snapshot of snapshots) {
-    if (snapshot.activeSeconds > 0 && snapshot.incompleteReasonCodes.some((reason) =>
+    const retained = !effective?.invalid && effective?.retainedDays?.has(snapshot.date);
+    if ((retained || !effective?.coveredDates.has(snapshot.date)) && snapshot.activeSeconds > 0 && snapshot.incompleteReasonCodes.some((reason) =>
       reason === 'EVIDENCE_TOTAL_MISMATCH' || reason === 'COMPACTED_INTERVAL_MISSING'
       || reason === 'CORRECTION_SEGMENT_MISSING')) {
-      try { intervalEvidenceByDate[snapshot.date] = await readDeviceIntervalEvidenceDay(snapshot.date); }
+      try {
+        intervalEvidenceByDate[snapshot.date] = retained
+          ? await readDeviceIntervalEvidenceDay(snapshot.date,effective.revision)
+          : await readDeviceIntervalEvidenceDay(snapshot.date);
+      }
       catch (_) { /* Failure is isolated to the shadow; original accounting is untouched. */ }
     }
   }
-  return Object.keys(intervalEvidenceByDate).length
-    ? buildAuthoritativeDailySnapshots({ ...options, intervalEvidenceByDate }) : snapshots;
+  const result = Object.keys(intervalEvidenceByDate).length
+    ? await buildAuthoritativeDailySnapshots({ ...options, intervalEvidenceByDate }) : snapshots;
+  if (effective?.revision !== undefined) {
+    const recovered = Object.keys(intervalEvidenceByDate).filter(date=>effective.retainedDays?.has(date));
+    const latest = await chrome.storage.local.get(recovered.length ? [...readKeys,'cloud_device_token']
+      : ['cloud_profile_id','cloud_device_id','effective_web_usage_v1']);
+    if (latest.cloud_profile_id !== stored.cloud_profile_id || latest.cloud_device_id !== deviceId
+      || latest.effective_web_usage_v1?.week?.revision !== effective.revision
+      || latest.effective_web_usage_v1?.failed !== stored.effective_web_usage_v1.failed) throw Error('bridge_scope_changed');
+    if (recovered.length) {
+      const current = getSyncState();
+      if (sync.deviceToken !== latest.cloud_device_token || current.deviceToken !== sync.deviceToken
+        || current.profileId !== sync.profileId || current.deviceId !== deviceId || current.apiBase !== sync.apiBase
+        || current.apiBase !== latest.effective_web_usage_v1.apiBase) throw Error('bridge_scope_changed');
+      for (const date of recovered) {
+        if (!retainedDayStillCurrent(latest,stored,effective.retainedDays.get(date))) {
+          const index = snapshots.findIndex(row=>row.date === date);
+          result[index] = snapshots[index]; // 恢复前未取得区间的原待核快照
+        }
+      }
+    }
+  }
+  return result;
 }

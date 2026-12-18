@@ -39,7 +39,8 @@ export function createSharedForcedUseCoordinatorV2({ enabled = false, readDecisi
         return { ok: false };
       }
       const model = await readModel(admission.dateKey);
-      if (!model?.ok || model.policyIdentity.policyHash !== admission.policyIdentity.policyHash) return { ok: false };
+      if (!model?.ok || model.policyIdentity.policyHash !== admission.policyIdentity.policyHash
+        || model.pendingQuotaReasons?.some(reason => admission.reasons.includes(reason))) return { ok: false };
       const win = await windows.get(tab.windowId);
       current = { tab, admission, model };
       const pendingEntry = admission.reasons.length > 0 && (!hasConfirmation(admission) || bridge?.inspect().displayed);
@@ -68,7 +69,8 @@ export function createSharedForcedUseCoordinatorV2({ enabled = false, readDecisi
       const after = activity.inspect(), latestState = bridge.inspect().state;
       return { connectionCurrent: readLease() === before.leaseId && before.leaseId === after.leaseId && after.owned,
         leaseId: after.leaseId, activityId: after.activityId,
-        restEligible: tab?.id === target.id && tab.windowId === target.windowId && tab.url === target.url
+        restEligible: model?.ok === true && !model.pendingQuotaReasons?.some(reason => state.reasonCodes?.includes(reason))
+          && tab?.id === target.id && tab.windowId === target.windowId && tab.url === target.url
           && tab.active === true && win.focused === true && win.state !== 'minimized'
           && before.activityId === after.activityId && current?.admission.ruleKey === state.ruleScopeKey
           && (fact.active === true || latestState?.roundId === state.roundId),

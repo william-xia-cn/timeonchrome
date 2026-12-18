@@ -33,8 +33,6 @@ import { readForcedUseDay, ensureForcedUseContributions } from '../infra/forced-
 import { readForcedUsePromptProgress } from './forced-use-prompt.js';
 import { prepareSharedForcedUseAdmission, hasApplicableSharedQuota } from '../core/shared-forced-use-admission.js';
 import { hasSharedForcedUseConfirmation } from './shared-forced-use-v2.js';
-import { selectUsagePlanExecution } from './usage-plan-runtime.js';
-import { usagePlanFacts } from '../core/usage-plan-execution.js';
 
 export const REST_EXIT_GRACE_MS = 30_000;
 
@@ -812,16 +810,9 @@ async function handleAccessObserved(event = {}) {
     isTemporaryCompositeDomain
   );
   const advisory = config?.autonomyConfig?.timeWindowAdvisoryEnabled === true;
+  const scheduleContext = scheduleConfirmationContext(config, siteClassification.classification, Number(event.tabId), url, nowMs, siteClassification);
   const natureMode = isStudyDomain ? 'study' : isRestricted ? 'rest' : isCompositeDomain ? 'composite' : null;
-  const executionPlan = natureMode === 'composite' || natureMode === 'rest' ? await selectUsagePlanExecution(nowMs) : null;
-  const planFacts = usagePlanFacts(executionPlan, natureMode);
-  const scheduleContext = planFacts ? (!planFacts.windowOpen && advisory && Number.isInteger(tabId) ? {
-    tabId, host: domain, mode: natureMode, classification: siteClassification.classification,
-    key: JSON.stringify([scheduleConfirmationRuleIdentity(siteClassification, domain),
-      executionPlan.date, natureMode, executionPlan.plan[natureMode]]),
-  } : null) : scheduleConfirmationContext(config, siteClassification.classification, Number(event.tabId), url, nowMs, siteClassification);
-  const independentWindow = planFacts ? (!planFacts.windowOpen && { reason: reminderReasonForModeWindow(natureMode) })
-    : natureMode && scheduleBlockedReminderForRequestedMode(natureMode, config, new Date(nowMs));
+  const independentWindow = natureMode && scheduleBlockedReminderForRequestedMode(natureMode, config, new Date(nowMs));
   if (independentWindow && !advisory) return baseDecision({ access: 'reminder',
     reminder: { reason: independentWindow.reason, params: {} }, domain, config });
   if (event.forceScheduleBlock === true && scheduleContext) {
@@ -854,9 +845,7 @@ async function handleAccessObserved(event = {}) {
   event.quotaEvidence = { evaluatedAt: nowMs, bucketReadStatus: quotaResult === null ? 'not_executed'
     : quotaResult?.usage?.ok === true ? 'ok' : 'unknown',
     usage: quotaResult?.usage || null, newState: quotaResult?.newState || null };
-  const originalQuotaState = quotaResult?.newState || config.quotaState || {};
-  const quotaState = planFacts ? { ...originalQuotaState,
-    undeterminedLocked: false, restLocked: false } : originalQuotaState;
+  const quotaState = quotaResult?.newState || config.quotaState || {};
   const lockedDomains = quotaResult?.accountingVersion === 2
     ? (quotaResult.lockedDomains || [])
     : (config.lockedDomains || []);
@@ -871,7 +860,7 @@ async function handleAccessObserved(event = {}) {
   }
 
   const sharedV2 = quotaResult?.sharedModel?.policy?.schemaVersion === 2;
-  if (!planFacts && (quotaResult?.accountingUnavailable === true || quotaResult?.ok === false) && !sharedV2) {
+  if ((quotaResult?.accountingUnavailable === true || quotaResult?.ok === false) && !sharedV2) {
     return accountingFailure('quota_read', 'quota_read_unavailable');
   }
 
@@ -893,7 +882,7 @@ async function handleAccessObserved(event = {}) {
     });
   }
 
-  const forcedPolicy = (!quotaResult?.sharedRuntime || sharedV2) && (planFacts || quotaResult?.accountingVersion === 2)
+  const forcedPolicy = (!quotaResult?.sharedRuntime || sharedV2) && quotaResult?.accountingVersion === 2
     ? readForcedUsePolicy(config) : { enabled: false };
   const scheduleConfirmed = !forcedPolicy.enabled && scheduleContext
     ? await hasScheduleConfirmation(scheduleContext) : false;
@@ -913,7 +902,7 @@ async function handleAccessObserved(event = {}) {
       const mode = await getCurrentModeSnapshot(config, monitoringEnabled);
       forcedAdmission = prepareSharedForcedUseAdmission({ config, usage: quotaResult.usage, dateKey,
         domain, quotaBucket, classification: siteClassification.classification, identityKey, ruleKey,
-        policyIdentity: quotaResult.sharedModel.policyIdentity, observedAt: nowMs, executionPlan,
+        policyIdentity: quotaResult.sharedModel.policyIdentity, observedAt: nowMs,
         advisoryWindow: scheduleContext ? { active: true, id: 'timeWindow' } : null,
         restrictedEntry: isRestricted && config?.autonomyConfig?.restrictedEntryConfirmationRequired !== false
           && mode.mode !== 'rest' && !isRestExitGraceActive({ restExitGraceUntilMs: mode.restExitGraceUntilMs, nowMs }) });
@@ -932,10 +921,10 @@ async function handleAccessObserved(event = {}) {
     const windowFact = scheduleContext ? { active: true, id: 'timeWindow', key: scheduleContext.key,
       usedSeconds: derived.ok ? derived.byCauseSeconds.timeWindow || 0 : null,
       maxSeconds: null } : null;
-    forcedAdmission = prepareForcedUseAdmission({ config, usage: quotaResult?.usage, dateKey,
+    forcedAdmission = prepareForcedUseAdmission({ config, usage: quotaResult.usage, dateKey,
       domain, quotaBucket, advisoryWindow: windowFact, reminderState: progress,
       identityKey, ruleKey, forcedUsageSeconds: derived.ok ? derived.seconds : null,
-      classification: siteClassification.classification, observedAt: nowMs, executionPlan });
+      classification: siteClassification.classification, observedAt: nowMs });
     }
     if (forcedAdmission.action === 'block' || forcedAdmission.ok === false) {
       const reasons = forcedAdmission.reasons || [];
@@ -953,7 +942,7 @@ async function handleAccessObserved(event = {}) {
       return baseDecision({ access: 'forced_confirmation', forcedAdmission, domain, config,
         classification: siteClassification.classification });
     }
-    if (quotaBucket === 'composite' && !executionPlan) {
+    if (quotaBucket === 'composite') {
       const facts = sharedV2 && !hasApplicableSharedQuota(config, quotaBucket, domain, dateKey)
         ? { ok: true, quotas: [] }
         : buildForcedUseQuotaFacts(config, quotaResult.usage, forcedPolicy, { date: dateKey, domain,
@@ -967,28 +956,21 @@ async function handleAccessObserved(event = {}) {
     }
   }
 
-  if (planFacts?.reasons.length && !forcedPolicy.enabled) {
-    return baseDecision({ access: 'reminder', domain, config,
-      reminder: { reason: planFacts.reasons.includes('weeklyRest') ? 'weekly_rest_locked' : 'daily_rest_locked', params: {} } });
-  }
   const modeSnapshot = await getCurrentModeSnapshot(config, monitoringEnabled);
   const currentMode = modeSnapshot.mode;
   const windowCheckAt = new Date(nowMs);
   const hasModeWindows = hasTimeWindowsDaily(config);
-  const sharedWindow = mode => planFacts ? { allowed: true } : getModeWindowStatus(config, mode, windowCheckAt);
+  const sharedWindow = mode => getModeWindowStatus(config, mode, windowCheckAt);
   const studyWindow = advisory ? { allowed: true } : sharedWindow('study');
   const compositeWindow = advisory ? { allowed: true } : sharedWindow('composite');
   const restWindow = advisory ? { allowed: true } : sharedWindow('rest');
-  const legacyScheduleAllowed = planFacts || hasModeWindows || !config.schedule?.enabled
+  const legacyScheduleAllowed = hasModeWindows || !config.schedule?.enabled
     ? true
     : isWithinSchedule(config.schedule, windowCheckAt);
   const quotaRemaining = await computeQuotaRemainingSnapshot(config, quotaResult?.usage || null);
-  const remainingCompositeSeconds = isCompositeDomain && !planFacts
+  const remainingCompositeSeconds = isCompositeDomain
     ? forcedPolicy.enabled ? forcedCompositeRemaining : quotaRemaining.compositeSeconds : null;
-  const planRestBalances = [executionPlan?.balance?.dayRemainingSeconds,
-    executionPlan?.balance?.weekRemainingSeconds].filter(Number.isSafeInteger);
-  const remainingRestSeconds = planFacts ? (planRestBalances.length ? Math.min(...planRestBalances) : null)
-    : quotaRemaining.restSeconds;
+  const remainingRestSeconds = quotaRemaining.restSeconds;
   const route = evaluateModeRoute({
     currentMode,
     restExitGraceUntilMs: modeSnapshot.restExitGraceUntilMs,

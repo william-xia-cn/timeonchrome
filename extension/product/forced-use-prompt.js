@@ -82,10 +82,20 @@ export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted
     catch (_) { return { accountingUnavailable: true }; }
   };
 
+  async function dismissObsoletePrompt(state) {
+    const { prompt } = state;
+    try { await write({ ...state, prompt: null }); }
+    catch (_) { return permitAfterAccountingFailure(state, 'prompt_write_failed'); }
+    await dismiss(prompt, true);
+    report(prompt, 'no_longer_required', { blocked: false });
+    return { ok: true, action: 'continue', reason: 'confirmation_no_longer_required' };
+  }
+
   async function end(state, reason, checkedAdmission) {
     const prompt = state.prompt;
     if (!prompt) return { ok: true, skipped: 'no_prompt' };
     const latest = checkedAdmission || await checked(prompt);
+    if (latest?.action === 'allow' && reason !== 'user_end') return dismissObsoletePrompt(state);
     if (latest?.action !== 'block' && (latest?.accountingUnavailable === true
       || state.accountingReadFailed || releasedToken === prompt.token)) {
       return permitAfterAccountingFailure(state, 'confirmation_read_failed');
@@ -108,7 +118,8 @@ export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted
       if (latest?.action !== 'block') return permitAfterAccountingFailure(state, 'prompt_write_failed');
       report(prompt, 'accounting_cleanup_failed', { ok: false, causeCode: 'prompt_write_failed' });
     }
-    const result = await block(prompt, reason);
+    if (latest?.action === 'block' && latest.reminder?.reason) reason = 'hard_limit';
+    const result = await block(prompt, reason, latest?.reminder);
     if (result?.ok === false) return reject(prompt, 'forced_use_block_failed');
     await dismiss(prompt);
     report(prompt, 'ended', { reason, blocked: true });
@@ -184,6 +195,7 @@ export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted
       return reject(prompt, 'confirmation_text_required');
     }
     const latest = await checked(prompt);
+    if (latest?.action === 'allow') return dismissObsoletePrompt(state);
     if (latest?.action === 'block') return end(state, 'hard_limit', latest);
     if (latest?.accountingUnavailable === true || state.accountingReadFailed || releasedToken === prompt.token) {
       return permitAfterAccountingFailure(state, 'confirmation_read_failed');
@@ -304,6 +316,7 @@ export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted
     if (state.sharedRuntimeSuspended === true) return { ok: true, skipped: 'independent_prompt_suspended' };
     if (!prompt) return { ok: true, skipped: 'no_prompt' };
     const latest = await checked(prompt);
+    if (latest?.action === 'allow') return dismissObsoletePrompt(state);
     if (latest?.action === 'block') return end(state, 'hard_limit', latest);
     if (latest?.accountingUnavailable === true || state.accountingReadFailed || releasedToken === prompt.token) {
       return permitAfterAccountingFailure(state, 'confirmation_read_failed');

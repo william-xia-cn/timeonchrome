@@ -246,9 +246,13 @@ function productDaily(row, date, unit, snapshot) { return row ? row.dailySeconds
 function productKnown(row) { return row?.knownTotalSeconds ?? 0; }
 function productTotal(row, unit, snapshot) { return row ? row.totalSeconds : snapshot?.complete ? 0 : null; }
 function summarySeries(snapshot, today) {
-  return snapshot?.days.map(day => ({ date: day.date, label: day.date.slice(5), future: day.date > today,
-    categories: day.date > today ? {} : uiCategories(dayCategories(day)),
-    totalSeconds: day.date <= today && day.complete ? dayTotal(day) : null })) || [];
+  return snapshot?.days.map(day => {
+    const buckets = bucketDisplay.application({ durationUnit: 'seconds', complete: day.complete, applicationUsage: day.applicationUsage });
+    return { date: day.date, label: day.date.slice(5), future: day.date > today,
+      categories: day.date > today ? {} : uiCategories(dayCategories(day)),
+      effectiveRestSeconds: day.date <= today && buckets.complete ? buckets.values.rest : null,
+      totalSeconds: day.date <= today && day.complete ? dayTotal(day) : null };
+  }) || [];
 }
 // Display projection only, after strict wire validation. Never mutate the cached response.
 function throughToday(snapshot, today) {

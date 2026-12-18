@@ -11,6 +11,7 @@ import {
   getAdminUsageAnalysisView,
   getAdminDateKey,
 } from '../stats/admin-read-model.js';
+import { effectiveWebView } from '../core/effective-web-usage.js';
 import { createWebHourlyHistoryReader } from '../stats/web-hourly-history.js';
 import { buildEffectiveTimeQuota, weeklyRestLimitFromConfig } from '../core/quota-config.js';
 import { readQuotaReadModelV2 } from '../core/quota-read-model-v2.js';
@@ -1720,6 +1721,7 @@ function renderWeeklyRestSection() {
   const context = getQuotaCalendarContext();
   const isV2 = Number(config?.timeQuota?.accountingVersion) === 2;
   const model = isV2 && adminRulesCloudMeta.quotaReadModel?.ok
+    && !adminRulesCloudMeta.quotaReadModel.usage?.weekRestIncomplete
     ? adminRulesCloudMeta.quotaReadModel
     : null;
   const fact = !isV2 && isCloudQuotaStateFactCurrent(adminRulesCloudMeta.quotaFact, context)
@@ -1742,7 +1744,7 @@ function renderWeeklyRestSection() {
     : (fact ? `${formatBeijingDateTime(fact.computedAt)}（北京时间）` : '当前周事实不可用');
   const detailText = model
     ? `本机 ${formatSeconds(model.local?.weekRestSeconds || 0)} · 云端其他设备已确认 ${formatSeconds(model.otherDevices?.weekRestSeconds || 0)} · 待确认 ${Number(model.pending?.segmentCount || 0)} 条`
-    : '旧版只读云端配额事实';
+    : isV2 ? '本周用量待核实' : '旧版只读云端配额事实';
 
   el.innerHTML = `
     <div class="rules-weekly-layout">
@@ -3603,6 +3605,14 @@ function setupUsageAnalysisControls() {
     usageAnalysisState.query = event.target.value || '';
     renderUsageAnalysisList(usageAnalysisLastView);
   });
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area !== 'local' || !['effective_web_usage_v1', 'cloud_device_id', 'cloud_profile_id', 'cloud_device_token']
+      .some(key => Object.hasOwn(changes, key))) return;
+    if (document.getElementById('page-stats')?.classList.contains('active')) void renderStatsPage({ force: true, retain: true });
+    if (document.getElementById('page-rules')?.classList.contains('active')) {
+      void refreshAdminRulesCloudReadModel();
+    }
+  });
   document.getElementById('usage-analysis-app-refresh')?.addEventListener('click', () => renderStatsPage({ force: true, recheck: true }));
   setInterval(() => {
     if (document.visibilityState === 'visible' && document.getElementById('page-stats')?.classList.contains('active')) {
@@ -4041,8 +4051,10 @@ function renderUsageAnalysisView(view) {
 
 let statsReadSequence = 0;
 async function readWebHourlyContext() {
-  const values = await chrome.storage.local.get(['cloud_profile_id', 'cloud_device_id', 'cloud_device_token']);
-  return { profileId: values.cloud_profile_id, deviceId: values.cloud_device_id, bindingToken: values.cloud_device_token };
+  const values = await chrome.storage.local.get(['cloud_profile_id', 'cloud_device_id', 'cloud_device_token', 'effective_web_usage_v1']);
+  const cache = values.effective_web_usage_v1;
+  return { profileId: values.cloud_profile_id, deviceId: values.cloud_device_id, bindingToken: values.cloud_device_token,
+    effectiveRevision: cache?.week?.revision, effectiveFailed: cache?.failed };
 }
 async function requestWebHourlyHistory(path, deviceToken) {
   return fetch(`${API_BASE}${path}`, {
@@ -4114,7 +4126,7 @@ async function renderStatsPage({ force = false, retain = false, recheck = false 
     let usageView = await getView({
       mode: usageAnalysisState.mode,
       date: usageAnalysisState.date || undefined,
-      ...(application ? { force, recheck } : {}),
+      ...(application ? { force, recheck } : { effectiveWebView }),
     });
     if (sequence !== statsReadSequence) return;
     if (webContext && JSON.stringify(webContext) !== JSON.stringify(await readWebHourlyContext())) return;

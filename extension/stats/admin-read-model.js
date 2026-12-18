@@ -236,7 +236,7 @@ function convertDailyStatsToLegacyShape(dayStats) {
         restSeconds += Math.max(0, Number(bucketMap.rest) || 0);
         lockedSeconds += Math.max(0, Number(bucketMap.locked) || 0);
       };
-      const displayCategory = targetDisplayCategory(ts);
+      const displayCategory = ts.effectiveUsage ? null : targetDisplayCategory(ts);
       if (displayCategory === 'study') studySeconds += online;
       else if (displayCategory === 'composite') compositeSeconds += online;
       else if (displayCategory === 'rest') restSeconds += online;
@@ -431,7 +431,7 @@ function targetDisplayCategory(stat) {
 function targetBorrowedRestSeconds(stat) {
   const displayCategory = targetDisplayCategory(stat);
   if (displayCategory !== 'composite') return 0;
-  const activeRest = Math.max(0, Number(stat?.activeByQuotaBucket?.rest) || 0);
+  const activeRest = Math.max(0, Number(stat?.originalRestSeconds ?? stat?.activeByQuotaBucket?.rest) || 0);
   const pipRest = Math.max(0, Number(stat?.pipByQuotaBucket?.rest) || 0);
   return activeRest + pipRest;
 }
@@ -504,7 +504,7 @@ function mediaDomainTotalSeconds(mediaStats = {}) {
 
 function applyTargetStatToCategories(categories, stat) {
   const activeSeconds = Math.max(0, Number(stat?.activeSeconds) || 0);
-  const displayCategory = targetDisplayCategory(stat);
+  const displayCategory = stat.effectiveUsage ? null : targetDisplayCategory(stat);
   if (displayCategory) {
     categories[displayCategory] += activeSeconds;
     return;
@@ -1169,7 +1169,16 @@ function buildSuspectSummary(segments) {
 }
 
 export async function getAdminUsageAnalysisView(options = {}) {
-  const storage = await readAdminStatsStorage();
+  const storage = await readAdminStatsStorage(['effective_web_usage_v1', 'device_account_v2_state', 'usage_segments_index_v1', 'ledger_binding_scope_v1', 'cloud_profile_id','cloud_device_id','segment_sync_outbox_v1',
+      'stats_sync_outbox_v1','target_stats_sync_outbox_v1','hourly_stats_sync_outbox_v1','hourly_target_stats_sync_outbox_v1',
+      'browser_bridge_v2_state_v1','usage_settlement_journal_v1','usage_compacted_facts_v1']);
+  let effective;
+  if (storage.effective_web_usage_v1) {
+    const anchor = options.date ? parseAdminDateKey(options.date) : new Date();
+    effective = await options.effectiveWebView(storage,getAdminDateKey(startOfAdminWeek(anchor)));
+    storage[DAILY_USAGE_STATS_KEY] = effective.daily;
+    storage[HOURLY_USAGE_STATS_KEY] = effective.hourly;
+  }
   const config = safeConfig(storage[CONFIG_KEY]);
   const dailyStats = storage[DAILY_USAGE_STATS_KEY] || {};
   const today = getAdminDateKey();
@@ -1181,6 +1190,25 @@ export async function getAdminUsageAnalysisView(options = {}) {
   const todayOverview = computeOverview(todayData, config, storage);
   const weekOverview = computeOverview(weekData, config, storage);
   const analysisView = buildUsageAnalysisView(storage, config, options);
+  if (effective?.revision !== undefined) {
+    const day = analysisView.range.from;
+    const affected = effective.coveredDates.has(day);
+    const missing = effective.invalid || effective.issues.some(issue => analysisView.range.mode === 'week' || issue.date === day);
+    analysisView.meta.effectiveRevision = effective.revision;
+    analysisView.hourlyRead.effectiveRevision = effective.revision;
+    analysisView.hourlyRead.effectivePending = !!missing;
+    if (missing) {
+      analysisView.meta.syncLabel += effective.offline ? ' · 未同步，仅显示已核实部分' : ' · 有效归属待核实，保留原用量';
+      analysisView.hourlyRead.complete = false;
+    } else if (affected) {
+      analysisView.hourlyRead.effective = true;
+      if (effective.retainedDays?.has(day)) {
+        analysisView.hourlyRead.retainedChanges = effective.retainedDays.get(day).changes;
+      }
+      analysisView.hourlyRead.complete &&= ANALYSIS_CATEGORY_KEYS.every(k =>
+        analysisView.chartSeries.reduce((sum,item)=>sum+(item.categories[k] || 0),0) === analysisView.categoryTotals[k]);
+    }
+  }
   return {
     ok: true,
     source: 'admin_read_model',

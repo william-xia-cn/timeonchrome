@@ -66,6 +66,11 @@ function softReminderTimeoutAction(config = {}) {
   return 'end_rest';
 }
 
+function knownDailyUsage(usage) {
+  return usage?.ok !== false && Number.isFinite(usage?.restSeconds)
+    && (Number.isFinite(usage.weekRestSeconds) || usage.weekRestIncomplete === true);
+}
+
 function remainingSeconds(limitMinutes, usedSeconds) {
   if (limitMinutes === null || limitMinutes === undefined) return null;
   return Math.max(0, Math.floor(Number(limitMinutes) * 60 - Math.max(0, Number(usedSeconds) || 0)));
@@ -273,9 +278,10 @@ async function continuePrompt(deps, state, reason, promptOverride = null, option
   } catch (_error) {
     usage = null;
   }
-  const knownUsage = usage?.ok !== false && Number.isFinite(usage?.restSeconds) && Number.isFinite(usage?.weekRestSeconds);
+  const knownUsage = knownDailyUsage(usage);
   const todayUsedSeconds = Math.max(0, knownUsage ? usage.restSeconds : Number(prompt.todayUsedSeconds) || 0);
-  const weekUsedSeconds = Math.max(0, knownUsage ? usage.weekRestSeconds : Number(prompt.weekUsedSeconds) || 0);
+  const weekUsedSeconds = usage?.weekRestIncomplete ? null
+    : Math.max(0, knownUsage ? usage.weekRestSeconds : Number(prompt.weekUsedSeconds) || 0);
   const dateKey = deps.getDateKey(new Date());
   const base = normalizeState({ ...state, prompt: null, deliveryDue: null }, dateKey,
     firstReminderMinutes(config), repeatReminderMinutes(config), todayUsedSeconds,
@@ -283,14 +289,14 @@ async function continuePrompt(deps, state, reason, promptOverride = null, option
   const covered = [...(prompt.reminders || [{ scope: 'daily', periodKey: state.dateKey }])];
   if (base.firstReminderMinutes !== null && todayUsedSeconds >= base.nextThresholdSeconds &&
       !covered.some(r => r.scope === 'daily')) covered.push({ scope: 'daily', periodKey: base.dateKey, softLimitMinutes: base.firstReminderMinutes });
-  if (base.weekly.firstReminderMinutes !== null && weekUsedSeconds >= base.weekly.nextThresholdSeconds &&
+  if (weekUsedSeconds !== null && base.weekly.firstReminderMinutes !== null && weekUsedSeconds >= base.weekly.nextThresholdSeconds &&
       !covered.some(r => r.scope === 'weekly')) covered.push({ scope: 'weekly', periodKey: base.weekly.weekKey, softLimitMinutes: base.weekly.firstReminderMinutes });
   if (covered.some((r) => r.scope === 'daily' && r.periodKey === base.dateKey) && base.firstReminderMinutes === (prompt.reminders?.find((r) => r.scope === 'daily')?.softLimitMinutes ?? prompt.softLimitMinutes)) {
     base.lastAcknowledgedUsageSeconds = todayUsedSeconds;
     base.nextThresholdSeconds = todayUsedSeconds + softReminderRepeatMinutes(base.acknowledgementCount || 0) * 60;
     base.acknowledgementCount = (base.acknowledgementCount || 0) + 1;
   }
-  if (covered.some((r) => r.scope === 'weekly' && r.periodKey === base.weekly.weekKey && r.softLimitMinutes === base.weekly.firstReminderMinutes)) {
+  if (weekUsedSeconds !== null && covered.some((r) => r.scope === 'weekly' && r.periodKey === base.weekly.weekKey && r.softLimitMinutes === base.weekly.firstReminderMinutes)) {
     base.weekly.lastAcknowledgedUsageSeconds = weekUsedSeconds;
     base.weekly.nextThresholdSeconds = weekUsedSeconds + softReminderRepeatMinutes(base.weekly.acknowledgementCount || 0) * 60;
     base.weekly.acknowledgementCount = (base.weekly.acknowledgementCount || 0) + 1;
@@ -377,7 +383,8 @@ function buildDeliveryDue({ state, context, firstMinutes, todayUsedSeconds, week
     todayUsedSeconds,
     todayRemainingSeconds: remainingSeconds(effectiveQuota.restMinutes, todayUsedSeconds),
     weekUsedSeconds,
-    weekRemainingSeconds: remainingSeconds(effectiveQuota.weeklyRestMinutes, weekUsedSeconds),
+    weekRemainingSeconds: weekUsedSeconds === null ? null : remainingSeconds(effectiveQuota.weeklyRestMinutes, weekUsedSeconds),
+    ...(weekUsedSeconds === null ? { usageKnown: false } : {}),
     timeoutAction,
   };
 }
@@ -450,19 +457,19 @@ export async function requestScheduleUsageConfirmation(schedule, options = {}) {
     const config = await deps.getConfig(), dateKey = deps.getDateKey(new Date(now));
     let usage;
     try { usage = await deps.getQuotaUsageView(dateKey, { config }); } catch { usage = null; }
-    const known = usage?.ok !== false && Number.isFinite(usage?.restSeconds) && Number.isFinite(usage?.weekRestSeconds);
+    const known = knownDailyUsage(usage);
     const today = known ? usage.restSeconds : null, week = known ? usage.weekRestSeconds : null;
     const first = firstReminderMinutes(config), weekly = restUsageReminderWeeklyConfigValue(config);
     const state = normalizeState(raw, dateKey, first, 60, today, weekly, week);
     const reminders = [];
     if (!sharedRuntimeSuspended && known && first !== null && today >= state.nextThresholdSeconds) reminders.push({ scope: 'daily', periodKey: dateKey,
       reminderKind: state.lastAcknowledgedUsageSeconds == null ? 'first' : 'repeat', softLimitMinutes: first, overageSeconds: Math.max(0, today - first * 60) });
-    if (!sharedRuntimeSuspended && known && weekly !== null && week >= state.weekly.nextThresholdSeconds) reminders.push({ scope: 'weekly', periodKey: state.weekly.weekKey,
+    if (!sharedRuntimeSuspended && known && Number.isFinite(week) && weekly !== null && week >= state.weekly.nextThresholdSeconds) reminders.push({ scope: 'weekly', periodKey: state.weekly.weekKey,
       reminderKind: state.weekly.lastAcknowledgedUsageSeconds == null ? 'first' : 'repeat', softLimitMinutes: weekly, overageSeconds: Math.max(0, week - weekly * 60) });
     const effectiveQuota = getEffectiveQuotaForDate(config, new Date(now)).todayEffectiveQuota;
     const due = { ...buildDeliveryDue({ state, context: { tab: { id: schedule.tabId } }, firstMinutes: first,
       todayUsedSeconds: today, weekUsedSeconds: week, effectiveQuota, timeoutAction: 'end_rest', now, reminders }),
-      schedule, identityScope: await readScheduleConfirmationScope(), confirmationKind: 'schedule', usageKnown: known };
+      schedule, identityScope: await readScheduleConfirmationScope(), confirmationKind: 'schedule', usageKnown: known && Number.isFinite(week) };
     return attemptDelivery(deps, await writeState({ ...state, deliveryDue: due }), now);
   });
 }
@@ -490,12 +497,12 @@ export async function evaluateRestUsageReminder(options = {}) {
     }
     let usage = null;
     try { usage = await deps.getQuotaUsageView(dateKey, { config }); } catch { usage = null; }
-    const usageKnown = usage?.ok !== false && Number.isFinite(usage?.restSeconds) && Number.isFinite(usage?.weekRestSeconds);
+    const usageKnown = knownDailyUsage(usage);
     if (!usageKnown && !scheduleDue && !currentState?.deliveryDue?.schedule) {
       return { ok: false, error: usage?.error || 'rest_usage_unavailable' };
     }
     const todayUsedSeconds = Math.max(0, usageKnown ? Number(usage.restSeconds) : 0);
-    const weekUsedSeconds = Math.max(0, usageKnown ? Number(usage.weekRestSeconds) : 0);
+    const weekUsedSeconds = usage?.weekRestIncomplete ? null : Math.max(0, usageKnown ? Number(usage.weekRestSeconds) : 0);
     let state = normalizeState(currentState, dateKey, firstMinutes, repeatMinutes, todayUsedSeconds, weeklyMinutes, weekUsedSeconds);
 
     if (state.prompt?.token) {
@@ -514,6 +521,10 @@ export async function evaluateRestUsageReminder(options = {}) {
       return { ok: true, skipped: 'disabled', state };
     }
 
+    if (weekUsedSeconds === null && !state.deliveryDue?.schedule && state.deliveryDue?.reminders?.some(r => r.scope === 'weekly')) {
+      state = await writeState({ ...state, deliveryDue: null });
+      await clearAlarm(REST_USAGE_REMINDER_RETRY_ALARM);
+    }
     if (state.deliveryDue?.token) {
       if (scheduleDue && !state.deliveryDue.schedule && state.deliveryDue.sourceTabId === scheduleDue.schedule.tabId) {
         state = await writeState({ ...state, deliveryDue: { ...state.deliveryDue,
@@ -532,7 +543,7 @@ export async function evaluateRestUsageReminder(options = {}) {
       scope: 'daily', periodKey: dateKey, reminderKind: state.lastAcknowledgedUsageSeconds == null ? 'first' : 'repeat',
       softLimitMinutes: firstMinutes, overageSeconds: Math.max(0, todayUsedSeconds - firstMinutes * 60),
     });
-    if (!sharedRuntimeSuspended && usageKnown && weeklyMinutes !== null && weekUsedSeconds >= state.weekly.nextThresholdSeconds) reminders.push({
+    if (!sharedRuntimeSuspended && usageKnown && weekUsedSeconds !== null && weeklyMinutes !== null && weekUsedSeconds >= state.weekly.nextThresholdSeconds) reminders.push({
       scope: 'weekly', periodKey: state.weekly.weekKey, reminderKind: state.weekly.lastAcknowledgedUsageSeconds == null ? 'first' : 'repeat',
       softLimitMinutes: weeklyMinutes, overageSeconds: Math.max(0, weekUsedSeconds - weeklyMinutes * 60),
     });
@@ -560,7 +571,7 @@ export async function evaluateRestUsageReminder(options = {}) {
       reminders,
     });
     if (scheduleDue) {
-      deliveryDue.usageKnown = usageKnown;
+      deliveryDue.usageKnown = usageKnown && weekUsedSeconds !== null;
       deliveryDue.schedule = scheduleDue.schedule;
       deliveryDue.identityScope = await readScheduleConfirmationScope();
       deliveryDue.confirmationKind = 'schedule_repeat';

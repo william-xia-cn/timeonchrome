@@ -139,7 +139,10 @@ export function createDailyRestReminder({ read, write, monitor, nativeMarker, na
     invalidate();
     if (admission) void tick(admission);
   }, onChanged(changes, area) {
+    const profile = changes.profile_account_v2_shadow_cache;
+    if (area === 'local' && profile?.newValue?.current?.completeness?.effectiveMissingDays
+      ?.some(row => row?.date === day(now()))) return invalidate();
     if (area === 'managed' || (area === 'local' && [...CONFIG_KEYS, 'cloud_device_token', 'cloud_monitoring_enabled',
-      'shared_access_policy_lkg_v2'].some(key => Object.hasOwn(changes, key)))) invalidate();
+      'shared_access_policy_lkg_v2', 'effective_web_usage_v1'].some(key => Object.hasOwn(changes, key)))) invalidate();
   } };
 }

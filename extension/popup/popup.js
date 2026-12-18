@@ -879,7 +879,9 @@ async function init(snapshotPromise = getPopupLocalSnapshotSafe()) {
   if (nameEl && childName) nameEl.textContent = childName + ' 的时间';
   renderCloudBindingNotice(snapshot?.cloudStatus || {});
 
-  const modeUsage = resolveModeUsageWithLive(stats, config, runtimeStatus);
+  const confirmedQuota = snapshot?.quotaReadModel?.source === 'cloud_confirmed';
+  const modeUsage = confirmedQuota ? stats : resolveModeUsageWithLive(stats, config, runtimeStatus);
+  const formatQuotaSeconds = seconds => seconds == null ? '—' : formatSeconds(seconds);
   renderModeButtons(runtimeStatus || {});
   renderRuntimeStatus(runtimeStatus || {});
   const {
@@ -905,14 +907,14 @@ async function init(snapshotPromise = getPopupLocalSnapshotSafe()) {
   const effectiveRestLimit = quota.restMinutes === null ? null : Math.max(0, Number(quota.restMinutes) * 60);
   const undeterminedLimit = quota.compositeMinutes === null ? null : Math.max(0, Number(quota.compositeMinutes) * 60);
   studyBtnValue.textContent = studyLimit !== null
-    ? `${formatSeconds(studySeconds)} / ${formatSeconds(studyLimit)}`
-    : `${formatSeconds(studySeconds)}`;
+    ? `${formatQuotaSeconds(studySeconds)} / ${formatSeconds(studyLimit)}`
+    : `${formatQuotaSeconds(studySeconds)}`;
   restBtnValue.textContent = effectiveRestLimit !== null
-    ? `${formatSeconds(restSeconds)} / ${formatSeconds(effectiveRestLimit)}`
-    : `${formatSeconds(restSeconds)}`;
+    ? `${formatQuotaSeconds(restSeconds)} / ${formatSeconds(effectiveRestLimit)}`
+    : `${formatQuotaSeconds(restSeconds)}`;
   compositeBtnValue.textContent = undeterminedLimit !== null
-    ? `${formatSeconds(compositeSeconds)} / ${formatSeconds(undeterminedLimit)}`
-    : `${formatSeconds(compositeSeconds)}`;
+    ? `${formatQuotaSeconds(compositeSeconds)} / ${formatSeconds(undeterminedLimit)}`
+    : `${formatQuotaSeconds(compositeSeconds)}`;
 
   // Usage metrics
   const onlineLimit = quota.onlineMinutes === null ? 0 : Math.max(0, Number(quota.onlineMinutes) * 60);
@@ -922,9 +924,9 @@ async function init(snapshotPromise = getPopupLocalSnapshotSafe()) {
   if (quotaBarsEl) {
     const appIconHtml = '<img class="popup-mini-logo" src="../icons/app-icon.png" alt="">';
     const metric = ({ icon, label, used, limit = 0, color = 'var(--accent)', locked = false, sub = '' }) => {
-      const pct = limit > 0 ? Math.min(100, Math.round(used / limit * 100)) : 0;
+      const pct = limit > 0 && used != null ? Math.min(100, Math.round(used / limit * 100)) : 0;
       const barColor = locked ? 'var(--danger)' : pct >= 90 ? 'var(--warn)' : color;
-      const valueText = limit > 0 ? `${formatSeconds(used)} / ${formatSeconds(limit)}` : formatSeconds(used);
+      const valueText = limit > 0 ? `${formatQuotaSeconds(used)} / ${formatSeconds(limit)}` : formatQuotaSeconds(used);
       const subText = locked ? '已用完' : sub;
       return `
         <div class="usage-metric${locked ? ' locked' : ''}">
@@ -947,10 +949,15 @@ async function init(snapshotPromise = getPopupLocalSnapshotSafe()) {
         color: 'var(--accent)',
         locked: qs.onlineLocked,
         sub: config?.timeQuota?.accountingVersion === 2
-          ? (snapshot?.quotaReadModel?.completeness?.cloudSnapshotAvailable ? '前台网页 · 本机＋云端已确认' : '前台网页 · 本机用量')
+          ? (snapshot?.quotaReadModel?.ok ? '前台网页 · 云端已确认' : '前台网页 · 云端额度暂不可用')
           : '前台网页和 PiP'
       })
     ];
+    const pending = snapshot?.quotaReadModel?.pending;
+    if (pending?.segmentCount || pending?.publicationPending) {
+      items.push(metric({ icon: appIconHtml, label: '网页用量待同步', used: pending.activeSeconds || null,
+        sub: '同步确认后计入额度' }));
+    }
     if (backendMediaSeconds > 0) {
       items.push(metric({
         icon: appIconHtml,

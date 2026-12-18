@@ -48,7 +48,7 @@ export function buildQuotaStateFromUsage(config = {}, usage = {}, dateKey = getQ
   const isLimited = (minutes) => minutes !== null && minutes !== undefined && Number.isFinite(Number(minutes));
 
   const restLockedByDay = isLimited(quota.restMinutes) && restMinutes >= Number(quota.restMinutes);
-  const restLockedByWeek = isLimited(quota.weeklyRestMinutes) && weekRestMinutes >= Number(quota.weeklyRestMinutes);
+  const restLockedByWeek = !usage.weekRestIncomplete && isLimited(quota.weeklyRestMinutes) && weekRestMinutes >= Number(quota.weeklyRestMinutes);
 
   return {
     onlineLocked: isLimited(quota.onlineMinutes) && totalMinutes >= Number(quota.onlineMinutes),
@@ -73,11 +73,26 @@ export function getQuotaAccountingVersion(config = {}) {
   return Number(config?.timeQuota?.accountingVersion) === 2 ? 2 : 1;
 }
 
+function sharedWebUsage(model) {
+  return model?.ok || model?.usage?.effectiveDayIncomplete ? model.usage : { ok: false };
+}
+
+// 同一轮并发读取档案和共享来源，复用这次 web/all 响应。不跨调用或绑定缓存。
+async function readSharedQuotaInputs(date) {
+  let sharedModel = null;
+  const web = await readQuotaReadModelV2({ date, readSource: async scope => {
+    sharedModel = await readSharedAccessRuntime(date, scope);
+    const snapshot = sharedModel?.sourceStatistics?.web;
+    return snapshot ? { ok: true, snapshot } : null;
+  } });
+  return { web, sharedModel: web?.ok ? sharedModel : null };
+}
+
 export async function getQuotaUsageForConfig(config = {}, date = getQuotaCalendarContext().date) {
   if (isSharedAccessRuntimeEnabled()) {
-    const web = await readQuotaReadModelV2({ date });
-    const projected = projectSharedRuntimeQuota(config, await readSharedAccessRuntime(date), web?.ok ? web.usage : { ok: false }, date);
-    return projected.usage;
+    const { web, sharedModel } = await readSharedQuotaInputs(date);
+    const projected = projectSharedRuntimeQuota(config, sharedModel, sharedWebUsage(web), date);
+    return { ...projected.usage, quotaReadModel: web };
   }
   if (getQuotaAccountingVersion(config) !== 2) return getQuotaUsageView(date, { config });
   const model = await readQuotaReadModelV2({ date });
@@ -202,9 +217,8 @@ export async function evaluateQuotaState() {
   const calendar = getQuotaCalendarContext();
   const effectiveQuota = getEffectiveQuotaForDate(config, calendar.date);
   if (isSharedAccessRuntimeEnabled()) {
-    const web = await readQuotaReadModelV2({ date: calendar.date });
-    const sharedModel = await readSharedAccessRuntime(calendar.date);
-    const projected = projectSharedRuntimeQuota(config, sharedModel, web?.ok ? web.usage : { ok: false }, calendar.date);
+    const { web, sharedModel } = await readSharedQuotaInputs(calendar.date);
+    const projected = projectSharedRuntimeQuota(config, sharedModel, sharedWebUsage(web), calendar.date);
     const runtimeConfig = projected.config || { ...config, timeQuota: { ...config.timeQuota, accountingVersion: 2 } };
     return { ...await evaluateQuotaStateV2(runtimeConfig, calendar, getEffectiveQuotaForDate(runtimeConfig, calendar.date), projected.usage,
       { sharedRuntime: true, sharedPolicyVersion: sharedModel?.policy?.schemaVersion }),

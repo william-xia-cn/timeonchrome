@@ -1,9 +1,7 @@
-import { readQuotaReadModelV2 } from '../core/quota-read-model-v2.js';
 import { PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY, isProfileAccountShadowScopeCurrent } from '../core/profile-account-shadow-v2.js';
 import * as sourceStatisticsContract from '../core/shared-contracts/1.58.0/source-statistics.js';
 import { readSharedAccessPolicyContext } from './shared-access-policy-reader.js';
 import { readCloudSourceStatistics } from './cloud-sync.js';
-import { readSourceStatisticsNativeContext, requestQuotaBucketsExchange } from './native-host-client.js';
 import { readApplicationStatisticsSourceProof } from './shared-web-reusable-binding.js';
 import { budgetedLocalSet } from './storage-budget.js';
 
@@ -28,13 +26,6 @@ function validApplicationSources(value, context, range, now) {
       || validSnapshot(snapshot, expected('application', context.childId, range), now)) ? value : null;
   } catch (_) { return null; }
 }
-async function withTimeout(promise, timeoutMs, errorCode) {
-  let timer;
-  try { return await Promise.race([promise, new Promise(resolve => {
-    timer = setTimeout(() => resolve({ ok: false, errorCode }), timeoutMs);
-  })]); } finally { clearTimeout(timer); }
-}
-
 export function sourceStatisticsWeekRange(now = Date.now()) {
   const today = dayAt(now), midnight = Date.parse(`${today}T00:00:00+08:00`);
   const mondayOffset = (new Date(midnight + OFFSET_MS).getUTCDay() + 6) % 7;
@@ -45,16 +36,21 @@ export function sourceStatisticsWeekRange(now = Date.now()) {
 export async function buildWebQuotaBucketsSnapshot({ childId, fromDate, toDate, quotaModels, readAtMs = Date.now() }) {
   const dates = sourceStatisticsContract.sourceStatisticsDates(fromDate, toDate);
   if (!Array.isArray(quotaModels) || quotaModels.length !== dates.length) throw Error('source_statistics_web_unavailable');
+  const versions = new Set(quotaModels.map(model => model?.effectiveRevision));
+  const snapshots = new Set(quotaModels.map(model => model?.otherDevices?.snapshotId));
+  const mixed = snapshots.size > 1 || versions.size > 1 && quotaModels.some(model => model?.effectiveRevision > 0);
   const days = dates.map((date, index) => {
     const model = quotaModels[index], usage = model?.usage;
-    if (!model?.ok || model.date !== date || !usage) throw Error('source_statistics_web_unavailable');
+    const pending = mixed || usage?.effectiveDayIncomplete === true;
+    if ((!model?.ok && !pending) || model?.date !== date || !usage) throw Error('source_statistics_web_unavailable');
     const bucketsSeconds = { study: usage.studySeconds, composite: usage.compositeSeconds, rest: usage.restSeconds };
     if (!Object.values(bucketsSeconds).every(value => Number.isSafeInteger(value) && value >= 0)) {
       throw Error('source_statistics_web_unavailable');
     }
-    const complete = model.completeness?.complete === true;
+    const complete = !pending && (usage.weekRestIncomplete
+      ? model.local?.today?.complete !== false : model.completeness?.complete === true);
     return { date, bucketsSeconds, settledThroughMs: null, complete,
-      reasonCodes: complete ? [] : ['WEB_QUOTA_READ_INCOMPLETE'] };
+      reasonCodes: pending ? ['EFFECTIVE_USAGE_INCOMPLETE'] : complete ? [] : ['WEB_QUOTA_READ_INCOMPLETE'] };
   });
   const snapshot = { schemaVersion: 2, durationUnit: 'seconds', source: 'web', childId,
     fromDate, toDate, readAtMs, days };
@@ -77,7 +73,10 @@ export function buildWebSourceBreakdown({ fromDate, toDate, quotaModels, context
     && inventory[key].every(id => typeof id === 'string' && id.length > 0)
     && new Set(inventory[key]).size === inventory[key].length);
   const accounts = scoped ? snapshot.deviceAccounts.filter(row => row?.deviceId && row.deviceId !== context.deviceId) : [];
-  const otherIds = new Set([...accounts.map(row => row.deviceId), ...(inventoryKnown
+  const missing = Array.isArray(inventory?.effectiveMissingDays)
+    ? inventory.effectiveMissingDays.filter(row => row?.deviceId && row.date >= fromDate && row.date <= toDate) : [];
+  const peerMissing = missing.filter(row => row.deviceId !== context.deviceId);
+  const otherIds = new Set([...peerMissing.map(row => row.deviceId), ...accounts.map(row => row.deviceId), ...(inventoryKnown
     ? inventory.expectedDevices.filter(id => id !== context.deviceId) : [])]);
   const modelsMatchSnapshot = Array.isArray(quotaModels) && quotaModels.length === dates.length && quotaModels.every((model, index) =>
     model?.ok === true && model.date === dates[index] && model.weekStart === fromDate && model.weekEnd === weekEnd
@@ -89,19 +88,24 @@ export function buildWebSourceBreakdown({ fromDate, toDate, quotaModels, context
   for (const [index, date] of dates.entries()) {
     const model = quotaModels?.[index]?.date === date ? quotaModels[index] : null;
     const local = model?.local?.today;
-    const localComplete = typeof local?.complete === 'boolean' ? local.complete : null;
+    const localPending = local?.effectivePending === true || missing.some(row => row.deviceId === context.deviceId && row.date === date);
+    const localComplete = localPending ? false : typeof local?.complete === 'boolean' ? local.complete : null;
     const localBuckets = buckets(local, localComplete);
     localDays.push({ date, bucketsSeconds: localBuckets || null, complete: localComplete,
-      settledThroughMs: null, readAtMs, reasonCodes: localComplete === false ? ['WEB_LOCAL_DAY_INCOMPLETE'] : [] });
+      settledThroughMs: null, readAtMs, reasonCodes: localPending ? ['EFFECTIVE_USAGE_INCOMPLETE'] : localComplete === false ? ['WEB_LOCAL_DAY_INCOMPLETE'] : [] });
     const dayAccounts = accounts.filter(row => row.date === date && row.quotaProjection);
-    const otherReadable = scoped && model?.ok === true && model.weekStart === fromDate && model.weekEnd === weekEnd
+    const otherReadable = scoped && (model?.ok === true || model?.usage?.effectiveDayIncomplete) && model.weekStart === fromDate && model.weekEnd === weekEnd
       && model.otherDevices?.snapshotId === snapshot.snapshotId;
     // Consume the published result. Missing devices/increments are cloud diagnostics.
-    const otherComplete = otherReadable && dayAccounts.every(row => row.complete === true);
-    const otherBuckets = otherReadable ? buckets(model.otherDevices.today, true) || null : null;
+    const noBase = peerMissing.some(row => row.date === date);
+    const otherPending = noBase || accounts.some(row => row.date === date && (row.effectiveReasonCodes?.length
+      || inventory?.effectiveRevision !== model?.effectiveRevision && (inventory?.effectiveRevision > 0 || model?.effectiveRevision > 0)));
+    const otherComplete = otherReadable && !otherPending && dayAccounts.every(row => row.complete === true);
+    const otherBuckets = otherReadable && (!noBase || dayAccounts.length)
+      ? buckets(model.otherDevices.today, !noBase) || null : null;
     knownOther ||= !!otherBuckets;
     otherDays.push({ date, bucketsSeconds: otherBuckets, complete: otherReadable ? otherComplete : null,
-      settledThroughMs: null, readAtMs, reasonCodes: otherReadable && !otherComplete ? ['SOURCE_UNAVAILABLE'] : [] });
+      settledThroughMs: null, readAtMs, reasonCodes: otherPending ? ['EFFECTIVE_USAGE_INCOMPLETE'] : otherReadable && !otherComplete ? ['SOURCE_UNAVAILABLE'] : [] });
   }
   return { snapshotId: scoped ? snapshot.snapshotId : null, local: { fromDate, toDate, readAtMs, days: localDays },
     other: none ? null : { fromDate, toDate, readAtMs, days: otherDays },
@@ -113,9 +117,7 @@ const status = selected => ({ origin: selected.origin, missing: !selected.snapsh
   readAtMs: selected.snapshot?.readAtMs ?? null, days: selected.snapshot?.days ?? [] });
 
 export function createSourceStatisticsShadow({ readContext = readSharedAccessPolicyContext,
-  nativeContext = readSourceStatisticsNativeContext, nativeExchange = requestQuotaBucketsExchange,
-  readSourceProof = readApplicationStatisticsSourceProof,
-  cloudRead = readCloudSourceStatistics, readModel = readQuotaReadModelV2,
+  readSourceProof = readApplicationStatisticsSourceProof, cloudRead = readCloudSourceStatistics,
   storage = chrome.storage.local, write = budgetedLocalSet, isEnabled = () => false, now = Date.now } = {}) {
   let active = true, generation = 0, busy = false, controller = null, lastRunAt = 0;
   async function cloudContext() {
@@ -125,73 +127,22 @@ export function createSourceStatisticsShadow({ readContext = readSharedAccessPol
     }
     return context;
   }
-  async function readCache(context, range) {
-    const data = await storage.get(SOURCE_STATISTICS_SHADOW_CACHE_KEY).catch(() => ({}));
-    const record = data[SOURCE_STATISTICS_SHADOW_CACHE_KEY];
-    if (record?.schemaVersion !== 2 || record.childId !== context.childId || record.scopeHash !== context.scopeHash
-      || record.fromDate !== range.fromDate || record.toDate !== range.toDate) return {};
-    const cached = { ...record };
-    for (const source of ['web', 'application']) {
-      if (!validSnapshot(cached[source], expected(source, context.childId, range), now())) cached[source] = null;
-    }
-    cached.applicationSources = cached.application && ['native', 'cloud', 'last_known_good'].includes(cached.applicationOrigin)
-      ? validApplicationSources(cached.applicationSources, context, range, now()) : null;
-    return cached;
-  }
-  async function readWeb(context, range) {
-    const quotaModels = await Promise.all(range.dates.map(date => Promise.resolve()
-      .then(() => readModel({ date, now: now() })).catch(() => null)));
-    const data = await storage.get(PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY).catch(() => ({}));
-    const webSources = buildWebSourceBreakdown({ ...range, quotaModels, context,
-      profileAccountCache: data[PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY], readAtMs: now() });
-    try {
-      const snapshot = await buildWebQuotaBucketsSnapshot({ childId: context.childId, ...range, quotaModels, readAtMs: now() });
-      return { snapshot, webSources, origin: 'local_plus_cloud_other', errorCode: null };
-    } catch (_) {
-      return { snapshot: null, webSources, origin: 'unavailable', errorCode: 'source_statistics_web_unavailable' };
-    }
-  }
-  async function readApplication(context, range, web, cached, signal) {
-    let native, errorCode = null;
-    const attempt = { sent: false, responseReceived: false, accepted: false,
-      errorCode: null, startedAtMs: now(), connectionGeneration: null };
-    try { native = await nativeContext({ prepare: true, quotaBuckets: true }); }
-    catch (_) { native = { ok: false, errorCode: 'source_statistics_native_unavailable' }; }
-    if (native?.ok && native.childId === context.childId) {
-      attempt.connectionGeneration = native.connectionGeneration;
-      const result = await withTimeout(Promise.resolve().then(() => nativeExchange({ fromDate: range.fromDate,
-        toDate: range.toDate, webUsage: web.snapshot, expectedContextId: native.contextId, attempt })),
-      12_000, 'source_statistics_native_timeout').catch(() => ({ ok: false, errorCode: 'source_statistics_native_unavailable' }));
-      const latest = await nativeContext().catch(() => null);
-      if (result?.ok && validSnapshot(result.snapshot, expected('application', context.childId, range), now())
-        && latest?.ok && latest.childId === context.childId && latest.contextId === native.contextId
-        && latest.connectionGeneration === result.connectionGeneration) {
-        attempt.accepted = true; attempt.errorCode = null;
-        return { snapshot: result.snapshot, origin: 'native',
-          applicationSources: validApplicationSources(result.applicationSources, context, range, now()), nativeAttempt: { ...attempt },
-          nativeConnectionGeneration: result.connectionGeneration, errorCode: null };
-      }
-      errorCode = result?.ok && result.snapshot === null ? 'source_statistics_application_unavailable'
-        : result?.ok ? 'source_statistics_native_context_changed'
-        : result?.errorCode || 'source_statistics_native_invalid_response';
-    } else errorCode = native?.errorCode || 'source_statistics_native_context_unavailable';
-    attempt.accepted = false; attempt.errorCode = errorCode;
-    const nativeAttempt = { ...attempt };
-    // Reuse an existing current proof only; cloud fallback never initiates a bind.
-    const sourceProof = await Promise.resolve().then(() => readSourceProof(context)).catch(() => null);
+  async function readCloud(context, range, source, signal, details = false) {
+    const sourceProof = details && source === 'application'
+      ? await Promise.resolve().then(() => readSourceProof(context)).catch(() => null) : null;
+    const unavailable = { snapshot: null, origin: 'unavailable', errorCode: 'source_statistics_' + source + '_unavailable' };
+    if (signal.aborted) return unavailable;
     const response = await Promise.resolve().then(() => cloudRead({ deviceToken: context.deviceToken,
-      apiBase: context.apiBase, childId: context.childId, signal }, { schemaVersion: 2, source: 'application',
-      fromDate: range.fromDate, toDate: range.toDate, scope: 'all', includeSources: true,
-      ...(sourceProof ? { sourceProof } : {}) }))
-      .catch(() => ({ ok: false, errorCode: 'source_statistics_application_unavailable' }));
-    if (response?.ok && validSnapshot(response.snapshot, expected('application', context.childId, range), now())) {
-      return { snapshot: response.snapshot, origin: 'cloud',
-        applicationSources: validApplicationSources(response.applicationSources, context, range, now()), nativeAttempt, errorCode: null };
-    }
-    return { snapshot: cached.application || null,
-      applicationSources: cached.applicationSources || null,
-      origin: cached.application ? 'last_known_good' : 'unavailable', nativeAttempt,
-      errorCode: response?.errorCode || errorCode || 'source_statistics_application_unavailable' };
+      apiBase: context.apiBase, childId: context.childId, signal }, { schemaVersion: 2, source,
+      fromDate: range.fromDate, toDate: range.toDate, scope: 'all',
+      ...(details && source === 'application' ? { includeSources: true, ...(sourceProof ? { sourceProof } : {}) } : {}) })).catch(() => null);
+    if (!response?.ok || !validSnapshot(response.snapshot, expected(source, context.childId, range), now())
+      || now() - response.snapshot.readAtMs > 120_000 || signal.aborted) return unavailable;
+    return { snapshot: response.snapshot, origin: 'cloud', errorCode: null,
+      applicationSources: validApplicationSources(response.applicationSources, context, range, now()) };
+  }
+  function readBoth(context, range, signal, details = false) {
+    return Promise.all([readCloud(context, range, 'web', signal), readCloud(context, range, 'application', signal, details)]);
   }
   async function writeBestEffort(key, value) {
     try { await write({ [key]: value }, { priority: 'derived', source: 'source_statistics_shadow' }); } catch (_) {}
@@ -206,20 +157,13 @@ export function createSourceStatisticsShadow({ readContext = readSharedAccessPol
     const signal = controller.signal;
     try {
       const range = sourceStatisticsWeekRange(now()), context = await cloudContext();
-      const cached = await readCache(context, range);
-      const web = await readWeb(context, range);
-      if (epoch !== generation || signal.aborted) return { ok: false, errorCode: 'source_statistics_context_changed' };
-      const application = await readApplication(context, range, web, cached, signal);
+      const [web, application] = await readBoth(context, range, signal, true);
       const latest = await cloudContext();
       if (epoch !== generation || signal.aborted || latest.childId !== context.childId
         || latest.scopeHash !== context.scopeHash || latest.apiBase !== context.apiBase) {
         return { ok: false, errorCode: 'source_statistics_context_changed' };
       }
-      if (application.origin === 'native') {
-        const currentNative = await nativeContext();
-        if (currentNative?.connectionGeneration !== application.nativeConnectionGeneration
-          || currentNative.childId !== context.childId) return { ok: false, errorCode: 'source_statistics_context_changed' };
-      }
+      if (epoch !== generation || signal.aborted) return { ok: false, errorCode: 'source_statistics_context_changed' };
       const report = { schemaVersion: 2, scopeHash: context.scopeHash,
         status: web.snapshot && application.snapshot ? 'available' : 'incomplete',
         fromDate: range.fromDate, toDate: range.toDate, readAtMs: now(),
@@ -229,6 +173,7 @@ export function createSourceStatisticsShadow({ readContext = readSharedAccessPol
         scopeHash: context.scopeHash, fromDate: range.fromDate, toDate: range.toDate,
         web: web.snapshot, webSources: web.webSources, application: application.snapshot, applicationSources: application.applicationSources || null,
         webOrigin: web.origin, applicationOrigin: application.origin });
+      if (epoch !== generation || signal.aborted) return { ok: false, errorCode: 'source_statistics_context_changed' };
       await writeBestEffort(SOURCE_STATISTICS_SHADOW_KEY, report);
       return { ok: true, report };
     } catch (_) { return { ok: false, errorCode: 'source_statistics_unavailable' }; }
@@ -243,15 +188,17 @@ export function createSourceStatisticsShadow({ readContext = readSharedAccessPol
     try {
       const range = sourceStatisticsWeekRange(now());
       if (date !== range.toDate) return { ok: false, errorCode: 'source_statistics_period_changed' };
-      const context = await cloudContext(), cached = await readCache(context, range);
-      const web = await readWeb(context, range), latest = await cloudContext();
+      const context = await cloudContext();
+      const request = new AbortController();
+      const [web, application] = await readBoth(context, range, request.signal);
+      const latest = await cloudContext();
       if (epoch !== generation || latest.scopeHash !== context.scopeHash || latest.childId !== context.childId
         || latest.apiBase !== context.apiBase || date !== dayAt(now()) || !isEnabled()) {
         return { ok: false, errorCode: 'source_statistics_context_changed' };
       }
       return { ok: true, childId: context.childId, scopeHash: context.scopeHash,
-        sourceStatistics: { web: web.snapshot, application: cached.application || null },
-        missingSources: [!web.snapshot ? 'web' : null, !cached.application ? 'application' : null].filter(Boolean) };
+        cloudOnly: true, sourceStatistics: { web: web.snapshot, application: application.snapshot },
+        missingSources: [!web.snapshot ? 'web' : null, !application.snapshot ? 'application' : null].filter(Boolean) };
     } catch (_) { return { ok: false, errorCode: 'source_statistics_unavailable' }; }
   }
   return { refresh, readSources, invalidate, configure(value) { active = value === true; invalidate(); },
@@ -267,7 +214,14 @@ export function initSourceStatisticsShadow({ isEnabled = () => false } = {}) {
   chrome.runtime.onStartup.addListener(run);
   chrome.runtime.onInstalled.addListener(run);
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !['cloud_profile_id', 'cloud_device_id', 'cloud_device_token'].some(key => Object.hasOwn(changes, key))) return;
+    if (area !== 'local') return;
+    const profile = changes[PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY];
+    const missingChanged = JSON.stringify(profile?.oldValue?.current?.completeness?.effectiveMissingDays)
+      !== JSON.stringify(profile?.newValue?.current?.completeness?.effectiveMissingDays);
+    const revisionChanged = profile?.oldValue?.current?.completeness?.effectiveRevision
+      !== profile?.newValue?.current?.completeness?.effectiveRevision;
+    if (!revisionChanged && !missingChanged && !['cloud_profile_id', 'cloud_device_id', 'cloud_device_token', 'effective_web_usage_v1']
+      .some(key => Object.hasOwn(changes, key))) return;
     shadow.invalidate(); run();
   });
   chrome.alarms.onAlarm.addListener(alarm => { if (alarm?.name === SOURCE_STATISTICS_SHADOW_ALARM) run(); });

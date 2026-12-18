@@ -30,6 +30,9 @@ export function buildForcedUseQuotaFacts(config, usage, policy, { date, domain, 
   if (quotaBucket !== undefined && !applicable) return { ok: false, reason: 'quota_bucket_unavailable' };
   for (const [id, usageField, limitField] of FIELDS) {
     if (applicable && !applicable.includes(id)) continue;
+    // 共享准入允许缺少部分来源，但未决更正的桶不可作为确认或退出依据。
+    if (usage?.effectiveDayIncomplete && id !== 'dailyOnline') continue;
+    if (id === 'weeklyRest' && usage?.weekRestIncomplete) continue;
     const limit = effective[limitField];
     if (!validLimit(limit)) return { ok: false, reason: 'quota_limit_invalid' };
     if (limit === null) continue;

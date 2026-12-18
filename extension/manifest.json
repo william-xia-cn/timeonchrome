@@ -1,11 +1,10 @@
 {
   "manifest_version": 3,
   "name": "TimeOnChrome",
-  "version": "1.7.66",
+  "version": "1.7.71",
   "description": "上网时间管理助手 - 学习模式、时长统计、智能提醒",
   "update_url": "https://timeonchrome-update.pages.dev/timeonchrome/update.xml",
   "incognito": "split",
-
   "permissions": [
     "tabs",
     "storage",
@@ -18,28 +17,31 @@
     "identity.email",
     "nativeMessaging"
   ],
-
   "storage": {
     "managed_schema": "managed-storage-schema.json"
   },
-
-  "host_permissions": ["<all_urls>"],
-
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
-
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "css": ["content.css"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
       "run_at": "document_start",
       "all_frames": true
     }
   ],
-
   "action": {
     "default_popup": "popup/popup.html",
     "default_title": "TimeOnChrome",
@@ -49,15 +51,12 @@
       "48": "icons/icon48.png"
     }
   },
-
   "options_page": "admin/admin.html",
-
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-
   "declarative_net_request": {
     "rule_resources": [
       {
@@ -67,11 +66,21 @@
       }
     ]
   },
-
   "web_accessible_resources": [
     {
-      "resources": ["reminder.html", "reminder.js", "bind.html", "config.js", "auth.js", "sync.js", "health-probe.html", "icons/ui/*.svg"],
-      "matches": ["<all_urls>"]
+      "resources": [
+        "reminder.html",
+        "reminder.js",
+        "bind.html",
+        "config.js",
+        "auth.js",
+        "sync.js",
+        "health-probe.html",
+        "icons/ui/*.svg"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
     }
   ]
 }

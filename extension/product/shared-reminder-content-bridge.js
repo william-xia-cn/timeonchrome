@@ -26,7 +26,8 @@ export function createSharedReminderContentBridge({ enabled = false, schemaVersi
   let identity = null;
   let generation = 0;
   async function matchesV2(state, model) {
-    if (model?.policy?.schemaVersion !== 2 || model.ruleScopeKey !== state.ruleScopeKey) return false;
+    if (model?.policy?.schemaVersion !== 2 || model.ruleScopeKey !== state.ruleScopeKey
+      || model.pendingQuotaReasons?.some(reason => state.reasonCodes?.includes(reason))) return false;
     try {
       const expected = await createSharedAccessPolicyIdentityV2(model.policy);
       return Object.keys(expected).every(key => state.policyIdentity?.[key] === expected[key]);
@@ -61,7 +62,9 @@ export function createSharedReminderContentBridge({ enabled = false, schemaVersi
       const captured = generation;
       const target = binding;
       const before = await bounded(() => readExecution(method === 'getSharedReminderState' ? payload.date : lifecycle.inspect().state?.date));
-      if (!before?.ok || schemaVersion !== 2) {
+      const currentState = lifecycle.inspect().state;
+      if (!before?.ok || schemaVersion !== 2 || (method !== 'getSharedReminderState' && currentState
+        && before.pendingQuotaReasons?.some(reason => currentState.reasonCodes?.includes(reason)))) {
         await invalidate(); return { ok: false, errorCode: 'shared_reminder_balance_changed' };
       }
       if (!await sameTab(target) || captured !== generation || target?.lease !== readLease()) {

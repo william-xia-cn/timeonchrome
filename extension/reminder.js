@@ -138,6 +138,22 @@
     }
   }
 
+  function retryForcedUse() {
+    const url = getForcedUseRetryUrl();
+    if (url) location.replace(url);
+  }
+
+  function getForcedUseRetryUrl() {
+    try {
+      const url = new URL(targetUrlParam);
+      return /^https?:$/.test(url.protocol) && url.hostname.replace(/\.+$/g, '') === domain
+        && !url.username && !url.password
+        ? url.href : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function quotaFailureMessage(result, targetMode) {
     const reasonCode = result?.reason || result?.reminder?.reason || result?.modeDecision?.reason || result?.error || '';
     const reminderReason = result?.reminder?.reason || result?.modeDecision?.reminder?.reason || '';
@@ -359,6 +375,10 @@
       label: '关闭此标签页', style: 'outline',
       handler: closeBlockedTab
     },
+    retryForcedUse: {
+      label: '重新检查并访问', style: 'primary',
+      handler: retryForcedUse
+    },
     back: {
       label: '返回', style: 'outline',
       handler: function() { history.back(); }
@@ -423,6 +443,23 @@
       ...config,
       actions: [originMode === 'study' ? 'backToStudy' : 'backGeneric'],
     };
+  }
+  const failure = params.get('confirmationFailure');
+  const scheduleConfirmationFailed = ['study_schedule_locked', 'composite_schedule_locked', 'rest_schedule_locked']
+    .includes(effectiveReason) && ['confirmation_timeout', 'user_end', 'pending_elsewhere', 'delivery_failed'].includes(failure);
+  if (effectiveReason === 'forced_use_confirmation_blocked' || scheduleConfirmationFailed) {
+    const pendingElsewhere = failure === 'forced_use_prompt_busy' || failure === 'pending_elsewhere';
+    const title = failure === 'confirmation_timeout' ? '强行使用确认超时'
+      : pendingElsewhere ? '另一标签页正在等待确认'
+      : failure === 'user_end' ? '本次访问已结束'
+      : failure === 'confirmation_stale' ? '访问条件已变化'
+      : failure === 'hard_limit' ? '当前访问受限'
+      : failure ? '未能完成访问确认' : config.title;
+    const detail = pendingElsewhere ? '请先处理另一标签页的确认，再重试。'
+      : failure === 'confirmation_timeout' ? '60 秒内未确认，本次访问已结束。'
+      : '重新访问时将按当前时段、配额和访问规则检查。';
+    config = { ...config, title, subtitle: detail,
+      actions: getForcedUseRetryUrl() ? ['retryForcedUse', 'closeBlockedTab'] : ['closeBlockedTab'] };
   }
   if (effectiveReason === 'downtime') {
     const until = Number(params.get('downtimeUntilMs'));

@@ -50,6 +50,30 @@ export function cloudWebHourSeries(rows, date, deviceId) {
   return series;
 }
 
+// 清理后小时明细必须与各对象有效桶和每小时转入相符。仅核验，不用日总量推算小时。
+function matchesRetainedHours(view, rows) {
+  const totals = new Map(), credited = new Map();
+  for (const target of view.targetRows) {
+    for (const [bucket, seconds] of Object.entries(target.displayQuotaBuckets.range))
+      totals.set(JSON.stringify([target.key,bucket]),seconds);
+  }
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row.duration_seconds) || !row.target_key
+      || row.hour_key !== row.date+'T'+String(row.hour).padStart(2,'0')) return false;
+    const key = JSON.stringify([row.target_key,row.quota_bucket]);
+    if (!totals.has(key) || totals.get(key) < row.duration_seconds) return false;
+    totals.set(key,totals.get(key)-row.duration_seconds);
+    const slice = JSON.stringify([row.target_key,row.hour,row.quota_bucket]);
+    credited.set(slice,(credited.get(slice) || 0)+row.duration_seconds);
+  }
+  for (const c of view.hourlyRead.retainedChanges) {
+    const key = JSON.stringify([c.objectKey,c.hour,c.toBucket]);
+    if (!credited.has(key) || credited.get(key) < c.seconds) return false;
+    credited.set(key,credited.get(key)-c.seconds);
+  }
+  return [...totals.values()].every(seconds => seconds === 0);
+}
+
 export function createWebHourlyHistoryReader({ readContext, request, today }) {
   const cache = new Map();
   let generation = 0, binding = null;
@@ -66,10 +90,12 @@ export function createWebHourlyHistoryReader({ readContext, request, today }) {
     const localResult = message => ({ ...view, hourlyNotice: message,
       hourlyEmptyMessage: local.available && local.complete && !view.totalSeconds
         ? '所选日期没有使用记录' : unavailable });
+    if (local.effectivePending) return localResult('有效归属待核实，仅显示本机已知部分');
+    if (local.effective && local.complete) return localResult('本机小时统计 · 已采用云端有效归属');
     if (date === today()) {
       return localResult(local.available && local.complete ? '本机小时统计' : `${unavailable}；仅显示本地已知部分，不代表零用量`);
     }
-    const key = JSON.stringify([scope?.profileId, scope?.deviceId, date]);
+    const key = JSON.stringify([scope?.profileId, scope?.deviceId, date,local.effectiveRevision]);
     const stillCurrent = async () => {
       const current = await readContext();
       return ticket === generation && binding === identity && identity === scopeKey(current);
@@ -93,6 +119,11 @@ export function createWebHourlyHistoryReader({ readContext, request, today }) {
       if (!await stillCurrent()) return null;
       // Empty cloud rows do not establish zero if the preserved daily total is positive.
       if (!body.stats.length && view.totalSeconds > 0) throw new Error('hourly_missing');
+      if (local.effective && (!Number.isSafeInteger(body.effectiveRevision) || body.effectiveRevision !== local.effectiveRevision
+        || local.retainedChanges && !matchesRetainedHours(view,body.stats)
+        || !BUCKETS.every(k => series.reduce((s,h)=>s+h.categories[k],0) === view.categoryTotals[k]))) {
+        return { ...view, chartSeries:[],hourlyNotice:'小时统计版本待核实，日总量保持不变',hourlyEmptyMessage:unavailable };
+      }
       cache.set(key, series);
       if (cache.size > 8) cache.delete(cache.keys().next().value);
       if (local.pending) return localResult('本地小时读数（含未上传数据，可能不完整）；未与云端相加');
