@@ -1,5 +1,9 @@
 # App Runtime 技术设计
 
+## 2026-12-20 使用计划机器读取
+
+当日已确认、周预算有限时，Guardian 可凭其他完整日证明标准预算耗尽。Runtime 接受周已用未知且周剩余为零，仍拒绝未知已用配正余额、无限预算配零余额和未确认日带金额。保留认证、修订、摘要和精确数值复核。此组合不证明任何正数超额已经耗尽。
+
 ## 2026-12-13 当日累计休息提醒
 
 独立 daily-rest-reminder-v1，沿设备绑定的受保护分配读取。沿用 profiles.config.restConfig，新增 dailyReminderEnabled 显式开关，firstReminderMinutes 可空，repeatReminderMinutes 为整数。旧档案缺开关不激活。与同一配置快照的 V2 策略身份绑定，不改变其字段和哈希算法。新客户端以专用 GET 请求声明能力，失败仅停用软提醒。无退出指令、无独立记账。

@@ -71,10 +71,11 @@ async function summarizeDay(day, scope, basis, now, published) {
     const duplicate=seen.has(key);
     seen.set(key,sourceIdentity(manifest));
     const ids = new Set();
-    let sourceTolerance=excluded?.seconds??0, sourceRest=0;
+    const sourceTolerance=excluded?.seconds??0;
+    let sourceRest=0;
     for (const row of rows) {
       const unknown=published&&manifest.kind==='web'&&row?.originalCategory===null&&
-        validSeconds(row.seconds)&&row.seconds>0&&row.seconds<=WEB_PLAN_TOLERANCE_SECONDS&&
+        validSeconds(row.seconds)&&row.seconds>0&&
         ['study','rest','composite','other'].includes(row.quotaBucket);
       if (!row || !KEY.test(row.id ?? '') || row.id===excluded?.id || ids.has(row.id) || !validSeconds(row.seconds) || row.seconds > 86400*(manifest.kind==='application'?128:1) ||
         !validSeconds(row.endMs) || row.endMs < start || row.endMs > Math.min(end,manifest.evidenceCutoffMs) ||
@@ -85,7 +86,6 @@ async function summarizeDay(day, scope, basis, now, published) {
         return invalidDay('FACT_SCOPE_MISMATCH');
       ids.add(row.id);
       if (duplicate || row.duplicateWeb) continue;
-      if(unknown)sourceTolerance+=row.seconds;
       if(unknown&&row.category===null){
         if(row.quotaBucket==='rest')sourceRest+=row.seconds;
         if(row.quotaBucket==='composite'){

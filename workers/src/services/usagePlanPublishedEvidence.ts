@@ -196,7 +196,7 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
   limits?.signal.throwIfAborted();
   const executionSequence=forExecution
     ?await publishSequence(env,scope,web.cursor,
-      await canonicalHash([effectiveRevision,days.map(day=>[day.date,day.coverageComplete,day.expected])]),legacySequence+1)
+      await canonicalHash(['verified-bucket-exhaustion-v2',effectiveRevision,days.map(day=>[day.date,day.coverageComplete,day.expected])]),legacySequence+1)
     :legacySequence;
   return {...scope,effectiveRevision,executionSequence,days};
 }
