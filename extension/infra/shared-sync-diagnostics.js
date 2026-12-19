@@ -1,4 +1,4 @@
-import { readNativeHostDiagnosticState } from './native-host-client.js';
+import { isUsagePlanRefreshRejection, readNativeHostDiagnosticState, readNativeUsagePlanRefreshDiagnostic, readNativeUsagePlanStatusDiagnostic } from './native-host-client.js';
 import { readCurrentApplicationIdentityConfirmation } from './shared-web-reusable-binding.js';
 import { readApplicationIdentityBindingDiagnostic } from './shared-web-reusable-binding.js';
 import { SHARED_WEB_IDENTITY_ERRORS } from '../core/shared-web-native.js';
@@ -28,7 +28,8 @@ const knownErrors = new Set(['native_host_unavailable', 'native_port_disconnecte
 const errorCode = v => v == null ? null : knownErrors.has(v) ? v : 'unknown';
 const dateKey = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
 const capabilities = ['application-usage-seconds-read-v1', 'shared-web-source-reusable-v2',
-  'quota-buckets-read-v1', 'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2'];
+  'quota-buckets-read-v1', 'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2',
+  'usage-plan-status-v1'];
 const sourceOrigins = ['native', 'cloud', 'last_known_good', 'local_plus_cloud_other', 'cloud_other',
   'fresh_with_last_known_good_days', 'unavailable'];
 const sourceErrors = new Set(['source_statistics_disabled', 'source_statistics_unavailable',
@@ -235,9 +236,29 @@ export async function readSharedV2Observation(stored, permissions, {
   const observation = projectSharedV2Observation(stored, currentContext, policy, granted, now(), nativeState, confirmation);
   return { ...observation, bindingAttempt };
 }
-export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, now = Date.now(), version = null, v2 = null) {
+export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, now = Date.now(), version = null, v2 = null,
+  usagePlanRefresh = null, usagePlanStatus = null) {
   const host = stored.local_guardian_status_v1;
+  const acknowledged = ['adopted', 'unchanged'].includes(usagePlanRefresh?.status)
+    && integer(usagePlanRefresh.revision) !== null && integer(usagePlanRefresh.usageRevision) !== null;
+  const rejected = usagePlanRefresh?.status === 'rejected' && isUsagePlanRefreshRejection(usagePlanRefresh.errorCode);
+  const active = usagePlanStatus?.status === 'adopted'
+    && integer(usagePlanStatus.revision) !== null && integer(usagePlanStatus.usageRevision) !== null;
+  const inactive = usagePlanStatus?.status === 'inactive'
+    && usagePlanStatus.revision == null && usagePlanStatus.usageRevision == null;
   return { observedAtMs: now, version: typeof version === 'string' && /^[0-9.]{1,32}$/.test(version) ? version : null, v2,
+    usagePlanRefresh: {
+      status: acknowledged ? usagePlanRefresh.status : rejected ? 'rejected' : 'unconfirmed',
+      revision: acknowledged ? usagePlanRefresh.revision : null,
+      usageRevision: acknowledged ? usagePlanRefresh.usageRevision : null,
+      atMs: acknowledged || rejected ? integer(usagePlanRefresh.atMs) : null,
+      errorCode: rejected ? usagePlanRefresh.errorCode : null,
+    },
+    usagePlanStatus: {
+      status: active ? 'adopted' : inactive ? 'inactive' : 'unverified',
+      revision: active ? usagePlanStatus.revision : null,
+      usageRevision: active ? usagePlanStatus.usageRevision : null,
+    },
     connection: { connectedCurrent: boolean(native.connected), protocolVersion: integer(native.protocolVersion),
       capabilities: Array.isArray(native.capabilities) ? capabilities.filter(v => native.capabilities.includes(v)) : null,
       applicationUsageSupported: boolean(native.applicationUsageSupported), lastSuccessAtMsHistorical: integer(host?.lastSuccessAt),
@@ -262,7 +283,8 @@ export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, 
 
 export function registerSharedSyncDiagnosticsReader({ runtime = chrome.runtime, storage = chrome.storage.local,
   native = readNativeHostDiagnosticState,
-  permissions = typeof chrome === 'undefined' ? null : chrome.permissions, observeV2 = readSharedV2Observation } = {}) {
+  permissions = typeof chrome === 'undefined' ? null : chrome.permissions, observeV2 = readSharedV2Observation,
+  readUsagePlanRefresh = readNativeUsagePlanRefreshDiagnostic, readUsagePlanStatus = readNativeUsagePlanStatusDiagnostic } = {}) {
   runtime.onMessage.addListener((message, sender, respond) => {
     if (message?.type !== SHARED_SYNC_DIAGNOSTICS_MESSAGE) return false;
     let authorized = false;
@@ -282,9 +304,16 @@ export function registerSharedSyncDiagnosticsReader({ runtime = chrome.runtime, 
       failure = 'diagnostics_native_read_failed';
       const nativeState = native();
       const v2 = await observeV2(stored, permissions, { nativeState }).catch(() => null);
+      const planRefresh = await Promise.resolve().then(readUsagePlanRefresh).catch(() => null);
+      const planStatus = await Promise.resolve().then(readUsagePlanStatus).catch(() => null);
+      const latestNative = native();
+      const sameConnection = nativeState.connected === true && latestNative.connected === true
+        && integer(nativeState.connectionGeneration) !== null
+        && nativeState.connectionGeneration === latestNative.connectionGeneration;
       failure = 'diagnostics_projection_failed';
       respond({ ok: true, diagnostics: buildSharedSyncDiagnostics(stored, nativeState, {},
-        Date.now(), runtime.getManifest().version, v2) });
+        Date.now(), runtime.getManifest().version, v2, sameConnection ? planRefresh : null,
+        sameConnection ? planStatus : null) });
       } catch (_) { respond({ ok: false, errorCode: failure }); }
     })();
     return true;

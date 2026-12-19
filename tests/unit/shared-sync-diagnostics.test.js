@@ -7,13 +7,18 @@ const read = f => fs.readFileSync(path.join(root, f), 'utf8');
 const load = s => import('data:text/javascript;base64,' + Buffer.from(s).toString('base64'));
 async function run() {
   const { SHARED_WEB_IDENTITY_ERRORS } = await import(pathToFileURL(path.join(root, 'extension/core/shared-web-native.js')).href);
+  const nativeSource = read('extension/infra/native-host-client.js');
+  const rejectionCodes = nativeSource.match(/const USAGE_PLAN_REFRESH_REJECTIONS = new Set\([\s\S]*?\);/)[0];
+  const isUsagePlanRefreshRejection = new Function(`${rejectionCodes} return code => USAGE_PLAN_REFRESH_REJECTIONS.has(code);`)();
   globalThis.__sharedIdentityErrors = SHARED_WEB_IDENTITY_ERRORS;
+  globalThis.__usagePlanRefreshRejection = isUsagePlanRefreshRejection;
   globalThis.__sourceStatisticsContract = await load(read('extension/core/shared-contracts/1.58.0/source-statistics.js'));
   globalThis.__profileShadow = await load(read('extension/core/profile-account-shadow-v2.js').replace(/^import .*;\r?\n/gm, ''));
   const mod = await load('const SHARED_WEB_IDENTITY_ERRORS=globalThis.__sharedIdentityErrors;\n'
     + 'const sourceStatisticsContract=globalThis.__sourceStatisticsContract;\n'
     + 'const {PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY,isProfileAccountShadowScopeCurrent}=globalThis.__profileShadow;\n'
     + 'const readCurrentApplicationIdentityConfirmation=async()=>({confirmed:null}),readNativeHostDiagnosticState=()=>({}),readApplicationIdentityBindingDiagnostic=async()=>null;\n'
+    + 'const readNativeUsagePlanRefreshDiagnostic=async()=>null,readNativeUsagePlanStatusDiagnostic=async()=>null,isUsagePlanRefreshRejection=globalThis.__usagePlanRefreshRejection;\n'
     + read('extension/infra/shared-sync-diagnostics.js').replace(/^import .*;\r?\n/gm, ''));
   const now = Date.parse('2026-10-03T04:00:00Z');
   const stored = { local_guardian_status_v1: { lastSuccessAt: now, lastErrorCode: 'private_identifier' } };
@@ -248,8 +253,43 @@ async function run() {
   assert.equal(reads, 0); assert.equal(reply.errorCode, 'diagnostics_sender_rejected');
   assert.equal(listener({ type: mod.SHARED_SYNC_DIAGNOSTICS_MESSAGE }, { id: 'self', url: runtime.getURL('admin/admin.html') }, v => reply = v), true);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(reply.ok, true); assert.equal(reads, 1); assert.equal(nativeReads, 1);
+  assert.equal(reply.ok, true); assert.equal(reads, 1); assert.equal(nativeReads, 2);
   assert.deepEqual(reply.diagnostics.v2, v2);
+  const callAdmin = () => new Promise(resolve => listener({ type: mod.SHARED_SYNC_DIAGNOSTICS_MESSAGE },
+    { id: 'self', url: runtime.getURL('admin/admin.html') }, resolve));
+  let generation = 7, handover = false, statusReads = 0;
+  const planReceipt = { status: 'adopted', revision: 20807, usageRevision: 50522, atMs: now,
+    errorCode: 'private_code', raw: 'private_body', requestId: 'private_request', proof: 'private_proof' };
+  const planStatus = { status: 'adopted', revision: 20807, usageRevision: 50522, raw: 'private_status' };
+  mod.registerSharedSyncDiagnosticsReader({ runtime, storage: { get: async () => stored },
+    native: () => ({ connected: true, connectionGeneration: generation }), observeV2: async () => v2,
+    readUsagePlanRefresh: async () => planReceipt,
+    readUsagePlanStatus: async () => { statusReads++; if (handover) generation++; return planStatus; } });
+  const initial = (await callAdmin()).diagnostics;
+  assert.deepEqual(initial.usagePlanRefresh, {
+    status: 'adopted', revision: 20807, usageRevision: 50522, atMs: now, errorCode: null,
+  });
+  assert.deepEqual(initial.usagePlanStatus, { status: 'adopted', revision: 20807, usageRevision: 50522 });
+  Object.assign(planStatus, { status: 'inactive', revision: null, usageRevision: null });
+  const inactive = (await callAdmin()).diagnostics;
+  assert.deepEqual(inactive.usagePlanRefresh, initial.usagePlanRefresh, 'independent 409 does not change the prior refresh receipt');
+  assert.deepEqual(inactive.usagePlanStatus, { status: 'inactive', revision: null, usageRevision: null });
+  Object.assign(planStatus, initial.usagePlanStatus);
+  assert.deepEqual((await callAdmin()).diagnostics.usagePlanStatus, initial.usagePlanStatus,
+    'recovery can adopt the same revisions');
+  assert.equal(statusReads, 3);
+  planStatus.revision = -1;
+  assert.deepEqual((await callAdmin()).diagnostics.usagePlanStatus, model.usagePlanStatus);
+  Object.assign(planStatus, initial.usagePlanStatus);
+  handover = true;
+  const changedConnection = (await callAdmin()).diagnostics;
+  assert.deepEqual(changedConnection.usagePlanRefresh, model.usagePlanRefresh);
+  assert.deepEqual(changedConnection.usagePlanStatus, model.usagePlanStatus);
+  handover = false;
+  Object.assign(planReceipt, { status: 'rejected', errorCode: 'USAGE_PLAN_READ_UNAVAILABLE' });
+  assert.deepEqual((await callAdmin()).diagnostics.usagePlanRefresh, {
+    status: 'rejected', revision: null, usageRevision: null, atMs: now, errorCode: 'USAGE_PLAN_READ_UNAVAILABLE',
+  });
   for (const suffix of ['?view=system-management', '#system-management', '?view=system-management#local']) {
     assert.equal(listener({ type: mod.SHARED_SYNC_DIAGNOSTICS_MESSAGE }, { id: 'self', url: runtime.getURL('admin/admin.html') + suffix }, v => reply = v), true);
     await new Promise(resolve => setImmediate(resolve)); assert.equal(reply.ok, true);
@@ -272,7 +312,6 @@ async function run() {
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(reply.errorCode, `diagnostics_${stage}_read_failed`); assert(!JSON.stringify(reply).includes('private_token'));
   }
-  const nativeSource = read('extension/infra/native-host-client.js');
   const recordBody = nativeSource.match(/function recordResponseRejection\(request, reason, serviceErrorCode = null\) \{([\s\S]*?)\n\}/)[1];
   const sourceErrorsDeclaration = nativeSource.match(/const SOURCE_STATISTICS_ERRORS = new Set\([\s\S]*?\);/)[0];
   const record = new Function('request', 'reason', 'serviceErrorCode', `${sourceErrorsDeclaration} const SHARED_WEB_IDENTITY_ERRORS=globalThis.__sharedIdentityErrors; const SOURCE_STATISTICS_EXCHANGE_MESSAGE='exchangeSourceStatistics'; let lastResponseRejection; const safeNow=()=>123; ${recordBody}; return lastResponseRejection;`);
@@ -316,7 +355,7 @@ async function run() {
   }
   const body = nativeSource.match(/export function readNativeHostDiagnosticState\(\) \{([\s\S]*?)\n\}/)[1];
   const inspect = new Function('nativePort', 'sharedNativeV3', 'sharedNativeCapabilities', 'applicationUsageSecondsSupported', 'lastResponseRejection',
-    "const applicationConnectionGeneration=7,lastSourceStatisticsAttempt=null;\n" + body);
+    "const applicationConnectionGeneration=7,lastSourceStatisticsAttempt=null,USAGE_PLAN_STATUS_CAPABILITY='usage-plan-status-v1';\n" + body);
   assert.equal(inspect({}, false, new Set(), false).applicationUsageSupported, null);
   assert.equal(inspect(null, true, new Set(), true).applicationUsageSupported, null);
   assert.equal(inspect({}, true, new Set(['private_capability', 'quota-buckets-read-v1']), false).capabilities.length, 1);
@@ -330,6 +369,25 @@ async function run() {
   const doc = { hidden: false, createElement: () => new Element(doc) };
   const container = new Element(doc), handlers = {}, pending = [];
   const contents = element => [element.textContent, ...element.children.map(contents)].join(' ');
+  for (const [status, label] of [['adopted', '已采用'], ['unchanged', '已确认无变化'],
+    ['rejected', '本次刷新被拒绝'], ['unconfirmed', '未确认']]) {
+    const plan = mod.buildSharedSyncDiagnostics({}, {}, {}, now, '1.7.74', null, {
+      status, revision: 20807, usageRevision: 50522, atMs: now, errorCode: 'USAGE_PLAN_READ_UNAVAILABLE',
+      raw: 'private_payload',
+    });
+    ui.renderSharedSyncDiagnostics(container, plan);
+    const rendered = contents(container);
+    assert.match(rendered, new RegExp(`上次控件发起的刷新回执.*${label}`));
+    assert.equal(rendered.includes('计划修订 20807，用量修订 50522'), ['adopted', 'unchanged'].includes(status));
+    assert.equal(rendered.includes('USAGE_PLAN_READ_UNAVAILABLE'), status === 'rejected');
+    assert(!rendered.includes('private_payload'));
+  }
+  ui.renderSharedSyncDiagnostics(container, inactive);
+  assert.match(contents(container), /上次控件发起的刷新回执.*已采用.*Native 当前执行状态.*已停用/);
+  ui.renderSharedSyncDiagnostics(container, initial);
+  assert.match(contents(container), /Native 当前执行状态.*已采用.*计划修订 20807，用量修订 50522/);
+  ui.renderSharedSyncDiagnostics(container, model);
+  assert.match(contents(container), /Native 当前执行状态.*不可核实/);
   ui.renderSharedSyncDiagnostics(container, { ...model, v2: cloudView });
   assert.match(contents(container), /应用来源明细读取诊断.*HTTP 503.*APPLICATION_SOURCE_UNAVAILABLE.*6500 毫秒.*已附证明/);
   assert.match(contents(container), /应用合计读取诊断.*HTTP 503.*APPLICATION_SCOPE_UNAVAILABLE/);

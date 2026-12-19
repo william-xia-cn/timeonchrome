@@ -3,7 +3,7 @@ const time = v => v == null ? '未知' : new Date(v).toLocaleString('zh-CN', { t
 const capabilityNames = { 'application-usage-seconds-read-v1': '应用秒用量读取',
   'shared-web-source-reusable-v2': '可复用孩子身份核验', 'quota-buckets-read-v1': '配额桶读取',
   'quota-buckets-sources-v1': '本机与其他设备来源读取', 'shared-access-policy-v2': '统一时间配置',
-  'shared-forced-use-runtime-v2': '统一强行使用运行时' };
+  'shared-forced-use-runtime-v2': '统一强行使用运行时', 'usage-plan-status-v1': '使用计划当前状态核验' };
 
 const failures = {
   diagnostics_sender_rejected: '管理页身份校验未通过',
@@ -48,6 +48,21 @@ export function renderSharedSyncDiagnostics(container, model, failure = null, pa
   row('协议', c.protocolVersion == null ? '未知' : `v${c.protocolVersion}`);
   row('已协商能力', c.capabilities == null ? '未知' : c.capabilities.map(v => capabilityNames[v] || '未知能力').join('、') || '无');
   row('应用用量读取能力', c.applicationUsageSupported === true ? '支持' : c.applicationUsageSupported === false ? '未协商' : '未知');
+  const plan = model.usagePlanRefresh;
+  if (plan) {
+    const status = { adopted: '已采用', unchanged: '已确认无变化', rejected: '本次刷新被拒绝',
+      unconfirmed: '未确认' }[plan.status] || '未确认';
+    const revisions = plan.revision != null && plan.usageRevision != null
+      ? `计划修订 ${plan.revision}，用量修订 ${plan.usageRevision}` : null;
+    row('上次控件发起的刷新回执',
+      [status, revisions, plan.atMs != null ? time(plan.atMs) : null, plan.errorCode].filter(Boolean).join(' · '));
+  }
+  const currentPlan = model.usagePlanStatus;
+  const currentPlanStatus = { adopted: '已采用', inactive: '已停用', unverified: '不可核实' }[currentPlan?.status];
+  const currentRevisions = currentPlan?.status === 'adopted'
+    ? `计划修订 ${currentPlan.revision}，用量修订 ${currentPlan.usageRevision}` : null;
+  row('Native 当前执行状态', [currentPlanStatus || '不可核实', currentRevisions,
+    model.observedAtMs != null ? `查询时间 ${time(model.observedAtMs)}（北京时间）` : null].filter(Boolean).join(' · '));
   const v2 = model.v2;
   if (v2) {
     row('V2 当前只读观测', '读取已有缓存，不发起同步；以下不代表共享已启用');

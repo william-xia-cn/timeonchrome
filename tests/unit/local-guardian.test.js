@@ -415,27 +415,127 @@ async function run() {
     console.log('[Shared Web Queue] stale generation and queued scope change never reach Native');
     process.exit(0);
   }
+  if (process.argv.includes('--usage-plan-status-only')) {
+    const messages = [], storage = {};
+    const samePlan = { status: 'adopted', revision: 1, usageRevision: 2 };
+    let proof, port, held, status = samePlan, defer = false, supported = false;
+    const { module } = await loadGuardian({ storage, policy, connectNative: () => port = createPort((message, responses) => {
+      messages.push(message);
+      const emit = overrides => responses.listeners.forEach(listener => listener({ ok: true, receivedAt: Date.now(),
+        requestId: message.requestId, supportedProtocols: [3],
+        capabilities: ['shared-web-source-reusable-v2',
+          ...(supported ? ['usage-plan-status-v1', 'authoritative-daily-snapshot'] : [])],
+        ...(message.channel === 'usagePlan' ? { usagePlanStatus: status } : {}), ...overrides }));
+      if (defer && message.channel === 'usagePlan') held = emit;
+      else queueMicrotask(() => emit());
+    }) });
+    const probe = () => module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
+    const readStatus = module.readNativeUsagePlanStatusDiagnostic;
+    module.setApplicationIdentityBindingReader(async () => proof);
+    assert.equal(await readStatus(), null, 'the diagnostic cannot open a connection');
+    assert.equal(messages.length, 0);
+    await probe();
+    proof = { ok: true, bindingContextId: 'proof', expiresAtMs: Date.now() + 60_000 };
+    assert.equal(await readStatus(), null, 'no capability');
+    assert.deepEqual(messages.map(message => message.messageType), ['probe']);
+    supported = true;
+    await probe();
+    await waitFor(() => !!storage[module.BROWSER_BRIDGE_V3_STATE_KEY]);
+    const write = global.__guardianBudgetedSet;
+    let diagnosticWrites = 0;
+    global.__guardianBudgetedSet = (...args) => {
+      diagnosticWrites++;
+      return write(...args);
+    };
+    await module.mirrorPersistedUsageSegments([{}]);
+    messages.length = 0;
+    const storedBefore = structuredClone(storage);
+    assert.deepEqual(await readStatus(), samePlan);
+    status = { status: 'inactive', revision: null, usageRevision: null };
+    assert.deepEqual(await readStatus(), status);
+    status = samePlan;
+    assert.deepEqual(await readStatus(), samePlan);
+    assert.equal(new Set(messages.map(message => message.requestId)).size, 3);
+    for (const message of messages) {
+      assert.deepEqual([message.protocolVersion, message.channel, message.messageType, message.payload],
+        [3, 'usagePlan', 'getUsagePlanStatus', {}]);
+    }
+    assert.deepEqual(storage, storedBefore);
+    assert.equal(diagnosticWrites, 0, 'reading status does not drain pending statistics');
+
+    const previous = messages.at(-1).requestId;
+    defer = true;
+    const reading = readStatus(), concurrent = readStatus();
+    await waitFor(() => !!held);
+    held({ requestId: previous, usagePlanStatus: { status: 'inactive' } });
+    held();
+    assert.deepEqual(await reading, samePlan);
+    await waitFor(() => messages.length === 5);
+    held({ ok: false, errorCode: 'BROWSER_BRIDGE_MESSAGE_REJECTED' });
+    assert.equal(await concurrent, null);
+    assert.equal(module.readNativeHostDiagnosticState().connected, true);
+
+    held = null;
+    const changed = readStatus();
+    await waitFor(() => !!held);
+    proof = { ...proof, bindingContextId: 'replacement' };
+    held();
+    assert.equal(await changed, null, 'switching assignments invalidates the in-flight proof');
+    held = null;
+    const changedProfile = readStatus();
+    await waitFor(() => !!held);
+    storage[module.LOCAL_GUARDIAN_PROFILE_KEY] = 'b1e25e6d-8fe1-4235-84c8-d1639751cadc';
+    held();
+    assert.equal(await changedProfile, null, 'a different browser profile cannot reuse a late answer');
+    held = null;
+    const expired = readStatus();
+    await waitFor(() => !!held);
+    proof = { ...proof, expiresAtMs: Date.now() };
+    held();
+    assert.equal(await expired, null, 'expired binding proof cannot authenticate an answer');
+    held = null;
+    proof = { ...proof, expiresAtMs: Date.now() + 60_000 };
+    const disconnected = readStatus();
+    await waitFor(() => !!held);
+    port.disconnect();
+    held();
+    assert.equal(await disconnected, null);
+    assert.equal(await readStatus(), null);
+    console.log('[Usage Plan Status] independent read, recovery, no writes, response correlation and scope fences passed');
+    process.exit(0);
+  }
   if (process.argv.includes('--usage-plan-refresh-only')) {
     const messages = [];
     let proof = null, capability = true, invalidateOnProbe = false, validScope = true, stripAck = false;
+    let currentPlan = true, negative = null, deferRefresh = false, heldRefresh, port;
     let receipt = { status: 'adopted', revision: 1, usageRevision: 2 };
-    const { module } = await loadGuardian({ storage: {}, policy, connectNative: () => createPort((message, responses) => {
+    const { module } = await loadGuardian({ storage: {}, policy, connectNative: () => port = createPort((message, responses) => {
       const negotiated = message.payload.capabilities?.includes('usage-plan-execution-v1');
       if (negotiated || message.channel === 'usagePlan') messages.push(message);
       if (negotiated && invalidateOnProbe) validScope = false;
       const requestId = stripAck && message.channel === 'usagePlan' ? undefined : message.requestId;
-      queueMicrotask(() => responses.listeners.forEach(listener => listener({ ok: true, requestId,
+      const response = { ok: true, requestId,
         receivedAt: Date.now(), supportedProtocols: [3],
         ...(message.channel === 'usagePlan' ? { usagePlanRefresh: receipt } : {}),
         capabilities: negotiated && capability ? ['usage-plan-execution-v1'] : ['shared-web-source-reusable-v2'],
-      })));
+      };
+      if (negative && message.channel === 'usagePlan') Object.assign(response, negative);
+      const emit = (overrides = {}) => responses.listeners.forEach(listener => listener({ ...response, ...overrides }));
+      if (deferRefresh && message.channel === 'usagePlan') heldRefresh = emit;
+      else queueMicrotask(emit);
     }) });
     await module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
     messages.length = 0;
     module.setApplicationIdentityBindingReader(async () => proof);
-    const refresh = () => module.requestNativeUsagePlanRefresh(async () => validScope);
+    const refresh = () => module.requestNativeUsagePlanRefresh(async () => validScope, {
+      revision: 1, usageRevision: 2, isPlanCurrent: () => currentPlan,
+      isScopeCurrent: async () => currentPlan && validScope,
+    });
+    const readDiagnostic = module.readNativeUsagePlanRefreshDiagnostic;
+    const unconfirmed = { status: 'unconfirmed', revision: null, usageRevision: null, atMs: null, errorCode: null };
     assert.strictEqual(await refresh(), false);
     assert.strictEqual(messages.length, 0);
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
     const installProof = id => { proof = { ok: true, bindingContextId: id, expiresAtMs: Date.now() + 30_000 }; };
     installProof('proof-one');
     assert.strictEqual(await refresh(), true);
@@ -444,9 +544,14 @@ async function run() {
     assert.deepStrictEqual(messages[0].payload.capabilities, ['usage-plan-execution-v1']);
     assert.deepStrictEqual(messages[1].payload, {});
     assert.notStrictEqual(messages[0].requestId, messages[1].requestId);
+    let observation = await readDiagnostic();
+    assert.deepStrictEqual(observation, { status: 'adopted', revision: 1, usageRevision: 2,
+      atMs: observation.atMs, errorCode: null });
+    assert(Number.isSafeInteger(observation.atMs));
     assert.strictEqual(await refresh(), true);
     assert.strictEqual(messages[2].messageType, 'refreshUsagePlan');
     installProof('proof-old-host');
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
     capability = false;
     assert.strictEqual(await refresh(), false);
     assert.strictEqual(await refresh(), false);
@@ -490,7 +595,83 @@ async function run() {
     assert.strictEqual(await refresh(), false);
     receipt = { status: 'unchanged', revision: 1, usageRevision: 2 };
     assert.strictEqual(await refresh(), true);
-    console.log('[Usage plan] real client: proof, V3 probe, empty refresh, old Host, scope and ACK passed');
+    assert.strictEqual((await readDiagnostic()).status, 'unchanged');
+
+    const oldRequestId = messages.at(-1).requestId;
+    deferRefresh = true;
+    const inFlight = refresh();
+    const concurrent = refresh();
+    await waitFor(() => !!heldRefresh);
+    heldRefresh({ requestId: oldRequestId, usagePlanRefresh: { ...receipt, status: 'adopted' } });
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    deferRefresh = false;
+    heldRefresh();
+    assert.strictEqual(await inFlight, true);
+    assert.strictEqual(await concurrent, true);
+    assert.strictEqual((await readDiagnostic()).status, 'unchanged');
+
+    // A syntactically acceptable transport receipt does not prove the current pair of revisions.
+    receipt = { ...receipt, usageRevision: 3, privateRaw: 'private_token' };
+    assert.strictEqual(await refresh(), true);
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    receipt = { status: 'adopted', revision: 1, usageRevision: 2, privateRaw: 'private_token' };
+    assert.strictEqual(await refresh(), true);
+    assert(!JSON.stringify(await readDiagnostic()).includes('private'));
+    currentPlan = false;
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    currentPlan = true;
+    validScope = false;
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    validScope = true;
+    installProof('replacement-proof');
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    for (const errorCode of ['USAGE_PLAN_REFRESH_UNAVAILABLE', 'USAGE_PLAN_BINDING_UNAVAILABLE',
+      'USAGE_PLAN_READ_REJECTED', 'USAGE_PLAN_READ_UNAVAILABLE']) {
+      negative = { ok: false, errorCode, sensitive: 'private_token' };
+      assert.strictEqual(await refresh(), false);
+      observation = await readDiagnostic();
+      assert.deepStrictEqual(observation, { status: 'rejected', revision: null, usageRevision: null,
+        atMs: observation.atMs, errorCode });
+      assert.strictEqual(module.readNativeHostDiagnosticState().connected, true);
+    }
+    negative = { ok: false, errorCode: 'private_token' };
+    assert.strictEqual(await refresh(), false);
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    negative = null;
+    assert.strictEqual(await refresh(), true);
+    const latestRequestId = messages.at(-1).requestId;
+    const oldPort = port;
+    oldPort.disconnect();
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    await module.requestLocalGuardianHeartbeat({ type: 'probe', force: true, negotiation: true });
+    oldPort.onMessage.listeners.forEach(listener => listener({ ok: true, requestId: latestRequestId,
+      receivedAt: Date.now(), usagePlanRefresh: receipt }));
+    assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    assert.strictEqual(await refresh(), true);
+    const clock = Date.now;
+    Date.now = () => proof.expiresAtMs;
+    try { assert.deepStrictEqual(await readDiagnostic(), unconfirmed); }
+    finally { Date.now = clock; }
+    installProof('proof-expiring-in-flight');
+    heldRefresh = null;
+    deferRefresh = true;
+    const expiryRace = refresh();
+    await waitFor(() => !!heldRefresh);
+    Date.now = () => proof.expiresAtMs;
+    try {
+      heldRefresh();
+      assert.strictEqual(await expiryRace, false);
+      assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+    } finally { Date.now = clock; }
+    installProof('proof-no-response');
+    const schedule = setTimeout;
+    global.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 10_000 ? 5 : ms, ...args);
+    try {
+      assert.strictEqual(await refresh(), false);
+      assert.deepStrictEqual(await readDiagnostic(), unconfirmed);
+      assert.strictEqual(module.readNativeHostDiagnosticState().connected, false);
+    } finally { global.setTimeout = schedule; }
+    console.log('[Usage plan] real client: negotiation, compatible Boolean, current adopted/unchanged/rejected and stale isolation passed');
     process.exit(0);
   }
   await testColdProtocolNegotiation(policy);
