@@ -38,12 +38,12 @@ function statisticsFailureCause(error:unknown,message:string){
 
 /** Capability-bound entrypoint; this is never exposed by the public fetch router. */
 export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
-  private async requireChildScope(accountId:string,childId:string):Promise<void> {
+  private async requireChildScope(accountId:string,childId:string,signal?:AbortSignal):Promise<void> {
     // Guardian owns the child lifecycle; v2 never populates the legacy registry.
     let owned:boolean;
     try {
       const response=await this.env.GUARDIAN_COMPUTER_USAGE.fetch(new Request('https://guardian-capability/verifyChildAccess',{
-        method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accountId,childId})
+        method:'POST',headers:{'content-type':'application/json'},signal,body:JSON.stringify({accountId,childId})
       }));
       const value=await response.json() as {owned?:unknown};
       if(!response.ok||typeof value.owned!=='boolean')throw new Error('scope unavailable');
@@ -78,9 +78,16 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
         if((this.env as Env & {USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED?:string}).USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED!=='true')
           return jsonResponse({code:'PLAN_PUBLISHED_EVIDENCE_DISABLED'},{status:404});
         const now=Date.now(),scope=usagePlanApplicationScope(input,now);
-        await this.requireChildScope(scope.accountId,scope.childId);
-        const result=await readUsagePlanApplication(this.env.RUNTIME_DB,scope,now);
-        await this.requireChildScope(scope.accountId,scope.childId);
+        const bound=request.headers.get('X-Usage-Plan-Deadline-Ms');
+        const deadline=bound===null?now+5000:Number(bound);
+        if(!Number.isSafeInteger(deadline)||deadline<=now)
+          throw new HttpError(503,'PLAN_APPLICATION_BASIS_UNAVAILABLE','应用发布读取预算已用完。');
+        const signal=AbortSignal.any([request.signal,AbortSignal.timeout(Math.min(5000,deadline-now))]);
+        await this.requireChildScope(scope.accountId,scope.childId,signal);
+        signal.throwIfAborted();
+        const result=await readUsagePlanApplication(this.env.RUNTIME_DB,scope,now,signal);
+        await this.requireChildScope(scope.accountId,scope.childId,signal);
+        signal.throwIfAborted();
         return jsonResponse(result);
       }
       if(operation==='getApplicationSourceStatistics') {

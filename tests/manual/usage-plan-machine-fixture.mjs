@@ -10,8 +10,35 @@ import { initialTemplates, generatedWeek } from '../../workers/src/services/usag
 import { canonicalHash } from '../../workers/src/services/usagePlanEvidence.mjs';
 
 const root=fileURLToPath(new URL('../../',import.meta.url));
-const now=Date.parse('2026-12-17T15:00:00+08:00');
-const week='2026-12-14', date='2026-12-17', next='2026-12-21';
+
+const probeCode = `
+function probeD1(env,key) {
+  const db=env[key];
+  const observe=(kind,queries,action)=>env.D1_TEST_HOOK.fetch('https://fixture.internal/d1',{
+    method:'POST',body:JSON.stringify({key,kind,queries}),
+  }).then(()=>{
+    const result=action();
+    return Promise.resolve(result).finally(()=>env.D1_TEST_HOOK.fetch('https://fixture.internal/d1-done'));
+  });
+  const statements=new WeakMap();
+  const wrap=(stmt,sql)=>{
+    const wrapped={
+      bind:(...params)=>wrap(stmt.bind(...params),sql),
+      first:(...args)=>observe('first',[sql],()=>stmt.first(...args)),
+      all:(...args)=>observe('all',[sql],()=>stmt.all(...args)),
+      run:(...args)=>observe('run',[sql],()=>stmt.run(...args)),
+    };
+    statements.set(wrapped,[stmt,sql]);
+    return wrapped;
+  };
+  return {...env,[key]:{prepare:sql=>wrap(db.prepare(sql),sql),batch:items=>{
+    const pairs=items.map(item=>statements.get(item));
+    return observe('batch',pairs.map(([,sql])=>sql),()=>db.batch(pairs.map(([stmt])=>stmt)));
+  }}};
+}
+`;
+const fixtureNow=Date.parse('2026-12-17T15:00:00+08:00');
+const week='2026-12-14', next='2026-12-21';
 const childId='child', accountId='fixture-parent', deviceId='browser-fixture';
 const token='isolated-machine-plan-token-123456789';
 const browserToken='isolated-browser-plan-token-123456789';
@@ -23,6 +50,29 @@ const formalOrigin='https://guardian-api.william-xia-cn.workers.dev';
 const alternateChildId='other-plan-child';
 
 export async function createMachinePlanFixture(options={}) {
+  const now=options.now??fixtureNow;
+  const date=new Date(now+28800000).toISOString().slice(0,10);
+  const measurement=typeof options.d1Probe==='function';
+  const nativeRoot=options.sourceRoot??root;
+  const d1Hook=async request=>{
+    if(new URL(request.url).pathname==='/d1-done') await options.d1Probe(null);
+    else await options.d1Probe(await request.json());
+    return new FixtureResponse(null,{status:204});
+  };
+  const instrument=(src,key,service)=>measurement?`
+    ${probeCode}
+    import worker, { ${service} as Service } from ${JSON.stringify(src)};
+    export default {...worker, fetch(request,env,ctx) {
+      return worker.fetch(request,probeD1(env,${JSON.stringify(key)}),ctx);
+    }};
+    export class ${service} extends Service {
+      async fetch(request) {
+        const context=Object.create(this);
+        Object.defineProperty(context,'env',{value:probeD1(this.env,${JSON.stringify(key)})});
+        return super.fetch.call(context,request);
+      }
+    }`:'';
+
   const machineId=options.machineId||process.env.USAGE_PLAN_FIXTURE_MACHINE_ID||'machine-fixture';
   const localUserId=options.localUserId||process.env.USAGE_PLAN_FIXTURE_LOCAL_USER_ID||'isolated-user-000000000000000000000000000';
   const assignmentVersion=Number(options.assignmentVersion||process.env.USAGE_PLAN_FIXTURE_ASSIGNMENT_VERSION||7);
@@ -37,8 +87,8 @@ export async function createMachinePlanFixture(options={}) {
   const {Miniflare,Response:FixtureResponse,convertV4MiniflareOptions}=require(resolve(runtimeDeps,'miniflare'));
   async function bundle(source,exports,freezeClock=true,extra='') {
     const result=await build({stdin:{contents:(freezeClock?'Date.now=()=>'+now+';':'')+
-      'export { '+exports+' } from '+JSON.stringify(source)+';'+extra,
-      resolveDir:root,loader:'ts'},bundle:true,format:'esm',target:'es2022',platform:'browser',keepNames:true,
+      (exports?'export { '+exports+' } from '+JSON.stringify(source)+';':'')+extra,
+      resolveDir:nativeRoot,loader:'ts'},bundle:true,format:'esm',target:'es2022',platform:'browser',keepNames:true,
       conditions:['workerd','worker','browser'],write:false,external:['cloudflare:*','node:*'],
       nodePaths:[dependencyRoot,runtimeDeps]});
     return result.outputFiles[0].text;
@@ -46,13 +96,19 @@ export async function createMachinePlanFixture(options={}) {
   const published=options.publishedEvidence===true;
   const formal=options.formalDeviceEndpoint===true;
   const initializeViaParent=options.initializeViaParent===true;
+  const parentPreview=initializeViaParent||options.parentPreview===true;
   const [guardian,runtime]=await Promise.all([
-    bundle('./workers/src/index.ts',published?'default':'default, ComputerUsageService',true,published?`
+    bundle('./workers/src/index.ts',measurement?'':published?'default':'default, ComputerUsageService',true,
+      measurement?instrument('./workers/src/index.ts','DB','ComputerUsageService'):published?`
       import { ComputerUsageService as GuardianService } from './workers/src/index.ts';
-      import { maintainUsagePlanPreview } from './workers/src/routes/usagePlan.ts';
+      import { maintainUsagePlanPreview, readPlanEvidence } from './workers/src/routes/usagePlan.ts';
       export class ComputerUsageService extends GuardianService {
         async fetch(request) {
           const url=new URL(request.url);
+          if(url.pathname==='/fixture/evidence') {
+            const {accountId,profileId,week,today,now,forExecution}=await request.json();
+            return Response.json(await readPlanEvidence(this.env,accountId,profileId,week,today,now,'published',forExecution===true));
+          }
           if(url.pathname==='/fixture/preparePlanWeeks')
             return Response.json(await maintainUsagePlanPreview(this.env,Number(url.searchParams.get('now'))));
           const response=await super.fetch(request);
@@ -61,7 +117,8 @@ export async function createMachinePlanFixture(options={}) {
           return response;
         }
       }`:''),
-    bundle('./app-runtime-management/backend/src/index.ts','default, RuntimeComputerUsageService'),
+    bundle('./app-runtime-management/backend/src/index.ts',measurement?'':'default, RuntimeComputerUsageService',true,
+      instrument('./app-runtime-management/backend/src/index.ts','RUNTIME_DB','RuntimeComputerUsageService')),
   ]);
 
   let mutateDuringEvidence=null, sourceMode='complete', evidenceReads=0;
@@ -99,7 +156,7 @@ export async function createMachinePlanFixture(options={}) {
   const guardianWorker=(name,enabled,overrides={},target=childId)=>({name,modules:true,script:guardian,compatibilityDate:'2026-08-31',
     d1Databases:{DB:'guardian-machine-fixture'},serviceBindings:published
       ?{RUNTIME_COMPUTER_USAGE:{name:enabled?'runtime-fixture':'runtime-closed',entrypoint:'RuntimeComputerUsageService'},
-        PUBLISHED_TEST_HOOK:publishedHook,
+        PUBLISHED_TEST_HOOK:publishedHook,...(measurement?{D1_TEST_HOOK:d1Hook}:{}),
         ...(formal&&!enabled?{USAGE_PLAN_EVIDENCE:usageEvidence}:{})}
       :{USAGE_PLAN_EVIDENCE:usageEvidence},
     bindings:{USAGE_PLAN_EXECUTION_ENABLED:'true',USAGE_PLAN_MACHINE_EXECUTION_ENABLED:enabled?'true':'false',
@@ -107,13 +164,13 @@ export async function createMachinePlanFixture(options={}) {
       ...(target===null?{}:{USAGE_PLAN_TARGET_PROFILE_ID:target}),
       ...(formal?{GUARDIAN_PUBLIC_BASE_URL:formalOrigin}:{}),
       ...(published&&enabled&&options.guardianEvidenceEnabled!==false?{USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED:'true'}:{}),
-      ...(initializeViaParent?{JWT_SECRET:parentSecret,USAGE_PLAN_PREVIEW_ENABLED:'true',USAGE_PLAN_BUDGET_PREVIEW_ENABLED:'true'}:{}),
+      ...(parentPreview?{JWT_SECRET:parentSecret,USAGE_PLAN_PREVIEW_ENABLED:'true',USAGE_PLAN_BUDGET_PREVIEW_ENABLED:'true'}:{}),
       ...overrides}});
   const runtimeWorker=(name,enabled,guardianName)=>({name,modules:true,script:runtime,
     compatibilityDate:'2026-08-31',compatibilityFlags:['nodejs_compat'],
     d1Databases:{RUNTIME_DB:'runtime-machine-fixture'},bindings:{USAGE_PLAN_MACHINE_EXECUTION_ENABLED:enabled?'true':'false',
       ...(published&&enabled&&options.runtimeEvidenceEnabled!==false?{USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED:'true'}:{})},
-    serviceBindings:{GUARDIAN_COMPUTER_USAGE:{name:guardianName,entrypoint:'ComputerUsageService'}}});
+    serviceBindings:{GUARDIAN_COMPUTER_USAGE:{name:guardianName,entrypoint:'ComputerUsageService'},...(measurement?{D1_TEST_HOOK:d1Hook}:{})}});
   const formalGuardians=formal?[
     guardianWorker('guardian-execution-disabled',true,{USAGE_PLAN_EXECUTION_ENABLED:'false',USAGE_PLAN_MACHINE_EXECUTION_ENABLED:'false'}),
     guardianWorker('guardian-origin-mismatch',true,{GUARDIAN_PUBLIC_BASE_URL:'https://different.example'}),
@@ -136,7 +193,7 @@ export async function createMachinePlanFixture(options={}) {
       runtimeWorker('runtime-guardian-split',true,'guardian-split'),
     ]:[]),
   ]:[];
-  const mf=new Miniflare(convertV4MiniflareOptions({workers:[
+  const mf=new Miniflare(convertV4MiniflareOptions({cf:false,workers:[
     guardianWorker('guardian-fixture',true),guardianWorker('guardian-closed',false),
     runtimeWorker('runtime-fixture',true,'guardian-fixture'),runtimeWorker('runtime-closed',false,'guardian-fixture'),
     runtimeWorker('runtime-guardian-closed',true,'guardian-closed'),
@@ -161,7 +218,7 @@ export async function createMachinePlanFixture(options={}) {
       'CREATE TABLE machine_plan_ack_sentinel (revision INTEGER PRIMARY KEY)',
     ].map(sql=>rd.prepare(sql)));
     const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];
-    const config={timeQuota:{weekly:{restMinutes:600},daily:Object.fromEntries(days.map(key=>[key,{restMinutes:120,compositeMinutes:60}]))},
+    const config={timeQuota:{weekly:{restMinutes:options.weekRestMinutes??600},daily:Object.fromEntries(days.map(key=>[key,{restMinutes:options.dayRestMinutes??120,compositeMinutes:60}]))},
       timeWindows:{daily:Object.fromEntries(days.map(key=>[key,{studyWindows:null,compositeWindows:[{start:'08:00',end:'12:00'}],
         restWindows:[{start:'14:00',end:'20:00'}]}]))},storedSentinel:'unchanged'};
     const templates=initialTemplates(config,week);
@@ -201,7 +258,7 @@ export async function createMachinePlanFixture(options={}) {
       return {status:response.status,data:await response.json(),cache:response.headers.get('cache-control')};
     };
     const manage=async (method='GET',body,{worker=formal?'guardian-execution-disabled':'guardian-fixture',profileId=childId}={})=>{
-      assert(initializeViaParent,'parent route is only enabled for this controlled fixture');
+      assert(parentPreview,'parent route is only enabled for this controlled fixture');
       const claims=[{alg:'HS256',typ:'JWT'},{account_id:accountId}].map(value=>Buffer.from(JSON.stringify(value)).toString('base64url')).join('.');
       const credential=claims+'.'+createHmac('sha256',parentSecret).update(claims).digest('base64url');
       return read({worker,origin:formalOrigin,path:'/profiles/'+profileId+'/usage-plan/v1',method,credential,body});
@@ -226,8 +283,15 @@ export async function createMachinePlanFixture(options={}) {
       assert.equal(response.status,200);
       return response.json();
     };
+    const readEvidence=async (today=date,at=now,forExecution=false,from=week)=>{
+      const binding=(await mf.getBindings('runtime-fixture')).GUARDIAN_COMPUTER_USAGE;
+      const response=await binding.fetch('https://guardian-capability/fixture/evidence',{method:'POST',
+        body:JSON.stringify({accountId,profileId:childId,week:from,today,now:at,forExecution})});
+      assert.equal(response.status,200);
+      return response.json();
+    };
     const baseline=await snapshot();
-    return {dispatch,read,manage,prepareWeeks,planPath,credential:token,browserToken,otherMachineToken,bindingId,childId,alternateChildId,accountId,machineId,
+    return {dispatch,read,manage,prepareWeeks,readEvidence,planPath,credential:token,browserToken,otherMachineToken,bindingId,childId,alternateChildId,accountId,machineId,
       localUserId,assignmentVersion,now,gd,rd,baseline,snapshot,close,applicationCapability,closedApplicationCapability,makeApplicationAccount,
       duringPublishedVerify:(after,action)=>{checksBeforeHook=after;publishedVerifyHook=action;},
       duringEvidence:action=>{mutateDuringEvidence=action;},setMode:mode=>{sourceMode=mode;},evidenceReads:()=>evidenceReads};

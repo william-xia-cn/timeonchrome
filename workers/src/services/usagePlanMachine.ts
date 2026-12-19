@@ -32,7 +32,7 @@ async function readSavedPlan(env:MachinePlanEnv,scope:Scope,week:string) {
 }
 
 /** 仅由 Runtime 已授权的内部服务绑定调用。机器范围与浏览器设备范围分别签名。 */
-export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Record<string,unknown>,now=Date.now()) {
+export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Record<string,unknown>,now=Date.now(),deadlineHeader:string|null=null,transport?:AbortSignal) {
   const target=usagePlanTargetProfile(env);
   if(env.USAGE_PLAN_MACHINE_EXECUTION_ENABLED!=='true'||!target)
     return reply({code:'USAGE_PLAN_EXECUTION_DISABLED'},404);
@@ -43,6 +43,12 @@ export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Rec
   const binding='machine-'+Array.from(digest,byte=>byte.toString(16).padStart(2,'0')).join('');
   if(binding!==input.bindingId) return reply({code:'INVALID_SCOPE'},400);
   try {
+    const supplied=deadlineHeader===null?now+5000:Number(deadlineHeader);
+    if(!Number.isSafeInteger(supplied)||supplied<=now) return reply({code:'PLAN_EVIDENCE_UNAVAILABLE'},503);
+    const deadline=Math.min(supplied,now+5000);
+    const limit=AbortSignal.timeout(deadline-now);
+    const signal=transport?AbortSignal.any([transport,limit]):limit;
+    signal.throwIfAborted();
     const time=clock(now);
     const initial=await readSavedPlan(env,input,time.week);
     if(!initial.profile) return reply({code:'USAGE_PLAN_SCOPE_CHANGED'},403);
@@ -52,15 +58,17 @@ export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Rec
     if(revision===null||!profile.templates||initial.weeks.length!==2||
       initial.weeks.some(row=>row.revision<1||row.revision>revision))
       return reply({code:'PLAN_NOT_READY'},503);
-    const evidence=await readPlanEvidence(env,input.accountId,input.childId,time.week,time.today,now);
+    const evidence=await readPlanEvidence(env,input.accountId,input.childId,time.week,time.today,now,'available',true,{signal,deadline});
     const result=await projectUsagePlanExecution({
       scope:{childId:input.childId,bindingId:binding},
       policyVersion:profile.policy_version,storedRevision:revision,time,evidence,
       state:{templates:JSON.parse(profile.templates),
         weeks:Object.fromEntries(initial.weeks.map(row=>[row.week_start,JSON.parse(row.data_json)]))},
     });
+    signal.throwIfAborted();
     if(!same(initial,await readSavedPlan(env,input,time.week)))
       return reply({code:'USAGE_PLAN_SCOPE_CHANGED'},409);
+    signal.throwIfAborted();
     return reply(result);
   } catch(error) {
     return reply({code:error instanceof PlanError?error.code:'USAGE_PLAN_UNAVAILABLE'},503);

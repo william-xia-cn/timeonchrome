@@ -4,6 +4,7 @@ const HASH = /^[a-f0-9]{64}$/;
 const KEY = /^[a-zA-Z0-9:_-]{1,128}$/;
 const CATEGORIES = ['study','composite','unclassified','rest','blocked','other'];
 const BUCKETS = ['study','composite','unclassified','rest','other'];
+export const WEB_PLAN_TOLERANCE_SECONDS=180;
 const composite = kind => kind === 'composite' || kind === 'unclassified';
 export const validSeconds = n => Number.isSafeInteger(n) && n >= 0;
 
@@ -24,8 +25,9 @@ const sourceIdentity = value => [value.kind,value.source,value.manifestId,value.
 export const unavailable = () => ({complete:false,days:{},fingerprint:null});
 const invalidDay = code => ({status:'unconfirmed',code});
 
-async function summarizeDay(day, scope, basis, now) {
-  if (!day || day.coverageComplete !== true || !Array.isArray(day.expected) || !Array.isArray(day.manifests) ||
+async function summarizeDay(day, scope, basis, now, published) {
+  const complete=day?.coverageComplete===true;
+  if (!day || (!complete&&!published) || !Array.isArray(day.expected) || !Array.isArray(day.manifests) ||
     day.expected.length > 128 || day.manifests.length > 256) return invalidDay('SOURCE_COVERAGE_UNKNOWN');
   const start = dateMs(day.date)-8*3600000, end = start+86400000;
   const expected = new Map();
@@ -42,10 +44,11 @@ async function summarizeDay(day, scope, basis, now) {
     emptyKinds.some(kind=>!['web','application'].includes(kind))) return invalidDay('SOURCE_COVERAGE_UNKNOWN');
   for(const kind of ['web','application']) {
     const sources=[...expected.values()].some(source=>source.kind===kind);
-    if(sources===emptyKinds.includes(kind)) return invalidDay('SOURCE_COVERAGE_UNKNOWN');
+    if((complete&&!sources&&!emptyKinds.includes(kind))||(sources&&emptyKinds.includes(kind))) return invalidDay('SOURCE_COVERAGE_UNKNOWN');
   }
   const seen = new Map();
   let actualCompositeSeconds=0, actualRestSeconds=0, legacyBorrowSeconds=0;
+  let explicitCompositeSeconds=0, strictRestSeconds=0, toleranceSeconds=0;
   for (const manifest of day.manifests) {
     const key = sourceKey(manifest ?? {});
     if (!validSource(manifest) || !expected.has(key) ||
@@ -58,40 +61,66 @@ async function summarizeDay(day, scope, basis, now) {
       manifest.rows.length > 20000) return invalidDay('PUBLISHED_BASIS_MISMATCH');
     // 此哈希保护只读证据服务返回的投影。原发布原段的对账由服务证明。
     const rows = [...manifest.rows].sort((a,b) => String(a?.id).localeCompare(String(b?.id)));
-    const projection = await canonicalHash({effectiveRevision:basis,rows});
+    const excluded=manifest.excluded;
+    if(excluded!==undefined&&(!published||manifest.kind!=='web'||!excluded||
+      Object.keys(excluded).length!==2||typeof excluded.id!=='string'||!KEY.test(excluded.id)||
+      !validSeconds(excluded.seconds)||excluded.seconds===0||excluded.seconds>WEB_PLAN_TOLERANCE_SECONDS))
+      return invalidDay('FACT_SCOPE_MISMATCH');
+    const projection = await canonicalHash({effectiveRevision:basis,rows,...(excluded?{excluded}:{})});
     if (manifest.projectionHash !== projection) return invalidDay('FACT_PROJECTION_MISMATCH');
     const duplicate=seen.has(key);
     seen.set(key,sourceIdentity(manifest));
     const ids = new Set();
+    let sourceTolerance=excluded?.seconds??0, sourceRest=0;
     for (const row of rows) {
-      if (!row || !KEY.test(row.id ?? '') || ids.has(row.id) || !validSeconds(row.seconds) || row.seconds > 86400*(manifest.kind==='application'?128:1) ||
+      const unknown=published&&manifest.kind==='web'&&row?.originalCategory===null&&
+        validSeconds(row.seconds)&&row.seconds>0&&row.seconds<=WEB_PLAN_TOLERANCE_SECONDS&&
+        ['study','rest','composite','other'].includes(row.quotaBucket);
+      if (!row || !KEY.test(row.id ?? '') || row.id===excluded?.id || ids.has(row.id) || !validSeconds(row.seconds) || row.seconds > 86400*(manifest.kind==='application'?128:1) ||
         !validSeconds(row.endMs) || row.endMs < start || row.endMs > Math.min(end,manifest.evidenceCutoffMs) ||
-        !CATEGORIES.includes(row.category) || !CATEGORIES.includes(row.originalCategory) ||
+        (!CATEGORIES.includes(row.category)&&!(unknown&&row.category===null)) ||
+        (!CATEGORIES.includes(row.originalCategory)&&!unknown) ||
         !BUCKETS.includes(row.quotaBucket) || typeof row.duplicateWeb !== 'boolean' ||
         row.duplicateWeb && (manifest.kind !== 'application' || manifest.webOverlapVerified !== true))
         return invalidDay('FACT_SCOPE_MISMATCH');
       ids.add(row.id);
       if (duplicate || row.duplicateWeb) continue;
-      if (composite(row.category)) {
+      if(unknown)sourceTolerance+=row.seconds;
+      if(unknown&&row.category===null){
+        if(row.quotaBucket==='rest')sourceRest+=row.seconds;
+        if(row.quotaBucket==='composite'){
+          explicitCompositeSeconds+=row.seconds;
+          actualCompositeSeconds+=row.seconds;
+        }
+      }else if (composite(row.category)) {
         actualCompositeSeconds += row.seconds;
         if (manifest.kind === 'web' && row.quotaBucket === 'rest' && composite(row.originalCategory))
           legacyBorrowSeconds += row.seconds;
-      } else if (row.category === 'rest' || row.category === 'blocked') actualRestSeconds += row.seconds;
+      } else if (row.category === 'rest' || row.category === 'blocked') sourceRest+=row.seconds;
+    }
+    if(!duplicate){
+      actualRestSeconds+=sourceRest;
+      toleranceSeconds+=sourceTolerance;
+      if(!sourceTolerance)strictRestSeconds+=sourceRest;
     }
   }
   if (seen.size !== expected.size) return invalidDay('SOURCE_MISSING');
-  return { status:'confirmed',actualCompositeSeconds,actualRestSeconds,legacyBorrowSeconds,
-    basis:await canonicalHash({basis,sources:[...seen].sort(([a],[b])=>a.localeCompare(b))}) };
+  const sourceBasis=await canonicalHash({basis,sources:[...seen].sort(([a],[b])=>a.localeCompare(b))});
+  const reading=complete?{status:'confirmed',actualCompositeSeconds,actualRestSeconds,legacyBorrowSeconds,
+    ...(explicitCompositeSeconds?{explicitCompositeSeconds}:{}),basis:sourceBasis}:
+    {...invalidDay('SOURCE_COVERAGE_UNKNOWN'),observedRestSeconds:actualRestSeconds,basis:sourceBasis};
+  return {reading,toleranceSeconds,strictRestSeconds};
 }
 
-/** 内部服务固定到当前档案授权。缺证只给出状态，不向占用投影写零。 */
-export async function normalizeUsageEvidence(input, scope, now) {
+/** 内部服务固定到当前档案授权。缺证时已核验的休息秒数只作为下界。 */
+export async function normalizeUsageEvidence(input, scope, now, published=false) {
   const {accountId,profileId,weekStart,through}=scope;
   if (!input || input.accountId !== accountId || input.profileId !== profileId ||
     input.weekStart !== weekStart || input.through !== through ||
     !KEY.test(input.effectiveRevision ?? '') || !Array.isArray(input.days) || input.days.length > 7) return unavailable();
   const days = new Map();
-  const results = {};
+  const results = {}, tolerances=[];
+  let usedTolerance=0;
   for (const day of input.days) {
     if (typeof day?.date !== 'string' || day.date < weekStart || day.date > through || days.has(day.date))
       return unavailable();
@@ -100,16 +129,27 @@ export async function normalizeUsageEvidence(input, scope, now) {
   for (let i=0;i<7;i++) {
     const date=addDays(weekStart,i);
     if (date > through) break;
-    results[date]=await summarizeDay(days.get(date),scope,input.effectiveRevision,now);
+    const summary=await summarizeDay(days.get(date),scope,input.effectiveRevision,now,published);
+    results[date]=summary.reading??summary;
+    if(summary.toleranceSeconds){
+      tolerances.push({date,summary});
+      usedTolerance+=summary.toleranceSeconds;
+    }
+  }
+  if(usedTolerance>WEB_PLAN_TOLERANCE_SECONDS){
+    for(const {date,summary} of tolerances)results[date]={...invalidDay('WEB_PLAN_TOLERANCE_EXCEEDED'),
+      observedRestSeconds:summary.strictRestSeconds,basis:summary.reading.basis};
   }
   if (Object.keys(results).length < days.size) return unavailable();
   return {complete:Object.values(results).every(row=>row.status==='confirmed'),days:results,
+    ...(usedTolerance?{webToleranceSeconds:usedTolerance}:{}),
     fingerprint:await canonicalHash({weekStart,through,effectiveRevision:input.effectiveRevision,days:results})};
 }
 
 export function occupancy(day, usage) {
   if (usage?.status !== 'confirmed') return null;
-  const borrowedSeconds=Math.max(0,usage.actualCompositeSeconds-amountSeconds(day.budgets.composite.standard));
+  const borrowable=usage.actualCompositeSeconds-(usage.explicitCompositeSeconds??0);
+  const borrowedSeconds=Math.max(0,borrowable-amountSeconds(day.budgets.composite.standard));
   const restSeconds=usage.actualRestSeconds+borrowedSeconds;
   return {actualCompositeSeconds:usage.actualCompositeSeconds,actualRestSeconds:usage.actualRestSeconds,
     legacyBorrowSeconds:usage.legacyBorrowSeconds,borrowedSeconds,restSeconds,
@@ -117,9 +157,9 @@ export function occupancy(day, usage) {
       ? null : Math.max(0,amountSeconds(day.budgets.rest.standard)-restSeconds)};
 }
 
-export function budgetOverview(week, evidence, today) {
+export function budgetOverview(week, evidence, today, readOnlyExhaustion=false) {
   const days={};
-  let used=0;
+  let used=0,observed=0;
   let complete=true;
   for (const day of week.days) {
     if(day.date>today) {days[day.date]={status:'future'};continue;}
@@ -127,6 +167,7 @@ export function budgetOverview(week, evidence, today) {
     const source=evidence?.days?.[day.date];
     if(!effective) {
       days[day.date]={status:'unconfirmed',code:source?.code ?? 'SOURCE_COVERAGE_UNKNOWN'};
+      if(validSeconds(source?.observedRestSeconds))observed+=source.observedRestSeconds;
       complete=false;
     } else {
       days[day.date]={status:'confirmed',...effective};
@@ -134,7 +175,9 @@ export function budgetOverview(week, evidence, today) {
     }
   }
   if(today<week.weekStart) return {status:'future',days,weekUsedSeconds:null,weekRemainingSeconds:null,weekUnlimited:week.weekRest===null,todayAvailableSeconds:null};
-  const remaining=complete?Math.max(0,amountSeconds(week.weekRest)-used):null;
+  const cap=amountSeconds(week.weekRest);
+  const exhausted=readOnlyExhaustion&&!complete&&Number.isFinite(cap)&&used+observed>=cap;
+  const remaining=complete?Math.max(0,cap-used):exhausted?0:null;
   const active=days[today];
   const dailyRest=active?.status==='confirmed' ? active.dailyRemainingSeconds ?? Infinity : null;
   const effective=dailyRest!==null&&remaining!==null ? Math.min(dailyRest,remaining) : null;

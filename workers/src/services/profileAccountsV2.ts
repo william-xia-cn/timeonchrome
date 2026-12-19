@@ -25,6 +25,7 @@ export type DeviceAccountManifestV2 = {
   lossCount: number;
   committedAt: number;
   rows: any[];
+  manifestVerified?: boolean;
 };
 
 function parseArray(value: string | null): any[] {
@@ -34,22 +35,24 @@ function parseArray(value: string | null): any[] {
   return parsed;
 }
 
-async function readManifestRow(env: Env, manifestId: string): Promise<any | null> {
+function manifestQuery(env: Env, manifestId: string) {
   return env.DB.prepare(
     `SELECT id, profile_id, device_id, date, revision, generated_at, row_count, chunk_count,
-            raw_fact_count, raw_fact_hash, stats_hash, complete, loss_count, status, committed_at
+            raw_fact_count, raw_fact_hash, stats_hash, complete, loss_count, manifest_hash, status, committed_at
        FROM device_account_manifests_v2 WHERE id = ?`
-  ).bind(manifestId).first<any>();
+  ).bind(manifestId);
 }
 
-export async function readManifestAccountV2(env: Env, manifestId: string): Promise<DeviceAccountManifestV2 | null> {
-  const manifest = await readManifestRow(env, manifestId);
-  if (!manifest || manifest.status !== 'committed' || !manifest.committed_at) return null;
-  const result = await env.DB.prepare(
+export async function readManifestAccountV2(env: Env, manifestId: string, batchRead=false): Promise<DeviceAccountManifestV2 | null> {
+  const chunkQuery=() => env.DB.prepare(
     `SELECT chunk_index, row_count, chunk_hash, payload_json
        FROM device_account_chunks_v2 WHERE manifest_id = ? ORDER BY chunk_index ASC`
-  ).bind(manifestId).all<any>();
-  const chunks = result.results || [];
+  ).bind(manifestId);
+  // 计划投影已固定当前已发布头。相同批次读取清单与其分块。
+  const packed=batchRead?await env.DB.batch([manifestQuery(env,manifestId),chunkQuery()]):null;
+  const manifest:any=packed?packed[0].results[0]:await manifestQuery(env,manifestId).first<any>();
+  if (!manifest || manifest.status !== 'committed' || !manifest.committed_at) return null;
+  const chunks:any[]=packed?packed[1].results:(await chunkQuery().all<any>()).results||[];
   if (chunks.length !== Number(manifest.chunk_count)) throw new Error('PROFILE_ACCOUNT_MISSING_DEVICE_CHUNKS');
   const rows: any[] = [];
   for (let index = 0; index < chunks.length; index++) {
@@ -80,6 +83,12 @@ export async function readManifestAccountV2(env: Env, manifestId: string): Promi
     lossCount: Number(manifest.loss_count || 0),
     committedAt: Number(manifest.committed_at),
     rows,
+    ...(batchRead?{manifestVerified:manifest.manifest_hash===await hashDeviceAccountValue({
+      schemaVersion:2,date:manifest.date,revision:Number(manifest.revision),generatedAt:Number(manifest.generated_at),
+      rowCount:rows.length,chunkCount:chunks.length,rawFactCount:Number(manifest.raw_fact_count),
+      rawFactHash:manifest.raw_fact_hash,statsHash:manifest.stats_hash,complete:Number(manifest.complete)===1,
+      lossCount:Number(manifest.loss_count||0),
+    })}:{}),
   };
 }
 

@@ -16,15 +16,15 @@ export type PlanEnv = PublishedEvidenceEnv & UsagePlanTargetEnv & {
 const BUDGET_COMMANDS = ['day-end','decide-next-week-request'];
 
 export async function readPlanEvidence(env: PlanEnv, accountId: string, profileId: string, weekStart: string, today: string, now: number,
-  source:'available'|'published'='available') {
+  source:'available'|'published'='available',forExecution=false,limits?:{signal:AbortSignal;deadline:number}) {
   const injected=source==='available'?env.USAGE_PLAN_EVIDENCE:undefined;
   if ((!injected && env.USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED!=='true') || weekStart>today) return unavailable();
   const through=[addDays(weekStart,6),today].sort()[0];
   const scope={accountId,profileId,weekStart,through};
   try {
     if(!injected){
-      const input=await readPublishedUsagePlanEvidence(env,scope,now);
-      return {...await normalizeUsageEvidence(input,scope,now),executionSequence:input.executionSequence};
+      const input=await readPublishedUsagePlanEvidence(env,scope,now,forExecution,limits);
+      return {...await normalizeUsageEvidence(input,scope,now,true),executionSequence:input.executionSequence};
     }
     const url=new URL('https://usage-plan-evidence.internal/v1/confirmed');
     for (const [key,value] of Object.entries(scope)) url.searchParams.set(key,value);
@@ -130,9 +130,9 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
       routineTemplate:applies(state.templates.routines,time.today),
       budgetTemplate:applies(state.templates.budgets,time.week),
       legacy:state.weeks[weekKey] ? legacyComparison(state.weeks[weekKey],config) : null,
-      occupancy:budgetPreview?budgetOverview(state.weeks[weekKey],evidence[weekKey],time.today):'unconfirmed',
+      occupancy:budgetPreview?budgetOverview(state.weeks[weekKey],evidence[weekKey],time.today,request.method==='GET'):'unconfirmed',
       occupancyByWeek:budgetPreview?Object.fromEntries([...new Set([time.week,nextWeek,weekKey])].map(key=>
-        [key,budgetOverview(state.weeks[key],evidence[key],time.today)])):undefined,
+        [key,budgetOverview(state.weeks[key],evidence[key],time.today,request.method==='GET')])):undefined,
       budgetPreview,
     });
     if (request.method === 'GET') {
