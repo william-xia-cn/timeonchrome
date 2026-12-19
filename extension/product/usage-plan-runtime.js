@@ -1,4 +1,5 @@
 import { createUsagePlanExecution, isUsagePlanEndpoint } from '../core/usage-plan-execution.js';
+import { getBeijingWeekPeriod } from '../core/profile-account-v2.js';
 import { readCloudUsagePlanExecution, readSharedAccessPolicyCloudScope } from '../infra/cloud-sync.js';
 import { requestNativeUsagePlanRefresh } from '../infra/native-host-client.js';
 
@@ -11,6 +12,22 @@ let active = null;
 let inFlight = null;
 let pendingNative = null;
 
+export function usagePlanDiagnosticDate(now = Date.now()) {
+  return new Date(now + 28_800_000).toISOString().slice(0, 10);
+}
+
+function nativeRefreshDiagnostic(sessionKey, identity, policyVersion, revision, usageRevision) {
+  const isPlanCurrent = () => {
+    const cursor = active?.cursor;
+    if (active?.diagnosticKey !== sessionKey || !active.usable || cursor?.revision !== revision
+      || cursor?.usageRevision !== usageRevision) return false;
+    const beijingDate = usagePlanDiagnosticDate();
+    return cursor.balance.date === beijingDate && cursor.weekStart === getBeijingWeekPeriod(beijingDate).weekStart;
+  };
+  return { revision, usageRevision, isPlanCurrent,
+    isScopeCurrent: async () => isPlanCurrent() && same({ identity, policyVersion }, await scope()) && isPlanCurrent() };
+}
+
 export async function flushUsagePlanNativeRefresh() {
   const task = pendingNative;
   if (!task || task.sending) return;
@@ -20,7 +37,8 @@ export async function flushUsagePlanNativeRefresh() {
     const sent = await requestNativeUsagePlanRefresh(async () => pendingNative === task
       && session === active && session.usable && session.cursor?.revision === cursor.revision
       && session.cursor?.policyVersion === cursor.policyVersion && same(current, await scope())
-      && pendingNative === task && session === active);
+      && pendingNative === task && session === active,
+    nativeRefreshDiagnostic(session.diagnosticKey, current.identity, cursor.policyVersion, cursor.revision, cursor.usageRevision));
     if (sent && pendingNative === task) pendingNative = null;
   } finally {
     task.sending = false;
@@ -46,7 +64,7 @@ function same(a, b) {
 }
 
 function createSession(current, cursor = null) {
-  const session = { scope: current, cursor, usable: false };
+  const session = { scope: current, cursor, usable: false, diagnosticKey: Symbol(), observedCloud: null };
   session.runtime = createUsagePlanExecution({
     readScope: async () => { const latest = await scope(); return same(latest, current) ? latest : null; },
     onAdopt: async ({ current: plan }) => {
@@ -75,9 +93,12 @@ async function refresh() {
     session.usable = false;
     session.runtime.clear();
     session.cursor = null;
+    session.observedCloud = response.errorCode === 'PLAN_EXECUTION_DISABLED' && response.httpStatus === 404
+      ? { status: 'inactive', date: usagePlanDiagnosticDate() } : null;
     await chrome.storage.local.remove(CACHE);
     return 'inactive';
   }
+  session.observedCloud = null;
   if (!response.ok) {
     // Only a transport failure permits cold-start reuse; a rejected wire result never does.
     if (response.errorCode !== 'shared_access_unavailable' || !session.cursor) return 'unavailable';
@@ -91,7 +112,10 @@ async function refresh() {
   }
   const previous = session.cursor;
   const status = await session.runtime.adoptAuthenticated(response.value, current);
-  if (['adopted', 'unchanged'].includes(status)) session.usable = true;
+  if (['adopted', 'unchanged'].includes(status)) {
+    session.usable = true;
+    session.observedCloud = { status: 'adopted', cursor: session.cursor };
+  }
   if (status === 'adopted' && (previous?.revision !== session.cursor.revision
     || previous?.policyVersion !== session.cursor.policyVersion)) {
     pendingNative = { session, current, cursor: session.cursor, sending: false };
@@ -107,6 +131,21 @@ export function refreshUsagePlanExecution(hint) {
   if (inFlight) return inFlight;
   inFlight = refresh().catch(() => 'unavailable').finally(() => { inFlight = null; });
   return inFlight;
+}
+
+export async function readBrowserUsagePlanStatusDiagnostic() {
+  const session = active, observation = session?.observedCloud;
+  if (!observation) return null;
+  const current = await scope().catch(() => null);
+  if (active !== session || observation !== session.observedCloud || !same(session.scope, current)) return null;
+  const date = usagePlanDiagnosticDate();
+  if (observation.status === 'inactive') return observation.date === date ? { status: 'inactive' } : null;
+  const cursor = session.cursor;
+  if (!session.usable || cursor !== observation.cursor || cursor?.balance.date !== date
+    || cursor.weekStart !== getBeijingWeekPeriod(date).weekStart) return null;
+  const { confirmed, dayRemainingSeconds, weekRemainingSeconds } = cursor.balance;
+  return { status: 'adopted', revision: cursor.revision, usageRevision: cursor.usageRevision,
+    balance: { date, confirmed, dayRemainingSeconds, weekRemainingSeconds } };
 }
 
 export async function selectUsagePlanExecution(nowMs) {

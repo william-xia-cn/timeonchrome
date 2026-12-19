@@ -67,6 +67,38 @@ async function run() {
   assert.equal((await bind()).ok, true);
   scope.claims.assignmentVersion++;
   assert.equal((await bind()).errorCode, 'WEB_SOURCE_SCOPE_MISMATCH');
+  scope.claims.assignmentVersion--;
+  for(const [issueAt, expireAt, reason, deltaMs] of [
+    [clock+863, clock+300000, 'issued_in_future', 863],
+    [clock-10000, clock-7, 'expired', 7],
+  ]){
+    binding.invalidate();
+    proof.claims.issuedAtMs=issueAt;
+    proof.claims.expiresAtMs=expireAt;
+    const attempts=[];
+    const nativeCalls=calls.filter(c=>c.method==='bindSharedWebSourceV2').length;
+    assert.deepEqual(await binding.bind(context, connection, c=>c===connection, null,
+      { id: 'test', generation: 1, trace: (stage,payload)=>attempts.push([stage,payload]) }), {
+      ok:false, errorCode:'WEB_SOURCE_PROOF_EXPIRED',
+    });
+    assert.deepEqual(attempts.at(-1),['proof_clock',{reason,deltaMs,step:'cloud_binding'}]);
+    assert.equal(calls.filter(c=>c.method==='bindSharedWebSourceV2').length,nativeCalls);
+  }
+  const earlierClock=clock;
+  clock=1_000_000;
+  scope.claims.issuedAtMs=clock;
+  scope.claims.expiresAtMs=clock+300000;
+  proof.claims.issuedAtMs=1000;
+  proof.claims.expiresAtMs=301000;
+  const bounded=[];
+  assert.equal((await binding.bind(context,connection,c=>c===connection,null,
+    { id:'test', generation:1, trace:(stage,payload)=>bounded.push([stage,payload]) })).errorCode,'WEB_SOURCE_PROOF_EXPIRED');
+  assert.deepEqual(bounded.at(-1),['proof_clock',{reason:'expired',deltaMs:300000,step:'cloud_binding'}]);
+  clock=earlierClock;
+  scope.claims.issuedAtMs=clock;
+  scope.claims.expiresAtMs=clock+300000;
+  proof.claims.issuedAtMs=clock;
+  proof.claims.expiresAtMs=clock+300000;
   assert(calls.every(c => ['getSharedWebSourceScope', 'bindSharedWebSourceV2'].includes(c.method)), 'no V1 downgrade');
   const request = await nativeCore.captureSharedWebNativeRequest('bindSharedWebSourceV2', { proof });
   assert.equal(nativeCore.captureSharedWebNativeReceipt('bindSharedWebSourceV2', { sharedWebIdentity: { status: 'verified', webSourceKey: proof.claims.webSourceKey, expiresAtMs: proof.claims.expiresAtMs } }, request, clock).status, 'verified');

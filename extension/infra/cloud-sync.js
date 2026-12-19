@@ -436,7 +436,7 @@ export async function readSharedAccessPolicyCloudScope() {
     : { ok: false, errorCode: 'shared_access_inactive' };
 }
 
-async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null) {
+async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, reportHttpStatus = false } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null) {
   const statistics = path === '/device/source-statistics';
   let httpStatus = null;
   const failure = (errorCode, stage) => ({ ok: false, errorCode,
@@ -463,7 +463,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal } = {
       : response.status === 409 ? 'shared_access_snapshot_changed'
       : 'shared_access_unavailable';
     if (!response.ok && !acceptedErrorCodes) return { ok: false, errorCode: httpError };
-    const bindingStatus = bindingAttemptId ? { httpStatus: response.status } : {};
+    const bindingStatus = bindingAttemptId || reportHttpStatus ? { httpStatus: response.status } : {};
     const reader = response.body?.getReader();
     if (!reader) return statistics && !response.ok ? failure(httpError, 'http') : failure('shared_access_invalid_policy', 'format');
     const cancelReader = () => { void reader.cancel().catch(() => {}); };
@@ -516,7 +516,7 @@ export async function readCloudUsagePlanExecution(options, cursor = null) {
   if (cursor) for (const field of ['childId', 'bindingId', 'policyVersion', 'revision', 'usageRevision', 'digest']) {
     query.set(field, String(cursor[field]));
   }
-  return readCapturedSharedDeviceJson(options, '/device/usage-plan-execution/v1?' + query,
+  return readCapturedSharedDeviceJson({ ...options, reportHttpStatus: true }, '/device/usage-plan-execution/v1?' + query,
     undefined, new Set(['PLAN_EXECUTION_DISABLED', 'PLAN_CONTRACT_UNSUPPORTED', 'PLAN_SCOPE_UNAVAILABLE',
       'PLAN_SCOPE_CHANGED', 'PLAN_NOT_READY', 'PLAN_EVIDENCE_UNAVAILABLE', 'PLAN_EXECUTION_UNAVAILABLE',
       'PLAN_VERSION_ROLLBACK', 'PLAN_DIGEST_CONFLICT']));

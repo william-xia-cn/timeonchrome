@@ -29,6 +29,8 @@ export const BROWSER_BRIDGE_RECONCILE_ALARM = 'timeonchromeBrowserBridgeReconcil
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const SCHEDULE_DEDUP_MS = 55_000;
 const NATIVE_RESPONSE_TIMEOUT_MS = 3_000;
+const USAGE_PLAN_STATUS_CAPABILITY = 'usage-plan-status-v1';
+const USAGE_PLAN_DIAGNOSTICS_CAPABILITY = 'usage-plan-diagnostics-v1';
 // A settled application week is a read query, not a heartbeat. Real ledger reads
 // can exceed the health budget; retain a bounded wait without changing other ACKs.
 const APPLICATION_USAGE_RESPONSE_TIMEOUT_MS = 15_000;
@@ -87,6 +89,10 @@ let lastProbeAt = 0;
 let persistedStatus = null;
 let lastResponseRejection = null;
 let lastSourceStatisticsAttempt = null;
+let lastUsagePlanRefresh = null;
+const USAGE_PLAN_REFRESH_REJECTIONS = new Set(['USAGE_PLAN_REFRESH_UNAVAILABLE', 'USAGE_PLAN_BINDING_UNAVAILABLE',
+  'USAGE_PLAN_READ_REJECTED', 'USAGE_PLAN_READ_UNAVAILABLE']);
+export const isUsagePlanRefreshRejection = code => USAGE_PLAN_REFRESH_REJECTIONS.has(code);
 const SOURCE_STATISTICS_ERRORS = new Set(['SOURCE_STATISTICS_INVALID', 'SOURCE_STATISTICS_CONTEXT_CHANGED',
   'SOURCE_STATISTICS_STALE', 'SOURCE_STATISTICS_UNAVAILABLE', 'SOURCE_STATISTICS_TIMEOUT',
   'SOURCE_STATISTICS_REDIRECTED', 'SOURCE_STATISTICS_RESPONSE_TOO_LARGE',
@@ -308,6 +314,7 @@ function normalizeErrorCode(value) {
     'native_invalid_response',
     'native_snapshot_rejected',
     'native_post_failed',
+    ...USAGE_PLAN_REFRESH_REJECTIONS,
     'runtime_service_unavailable',
     'managed_marker_unavailable',
     'policy_read_failed',
@@ -368,6 +375,7 @@ function disconnectPort() {
   const port = nativePort;
   if (port) applicationConnectionGeneration++;
   nativePort = null;
+  lastUsagePlanRefresh = null;
   nativeHealthProtocolVersion = null;
   v2Supported = false;
   v3Supported = false;
@@ -414,7 +422,7 @@ function ensureNativePort() {
     }
     // A delayed v3 response cannot consume the ACK slot of a different request.
     if (response?.requestId && pendingAck.requestId && response.requestId !== pendingAck.requestId) return;
-    if ((pendingAck.strictHealth || pendingAck.sharedWeb || pendingAck.sharedLifecycle || pendingAck.browserActivity || pendingAck.sourceStatisticsRead || pendingAck.usagePlanRefresh)
+    if ((pendingAck.strictHealth || pendingAck.sharedWeb || pendingAck.sharedLifecycle || pendingAck.browserActivity || pendingAck.sourceStatisticsRead || pendingAck.usagePlanRefresh || pendingAck.usagePlanStatus)
       && response?.requestId !== pendingAck.requestId) {
       const strictHealth = pendingAck.strictHealth;
       rejectPendingAck(pendingAck.strictHealth ? 'native_invalid_response'
@@ -435,7 +443,9 @@ function ensureNativePort() {
         rejectPendingAck('native_snapshot_rejected');
         return;
       }
-      const code = pendingAck.sourceStatisticsRead && SOURCE_STATISTICS_ERRORS.has(response?.errorCode) ? response.errorCode
+      const code = pendingAck.usagePlanRefresh && response?.ok === false && Number.isFinite(response.receivedAt)
+        && isUsagePlanRefreshRejection(response.errorCode) ? response.errorCode
+        : pendingAck.sourceStatisticsRead && SOURCE_STATISTICS_ERRORS.has(response?.errorCode) ? response.errorCode
         : response?.errorCode === 'RUNTIME_SERVICE_UNAVAILABLE' ? 'runtime_service_unavailable'
         : pendingAck.sharedLifecycle || pendingAck.browserActivity ? LIFECYCLE_ERRORS.has(response?.errorCode)
           ? response.errorCode : 'shared_reminder_unavailable'
@@ -451,15 +461,17 @@ function ensureNativePort() {
         : pendingAck.sharedWeb ? SHARED_WEB_IDENTITY_ERRORS.has(response?.errorCode)
           ? response.errorCode : 'shared_web_native_unavailable'
         : pendingAck.sourceStatisticsRead ? 'source_statistics_native_unavailable'
-        : pendingAck.usagePlanRefresh ? 'usage_plan_native_refresh_rejected' : 'native_invalid_response';
+        : pendingAck.usagePlanRefresh ? 'usage_plan_native_refresh_rejected'
+        : pendingAck.usagePlanStatus ? 'usage_plan_status_unavailable' : 'native_invalid_response';
       rejectPendingAck(code);
       if (code === 'native_invalid_response') disconnectPort();
       return;
     }
     if (!Number.isFinite(response.receivedAt)) {
+      const usagePlanStatus = pendingAck.usagePlanStatus;
       recordResponseRejection(pendingAck, 'received_at_invalid');
       rejectPendingAck('native_invalid_response');
-      disconnectPort();
+      if (!usagePlanStatus) disconnectPort();
       return;
     }
     const current = pendingAck;
@@ -488,6 +500,8 @@ function ensureNativePort() {
       browserExecution: response.browserExecution,
       browserExecutionAck: response.browserExecutionAck,
       usagePlanRefresh: response.usagePlanRefresh,
+      usagePlanStatus: response.usagePlanStatus,
+      usagePlanDiagnostics: response.usagePlanDiagnostics,
       requestId: response.requestId,
     });
   });
@@ -497,6 +511,7 @@ function ensureNativePort() {
     if (nativePort === port) {
       browserExecutionFence.invalidate();
       nativePort = null;
+      lastUsagePlanRefresh = null;
       nativeHealthProtocolVersion = null;
       applicationConnectionGeneration++;
       sharedNativeV3 = false;
@@ -528,18 +543,20 @@ function postToNativeHost(payload, sourceStatisticsAttempt = null, strictHealth 
   const sharedWeb = payload.channel === 'sharedQuota' && ['getSharedWebSourceScope', 'bindSharedWebSourceV2'].includes(payload.messageType);
   const sourceStatisticsRead = payload.channel === 'sharedQuota'
     && payload.messageType === 'exchangeQuotaBuckets';
+  const usagePlanStatus = payload.channel === 'usagePlan'
+    && ['getUsagePlanStatus', 'getUsagePlanDiagnostics'].includes(payload.messageType);
   return new Promise((resolve, reject) => {
     const timeoutId = setTimeout(() => {
       if (!pendingAck || pendingAck.timeoutId !== timeoutId) return;
       pendingAck = null;
-      disconnectPort();
+      if (!usagePlanStatus) disconnectPort();
       reject(new Error('native_response_timeout'));
-    }, payload.channel === 'usagePlan' ? 10_000 : sourceStatisticsRead ? 12_000
+    }, payload.channel === 'usagePlan' && !usagePlanStatus ? 10_000 : sourceStatisticsRead ? 12_000
       : applicationRead || sharedWeb ? APPLICATION_USAGE_RESPONSE_TIMEOUT_MS : NATIVE_RESPONSE_TIMEOUT_MS);
     pendingAck = { resolve, reject, timeoutId, requestId: payload.requestId, messageType: payload.messageType || payload.type,
       channel: payload.channel || 'health',
       applicationRead, applicationReadSeconds, sharedLifecycle, browserActivity, sharedWeb, sourceStatisticsRead,
-      usagePlanRefresh: payload.channel === 'usagePlan' && payload.messageType === 'refreshUsagePlan',
+      usagePlanRefresh: payload.channel === 'usagePlan' && payload.messageType === 'refreshUsagePlan', usagePlanStatus,
       sourceStatisticsAttempt, strictHealth };
     try {
       port.postMessage(payload);
@@ -817,41 +834,109 @@ async function performSnapshotDrain() {
 }
 
 let usagePlanNegotiation = null;
+
+function usagePlanProofKey(generation, proof) {
+  if (proof?.ok !== true || typeof proof.bindingContextId !== 'string'
+    || !Number.isSafeInteger(proof.expiresAtMs) || proof.expiresAtMs <= safeNow()) return null;
+  return JSON.stringify([generation, proof.bindingContextId, proof.expiresAtMs]);
+}
+
+function usagePlanRefreshCurrent(attempt) {
+  return lastUsagePlanRefresh === attempt && nativePort !== null && sharedNativeV3
+    && applicationConnectionGeneration === attempt.generation && attempt.expiresAtMs > safeNow()
+    && attempt.context.isPlanCurrent();
+}
+
+export async function readNativeUsagePlanRefreshDiagnostic() {
+  const unconfirmed = { status: 'unconfirmed', revision: null, usageRevision: null, atMs: null, errorCode: null };
+  const attempt = lastUsagePlanRefresh;
+  if (!attempt?.result) return unconfirmed;
+  try {
+    if (usagePlanRefreshCurrent(attempt) && await attempt.context.isScopeCurrent()
+      && usagePlanProofKey(attempt.generation, await applicationIdentityBindingReader?.()) === attempt.proofKey
+      && usagePlanRefreshCurrent(attempt)) {
+      return { ...attempt.result };
+    }
+  } catch (_) { /* Diagnostics cannot confirm a plan when the binding or scope read fails. */ }
+  if (lastUsagePlanRefresh === attempt) lastUsagePlanRefresh = null;
+  return unconfirmed;
+}
+
 async function performSend(options) {
+  if (options.type === 'usagePlanStatus') {
+    const { current, generation, bindingReader, detailed } = options;
+    try {
+      const readScope = async () => {
+        if (!current()) return null;
+        const stored = await chrome.storage.local.get(LOCAL_GUARDIAN_PROFILE_KEY);
+        const profileId = stored?.[LOCAL_GUARDIAN_PROFILE_KEY];
+        const key = validUuid(profileId) && usagePlanProofKey(generation, await bindingReader());
+        return current() && key ? { profileId, key } : null;
+      };
+      const before = await readScope();
+      if (!before || !current()) return null;
+      const ack = await postToNativeHost({ protocolVersion: 3, channel: 'usagePlan', requestId: createUuid(),
+        messageType: detailed ? 'getUsagePlanDiagnostics' : 'getUsagePlanStatus',
+        extensionId: chrome.runtime.id, profileId: before.profileId,
+        sentAtMs: safeNow(), payload: {} });
+      const after = await readScope();
+      return after?.profileId === before.profileId && after?.key === before.key && current()
+        ? (detailed ? ack.usagePlanDiagnostics : ack.usagePlanStatus) : null;
+    } catch (_) { return null; }
+  }
   if (options.type === 'usagePlanRefresh') {
-    const { port, generation, isCurrent, bindingReader } = options;
+    const { port, generation, isCurrent, bindingReader, diagnostic } = options;
     const ready = () => nativePort === port && applicationConnectionGeneration === generation && sharedNativeV3
       && applicationIdentityBindingReader === bindingReader;
     const readProof = async () => {
       if (!ready() || !await isCurrent()) return null;
       const proof = await bindingReader();
-      if (!await isCurrent() || !ready() || proof?.ok !== true || typeof proof.bindingContextId !== 'string'
-        || !Number.isSafeInteger(proof.expiresAtMs) || proof.expiresAtMs <= safeNow()) return null;
-      return JSON.stringify([generation, proof.bindingContextId, proof.expiresAtMs]);
+      if (!await isCurrent() || !ready()) return null;
+      const key = usagePlanProofKey(generation, proof);
+      return key ? { key, expiresAtMs: proof.expiresAtMs } : null;
     };
+    let attempt = null;
     try {
       if (!ready()) return false;
       const probe = await buildHeartbeatPayload({ type: 'probe' }, 3);
-      const proofKey = await readProof();
-      if (!proofKey) return false;
+      const proof = await readProof();
+      if (!proof) return false;
+      const proofKey = proof.key;
       if (usagePlanNegotiation?.key !== proofKey) {
         usagePlanNegotiation = { key: proofKey, supported: false };
         probe.payload.capabilities = ['usage-plan-execution-v1'];
         const response = await postToNativeHost(probe, null, true);
         if (!response.supportedProtocols.includes(3) || !response.capabilities.includes('usage-plan-execution-v1')
-          || await readProof() !== proofKey) return false;
+          || (await readProof())?.key !== proofKey) return false;
         usagePlanNegotiation.supported = true;
       }
-      if (!usagePlanNegotiation.supported || await readProof() !== proofKey) return false;
+      if (!usagePlanNegotiation.supported || (await readProof())?.key !== proofKey) return false;
+      if (diagnostic) {
+        // Keep only a current attempt and its private scope guard, never the envelope or its payload.
+        attempt = { result: null, generation, proofKey, expiresAtMs: proof.expiresAtMs, context: diagnostic };
+        lastUsagePlanRefresh = attempt;
+      }
       const requestId = createUuid();
       const ack = await postToNativeHost({ protocolVersion: 3, channel: 'usagePlan', requestId,
         messageType: 'refreshUsagePlan', extensionId: chrome.runtime.id, profileId: probe.profileId,
         sentAtMs: safeNow(), payload: {} });
       const receipt = ack.usagePlanRefresh;
-      return ack.requestId === requestId && ['adopted', 'unchanged'].includes(receipt?.status)
+      const accepted = ack.requestId === requestId && ['adopted', 'unchanged'].includes(receipt?.status)
         && [receipt.revision, receipt.usageRevision].every(value => Number.isSafeInteger(value) && value >= 0)
-        && await readProof() === proofKey;
-    } catch (_) { return false; }
+        && (await readProof())?.key === proofKey;
+      if (accepted && attempt && usagePlanRefreshCurrent(attempt) && receipt.revision === diagnostic.revision
+        && receipt.usageRevision === diagnostic.usageRevision) {
+        attempt.result = { status: receipt.status, revision: receipt.revision,
+          usageRevision: receipt.usageRevision, atMs: safeNow(), errorCode: null };
+      }
+      return accepted;
+    } catch (error) {
+      if (attempt && usagePlanRefreshCurrent(attempt) && isUsagePlanRefreshRejection(error?.message)) {
+        attempt.result = { status: 'rejected', revision: null, usageRevision: null,
+          atMs: safeNow(), errorCode: error.message };
+      }
+      return false;
+    }
   }
   if (options.type === 'applicationIdentityBinding') {
     const { port, generation, contextCurrent, trace } = options;
@@ -1136,7 +1221,7 @@ async function performSend(options) {
   }
 }
 
-function drainQueuedSend() {
+function drainQueuedSend({ allowSnapshotDrain = true } = {}) {
   if (activeSendPromise) return;
   if (queuedProbe) {
     const queued = queuedProbe;
@@ -1178,7 +1263,7 @@ function drainQueuedSend() {
     startSend(queued.options).then(queued.resolve, () => queued.resolve({ ok: false, errorCode: 'shared_reminder_unavailable' }));
     return;
   }
-  if (snapshotDrainRequested && v3Supported && safeNow() >= snapshotRetryAtMs) {
+  if (allowSnapshotDrain && snapshotDrainRequested && v3Supported && safeNow() >= snapshotRetryAtMs) {
     snapshotDrainRequested = false;
     preferHealthAfterLedger = true;
     startSend({ type: 'snapshotDrain', trigger: 'snapshot_drain' }).catch(() => {});
@@ -1200,12 +1285,14 @@ function sendQueuedBrowserActivity() {
 }
 
 function startSend(options) {
-  preferBrowserActivity = options.type !== 'browserActivity';
+  const diagnostic = options.type === 'usagePlanStatus';
+  if (!diagnostic) preferBrowserActivity = options.type !== 'browserActivity';
   const task = performSend(options);
   activeSendPromise = task;
   task.finally(() => {
     if (activeSendPromise === task) activeSendPromise = null;
-    drainQueuedSend();
+    // Status shares the ACK slot, but does not advance pending statistics on its own.
+    drainQueuedSend({ allowSnapshotDrain: !diagnostic });
   }).catch(() => {});
   return task;
 }
@@ -1409,10 +1496,12 @@ export function setApplicationIdentityBindingEnsurer(ensurer) {
 }
 
 export function setApplicationIdentityBindingReader(reader) {
-  applicationIdentityBindingReader = typeof reader === 'function' ? reader : null;
+  const next = typeof reader === 'function' ? reader : null;
+  if (next !== applicationIdentityBindingReader) lastUsagePlanRefresh = null;
+  applicationIdentityBindingReader = next;
 }
 
-export async function requestNativeUsagePlanRefresh(isCurrent) {
+export async function requestNativeUsagePlanRefresh(isCurrent, diagnostic = null) {
   if (typeof isCurrent !== 'function' || !nativePort || !sharedNativeV3
     || !applicationIdentityBindingReader) return false;
   const port = nativePort, generation = applicationConnectionGeneration, bindingReader = applicationIdentityBindingReader;
@@ -1420,7 +1509,28 @@ export async function requestNativeUsagePlanRefresh(isCurrent) {
   const sending = activeSendPromise;
   if (sending) await sending.catch(() => {});
   if (activeSendPromise || nativePort !== port || applicationConnectionGeneration !== generation) return false;
-  return startSend({ type: 'usagePlanRefresh', port, generation, isCurrent, bindingReader });
+  return startSend({ type: 'usagePlanRefresh', port, generation, isCurrent, bindingReader, diagnostic });
+}
+
+export function readNativeUsagePlanStatusDiagnostic() {
+  return readUsagePlanDiagnostic(false);
+}
+
+export function readNativeUsagePlanDiagnostics() {
+  return readUsagePlanDiagnostic(true);
+}
+
+async function readUsagePlanDiagnostic(detailed) {
+  const capability = detailed ? USAGE_PLAN_DIAGNOSTICS_CAPABILITY : USAGE_PLAN_STATUS_CAPABILITY;
+  const port = nativePort, generation = applicationConnectionGeneration, bindingReader = applicationIdentityBindingReader;
+  const current = () => port !== null && nativePort === port && applicationConnectionGeneration === generation
+    && sharedNativeV3 && sharedNativeCapabilities.has(capability)
+    && bindingReader && applicationIdentityBindingReader === bindingReader;
+  if (!current()) return null;
+  const sending = activeSendPromise;
+  if (sending) await sending.catch(() => {});
+  if (activeSendPromise || !current()) return null;
+  return startSend({ type: 'usagePlanStatus', generation, bindingReader, current, detailed });
 }
 
 export function readApplicationIdentityBindingConnection() {
@@ -1454,7 +1564,8 @@ export function readNativeHostDiagnosticState() {
   const connected = nativePort !== null;
   const known = connected && sharedNativeV3;
   const allowed = ['application-usage-seconds-read-v1', 'shared-web-source-reusable-v2', 'quota-buckets-read-v1',
-    'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2', 'daily-rest-reminder-v1'];
+    'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2', 'daily-rest-reminder-v1',
+    USAGE_PLAN_STATUS_CAPABILITY, USAGE_PLAN_DIAGNOSTICS_CAPABILITY];
   return { connected, protocolVersion: known ? 3 : null,
     connectionGeneration: connected ? applicationConnectionGeneration : null,
     sourceStatisticsAttempt: lastSourceStatisticsAttempt ? { ...lastSourceStatisticsAttempt } : null,
