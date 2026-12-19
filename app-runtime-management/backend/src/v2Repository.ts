@@ -394,7 +394,7 @@ export async function syncMachineUsers(
   const hasUnseenAssignment = machine.desiredPolicyVersion === machine.appliedPolicyVersion && users.some((user) => {
     const current = assignmentByUser.get(user.localUserId);
     return current?.assignment_version != null
-      && Number(current.assignment_version) <= machine.appliedPolicyVersion
+      && Number(current.assignment_version) === machine.appliedPolicyVersion
       && Number(current.applied_policy_version) < Number(current.assignment_version);
   });
   const policyVersion = usersWithoutAssignment.length || hasUnseenAssignment
