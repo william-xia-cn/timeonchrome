@@ -3,7 +3,8 @@ const time = v => v == null ? '未知' : new Date(v).toLocaleString('zh-CN', { t
 const capabilityNames = { 'application-usage-seconds-read-v1': '应用秒用量读取',
   'shared-web-source-reusable-v2': '可复用孩子身份核验', 'quota-buckets-read-v1': '配额桶读取',
   'quota-buckets-sources-v1': '本机与其他设备来源读取', 'shared-access-policy-v2': '统一时间配置',
-  'shared-forced-use-runtime-v2': '统一强行使用运行时' };
+  'shared-forced-use-runtime-v2': '统一强行使用运行时', 'usage-plan-status-v1': '使用计划当前状态核验',
+  'usage-plan-diagnostics-v1': '使用计划日周余额诊断' };
 
 const failures = {
   diagnostics_sender_rejected: '管理页身份校验未通过',
@@ -18,6 +19,12 @@ const failures = {
   diagnostics_response_interrupted: '后台响应通道中断',
   diagnostics_context_invalidated: '管理页扩展上下文已失效，请重新打开管理页',
 };
+function formatProofClockDiagnostic(result) {
+  const step = { native_scope: '本机范围证明', cloud_binding: '云端绑定证明', native_receipt: '本机绑定回执' }[result.proofStep];
+  const reason = { issued_in_future: '签发时间尚未到', expired: '已经到期' }[result.clockReason];
+  return step && reason && Number.isSafeInteger(result.clockDeltaMs) && result.clockDeltaMs >= 0
+    && result.clockDeltaMs <= 300_000 ? `${step}${reason}（差 ${result.clockDeltaMs} 毫秒）` : null;
+}
 export function renderSharedSyncDiagnostics(container, model, failure = null, pageVersion = null) {
   container.replaceChildren();
   const doc = container.ownerDocument;
@@ -48,6 +55,38 @@ export function renderSharedSyncDiagnostics(container, model, failure = null, pa
   row('协议', c.protocolVersion == null ? '未知' : `v${c.protocolVersion}`);
   row('已协商能力', c.capabilities == null ? '未知' : c.capabilities.map(v => capabilityNames[v] || '未知能力').join('、') || '无');
   row('应用用量读取能力', c.applicationUsageSupported === true ? '支持' : c.applicationUsageSupported === false ? '未协商' : '未知');
+  const plan = model.usagePlanRefresh;
+  if (plan) {
+    const status = { adopted: '已采用', unchanged: '已确认无变化', rejected: '本次刷新被拒绝',
+      unconfirmed: '未确认' }[plan.status] || '未确认';
+    const revisions = plan.revision != null && plan.usageRevision != null
+      ? `计划修订 ${plan.revision}，用量修订 ${plan.usageRevision}` : null;
+    row('上次控件发起的刷新回执',
+      [status, revisions, plan.atMs != null ? time(plan.atMs) : null, plan.errorCode].filter(Boolean).join(' · '));
+  }
+  const currentPlan = model.usagePlanStatus;
+  const currentPlanStatus = { adopted: '已采用', inactive: '已停用', unverified: '不可核实' }[currentPlan?.status];
+  const currentRevisions = currentPlan?.status === 'adopted'
+    ? `计划修订 ${currentPlan.revision}，用量修订 ${currentPlan.usageRevision}` : null;
+  row('Native 当前执行状态', [currentPlanStatus || '不可核实', currentRevisions,
+    model.observedAtMs != null ? `查询时间 ${time(model.observedAtMs)}（北京时间）` : null].filter(Boolean).join(' · '));
+  const nativePlan = model.usagePlanDiagnostics;
+  const browserPlan = model.browserUsagePlanStatus;
+  if (browserPlan) {
+    const state = { adopted: '已采用', inactive: '已停用', unverified: '不可核实' }[browserPlan.status] || '不可核实';
+    row('Chrome 当前执行状态', browserPlan.status === 'adopted'
+      ? `${state} · 计划修订 ${browserPlan.revision}，用量修订 ${browserPlan.usageRevision}` : state);
+  }
+  for (const [source, details] of [['Chrome', browserPlan], ['Native', nativePlan]]) {
+    if (details?.status !== 'adopted' || !details.balance || browserPlan?.status === 'inactive') continue;
+    const seconds = value => value == null ? '未知' : `${value} 秒`;
+    const balance = details.balance;
+    row(`${source} 日／周休息余额`,
+      `${balance.date} · 日 ${seconds(balance.dayRemainingSeconds)} · 周 ${seconds(balance.weekRemainingSeconds)}`);
+  }
+  if (nativePlan?.status === 'inactive' && nativePlan.reason) {
+    row('Native 停用依据', nativePlan.reason === 'machine_plan_disabled' ? '机器计划入口已关闭' : '机器计划请求已拒绝');
+  }
   const v2 = model.v2;
   if (v2) {
     row('V2 当前只读观测', '读取已有缓存，不发起同步；以下不代表共享已启用');
@@ -58,11 +97,13 @@ export function renderSharedSyncDiagnostics(container, model, failure = null, pa
     if (binding) {
       const stages = { scope_sent: '已请求范围', scope_received: '已校验范围', scope_rejected: '范围拒绝',
         exchange: '云端交换', bind_sent: '已发绑定', bind_rejected: '绑定拒绝',
-        bind_ack_accepted: '已接受绑定回执', finished: '尝试结束', confirmed: '已确认', connection_changed: '连接已换代' };
+        bind_ack_accepted: '已接受绑定回执', finished: '尝试结束', confirmed: '已确认', connection_changed: '连接已换代',
+        proof_clock: '证明时间校验失败' };
       row('最近同孩子绑定尝试', [
         text(binding.id), `连接代次 ${text(binding.generation)}`, time(binding.startedAt),
         ...Object.entries(binding.stages || {}).filter(([stage]) => Object.hasOwn(stages, stage)).map(([stage, result]) =>
-          [stages[stage], time(result.at), result.httpStatus ? `HTTP ${result.httpStatus}` : '', result.code || ''].filter(Boolean).join(' ')),
+          [stages[stage], time(result.at), result.httpStatus ? `HTTP ${result.httpStatus}` : '', result.code || '',
+            stage === 'proof_clock' ? formatProofClockDiagnostic(result) : null].filter(Boolean).join(' ')),
       ].join(' · '));
     }
     row('V2 策略身份', v2.policy ? `版本 ${v2.policy.schemaVersion} · ${v2.policy.revision}` : '未知');

@@ -1,10 +1,12 @@
-import { readNativeHostDiagnosticState } from './native-host-client.js';
+import { isUsagePlanRefreshRejection, readNativeHostDiagnosticState, readNativeUsagePlanRefreshDiagnostic, readNativeUsagePlanStatusDiagnostic, readNativeUsagePlanDiagnostics } from './native-host-client.js';
 import { readCurrentApplicationIdentityConfirmation } from './shared-web-reusable-binding.js';
 import { readApplicationIdentityBindingDiagnostic } from './shared-web-reusable-binding.js';
 import { SHARED_WEB_IDENTITY_ERRORS } from '../core/shared-web-native.js';
 import { readSharedAccessPolicyContext, readSharedAccessPolicyV2Lkg } from './shared-access-policy-reader.js';
 import * as sourceStatisticsContract from '../core/shared-contracts/1.58.0/source-statistics.js';
 import { PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY, isProfileAccountShadowScopeCurrent } from '../core/profile-account-shadow-v2.js';
+
+import { readBrowserUsagePlanStatusDiagnostic, usagePlanDiagnosticDate } from '../product/usage-plan-runtime.js';
 
 export const SHARED_SYNC_DIAGNOSTICS_MESSAGE = 'TIMEONCHROME_SHARED_SYNC_DIAGNOSTICS_READ';
 const integer = v => Number.isSafeInteger(v) && v >= 0 ? v : null;
@@ -28,7 +30,8 @@ const knownErrors = new Set(['native_host_unavailable', 'native_port_disconnecte
 const errorCode = v => v == null ? null : knownErrors.has(v) ? v : 'unknown';
 const dateKey = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
 const capabilities = ['application-usage-seconds-read-v1', 'shared-web-source-reusable-v2',
-  'quota-buckets-read-v1', 'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2'];
+  'quota-buckets-read-v1', 'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2',
+  'usage-plan-status-v1', 'usage-plan-diagnostics-v1'];
 const sourceOrigins = ['native', 'cloud', 'last_known_good', 'local_plus_cloud_other', 'cloud_other',
   'fresh_with_last_known_good_days', 'unavailable'];
 const sourceErrors = new Set(['source_statistics_disabled', 'source_statistics_unavailable',
@@ -235,9 +238,62 @@ export async function readSharedV2Observation(stored, permissions, {
   const observation = projectSharedV2Observation(stored, currentContext, policy, granted, now(), nativeState, confirmation);
   return { ...observation, bindingAttempt };
 }
-export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, now = Date.now(), version = null, v2 = null) {
+function projectPlanDiagnostics(value, today) {
+  const unverified = { status: 'unverified', revision: null, usageRevision: null, balance: null, reason: null };
+  if (!value || Object.keys(value).some(key => !['status', 'revision', 'usageRevision', 'balance', 'reason'].includes(key))) {
+    return unverified;
+  }
+  if (value.status === 'inactive' && value.revision == null && value.usageRevision == null && value.balance == null) {
+    const reason = ['machine_plan_disabled', 'machine_plan_rejected'].includes(value.reason) ? value.reason : null;
+    return { status: 'inactive', revision: null, usageRevision: null, balance: null, reason };
+  }
+  const balance = value?.balance;
+  const amounts = [balance?.dayRemainingSeconds ?? null, balance?.weekRemainingSeconds ?? null];
+  if (value.status !== 'adopted' || integer(value.revision) === null || integer(value.usageRevision) === null
+    || balance?.date !== today || typeof balance.confirmed !== 'boolean'
+    || Object.keys(balance).some(key => !['date', 'confirmed', 'dayRemainingSeconds', 'weekRemainingSeconds'].includes(key))
+    || amounts.some(amount => amount !== null && (integer(amount) === null || !balance.confirmed))) {
+    return unverified;
+  }
+  return { status: 'adopted', revision: value.revision, usageRevision: value.usageRevision, reason: null,
+    balance: { date: today, confirmed: balance.confirmed, dayRemainingSeconds: amounts[0], weekRemainingSeconds: amounts[1] } };
+}
+
+export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, now = Date.now(), version = null, v2 = null,
+  usagePlanRefresh = null, usagePlanStatus = null, usagePlanDiagnostics = null, browserUsagePlanStatus = null) {
+  const today = usagePlanDiagnosticDate(now);
+  const nativePlan = projectPlanDiagnostics(usagePlanDiagnostics, today);
+  const browserPlan = projectPlanDiagnostics(browserUsagePlanStatus, today);
+  // Withdrawals and revisions in flight cannot display the other endpoint's older balance.
+  if (browserPlan.status !== 'adopted' || nativePlan.status !== 'adopted'
+    || browserPlan.revision !== nativePlan.revision || browserPlan.usageRevision !== nativePlan.usageRevision) {
+    browserPlan.balance = null;
+    nativePlan.balance = null;
+  }
   const host = stored.local_guardian_status_v1;
+  const acknowledged = ['adopted', 'unchanged'].includes(usagePlanRefresh?.status)
+    && integer(usagePlanRefresh.revision) !== null && integer(usagePlanRefresh.usageRevision) !== null;
+  const rejected = usagePlanRefresh?.status === 'rejected' && isUsagePlanRefreshRejection(usagePlanRefresh.errorCode);
+  const currentStatus = usagePlanDiagnostics ? nativePlan : usagePlanStatus;
+  const active = currentStatus?.status === 'adopted'
+    && integer(currentStatus.revision) !== null && integer(currentStatus.usageRevision) !== null;
+  const inactive = currentStatus?.status === 'inactive'
+    && currentStatus.revision == null && currentStatus.usageRevision == null;
   return { observedAtMs: now, version: typeof version === 'string' && /^[0-9.]{1,32}$/.test(version) ? version : null, v2,
+    usagePlanRefresh: {
+      status: acknowledged ? usagePlanRefresh.status : rejected ? 'rejected' : 'unconfirmed',
+      revision: acknowledged ? usagePlanRefresh.revision : null,
+      usageRevision: acknowledged ? usagePlanRefresh.usageRevision : null,
+      atMs: acknowledged || rejected ? integer(usagePlanRefresh.atMs) : null,
+      errorCode: rejected ? usagePlanRefresh.errorCode : null,
+    },
+    usagePlanStatus: {
+      status: active ? 'adopted' : inactive ? 'inactive' : 'unverified',
+      revision: active ? currentStatus.revision : null,
+      usageRevision: active ? currentStatus.usageRevision : null,
+    },
+    usagePlanDiagnostics: nativePlan,
+    browserUsagePlanStatus: browserPlan,
     connection: { connectedCurrent: boolean(native.connected), protocolVersion: integer(native.protocolVersion),
       capabilities: Array.isArray(native.capabilities) ? capabilities.filter(v => native.capabilities.includes(v)) : null,
       applicationUsageSupported: boolean(native.applicationUsageSupported), lastSuccessAtMsHistorical: integer(host?.lastSuccessAt),
@@ -262,7 +318,10 @@ export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, 
 
 export function registerSharedSyncDiagnosticsReader({ runtime = chrome.runtime, storage = chrome.storage.local,
   native = readNativeHostDiagnosticState,
-  permissions = typeof chrome === 'undefined' ? null : chrome.permissions, observeV2 = readSharedV2Observation } = {}) {
+  permissions = typeof chrome === 'undefined' ? null : chrome.permissions, observeV2 = readSharedV2Observation,
+  readUsagePlanRefresh = readNativeUsagePlanRefreshDiagnostic, readUsagePlanStatus = readNativeUsagePlanStatusDiagnostic,
+  readUsagePlanDiagnostics = readNativeUsagePlanDiagnostics, readBrowserUsagePlanStatus = readBrowserUsagePlanStatusDiagnostic,
+  readPlanContext = readSharedAccessPolicyContext } = {}) {
   runtime.onMessage.addListener((message, sender, respond) => {
     if (message?.type !== SHARED_SYNC_DIAGNOSTICS_MESSAGE) return false;
     let authorized = false;
@@ -282,9 +341,22 @@ export function registerSharedSyncDiagnosticsReader({ runtime = chrome.runtime, 
       failure = 'diagnostics_native_read_failed';
       const nativeState = native();
       const v2 = await observeV2(stored, permissions, { nativeState }).catch(() => null);
+      const planRefresh = await Promise.resolve().then(readUsagePlanRefresh).catch(() => null);
+      const extended = nativeState.capabilities?.includes('usage-plan-diagnostics-v1') === true;
+      const readScopeHash = async () => (await Promise.resolve().then(readPlanContext).catch(() => null))?.scopeHash;
+      const before = extended ? await readScopeHash() : null;
+      const planDetails = extended ? await Promise.resolve().then(readUsagePlanDiagnostics).catch(() => null) : null;
+      const planStatus = extended ? null : await Promise.resolve().then(readUsagePlanStatus).catch(() => null);
+      const browserPlan = await Promise.resolve().then(readBrowserUsagePlanStatus).catch(() => null);
+      const samePlanContext = !!before && before === await readScopeHash();
+      const latestNative = native();
+      const sameConnection = nativeState.connected === true && latestNative.connected === true
+        && integer(nativeState.connectionGeneration) !== null
+        && nativeState.connectionGeneration === latestNative.connectionGeneration;
       failure = 'diagnostics_projection_failed';
       respond({ ok: true, diagnostics: buildSharedSyncDiagnostics(stored, nativeState, {},
-        Date.now(), runtime.getManifest().version, v2) });
+        Date.now(), runtime.getManifest().version, v2, sameConnection ? planRefresh : null,
+        sameConnection ? planStatus : null, sameConnection && samePlanContext ? planDetails : null, browserPlan) });
       } catch (_) { respond({ ok: false, errorCode: failure }); }
     })();
     return true;
