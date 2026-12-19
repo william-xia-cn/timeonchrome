@@ -739,7 +739,11 @@ describe('Runtime product API', () => {
     const localUserId = `user_${'a'.repeat(32)}`;
     const emptyPolicy = await call('/v2/machines/policy', { headers: machineHeaders });
     expect((await emptyPolicy.clone().json<{ version: number; users: unknown[] }>())).toMatchObject({ version: 1, users: [] });
-    const emptyPolicyEtag = emptyPolicy.headers.get('etag');
+    const emptyPolicyEtag = emptyPolicy.headers.get('etag')!;
+    const readPolicy = (etag: string) => call('/v2/machines/policy', {
+      headers: { ...machineHeaders, 'If-None-Match': etag },
+    });
+    expect((await readPolicy(emptyPolicyEtag)).status).toBe(304);
     expect((await call('/v2/machines/policy-ack', {
       method: 'POST', headers: machineHeaders,
       body: JSON.stringify({ version: 1, state: 'applied', users: [] }),
@@ -763,10 +767,9 @@ describe('Runtime product API', () => {
     });
     expect(firstUserSync.status).toBe(200);
     await expect(firstUserSync.json()).resolves.toMatchObject({ desiredPolicyVersion: 2 });
-    const convergedPolicy = await call('/v2/machines/policy', {
-      headers: { ...machineHeaders, 'If-None-Match': emptyPolicyEtag || '' },
-    });
+    const convergedPolicy = await readPolicy(emptyPolicyEtag);
     expect(convergedPolicy.status).toBe(200);
+    const updatedPolicyEtag = convergedPolicy.headers.get('etag')!;
     await expect(convergedPolicy.json()).resolves.toMatchObject({
       version: 2,
       users: [{ localUserId, assignmentVersion: 1, childId: 'child-a', protected: true }],
@@ -776,17 +779,47 @@ describe('Runtime product API', () => {
       body: JSON.stringify({ users: [{ localUserId, displayName: 'William', sessionActive: true }] }),
     });
     await expect(repeatedUserSync.json()).resolves.toMatchObject({ desiredPolicyVersion: 2 });
+    // The machine can confirm the new policy while the user has not acknowledged its assignment.
+    expect((await call('/v2/machines/policy-ack', {
+      method: 'POST', headers: machineHeaders,
+      body: JSON.stringify({ version: 2, state: 'applied', users: [] }),
+    })).status).toBe(200);
+    const syncAfterMachineAck = await call('/v2/machines/users', {
+      method: 'PUT', headers: machineHeaders,
+      body: JSON.stringify({ users: [{ localUserId, displayName: 'William', sessionActive: true }] }),
+    });
+    expect(syncAfterMachineAck.status).toBe(200);
+    await expect(syncAfterMachineAck.json()).resolves.toMatchObject({ desiredPolicyVersion: 2 });
+    await expect((await call('/v2/machines/self', { headers: machineHeaders })).json())
+      .resolves.toMatchObject({ desiredPolicyVersion: 2, appliedPolicyVersion: 2 });
+    expect((await readPolicy(updatedPolicyEtag)).status).toBe(304);
+    expect(await env.RUNTIME_DB.prepare(`SELECT applied_policy_version FROM runtime_machine_users_v2
+      WHERE machine_id=? AND local_user_id=?`).bind(enrolled.machineId, localUserId).first())
+      .toEqual({ applied_policy_version: 0 });
     const users = await call(`/v2/module/machines/${enrolled.machineId}/users`, { headers: bearer(account) });
     const usersBody = await users.json<{ users: Array<Record<string, unknown>> }>();
     expect(usersBody.users[0]).toMatchObject({ localUserId, displayName: 'William', childId: 'child-a', protected: true, assignmentSource: 'default' });
     expect(JSON.stringify(usersBody)).not.toContain('S-1-');
-    const unprotected = await call(`/v2/module/machines/${enrolled.machineId}/users/${localUserId}`, {
+    const assignmentPath = `/v2/module/machines/${enrolled.machineId}/users/${localUserId}`;
+    const rebound = await call(assignmentPath, {
+      method: 'PATCH', headers: bearer(account), body: JSON.stringify({ protected: true, childId: 'child-b' }),
+    });
+    expect(rebound.status).toBe(200);
+    const reboundPolicy = await readPolicy(updatedPolicyEtag);
+    expect(reboundPolicy.status).toBe(200);
+    const reboundEtag = reboundPolicy.headers.get('etag')!;
+    await expect(reboundPolicy.json()).resolves.toMatchObject({
+      version: 3, users: [{ localUserId, assignmentVersion: 3, protected: true, childId: 'child-b' }],
+    });
+    const unprotected = await call(assignmentPath, {
       method: 'PATCH', headers: bearer(account), body: JSON.stringify({ protected: false, childId: null }),
     });
     expect(unprotected.status).toBe(200);
-    const policy = await call('/v2/machines/policy', { headers: machineHeaders });
-    expect(policy.headers.get('etag')).toContain('policy-');
-    await expect(policy.json()).resolves.toMatchObject({ users: [{ localUserId, protected: false, childId: null }] });
+    const policy = await readPolicy(reboundEtag);
+    expect(policy.status).toBe(200);
+    await expect(policy.json()).resolves.toMatchObject({
+      version: 4, users: [{ localUserId, assignmentVersion: 4, protected: false, childId: null }],
+    });
   });
 
   it('rejects expired and unsupported machine enrollment without consuming valid codes', async () => {
