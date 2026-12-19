@@ -11,6 +11,9 @@ import { projectSharedAccessPolicyV2, createSharedAccessPolicyIdentityV2, type U
 import { nativeChildDeletedOutboxStatement } from '../services/nativeAppIdentityBridge';
 import { appRuntimeChildDeletedOutboxStatement } from '../services/appRuntimeIdentityBridge';
 import { readQuotaManagementState } from '../services/sourceStatistics';
+import { clock } from '../services/usagePlanCalendar.mjs';
+import { materialize } from '../services/usagePlan.mjs';
+import { newProfileTimeDefaults } from '../services/newProfileTimeDefaults.mjs';
 import { defaultDowntimeConfig, validateDowntimeConfig, normalizeDowntimeConfig } from '../../../pages/downtime-config.js';
 
 type DeviceRecoveryActionBody = {
@@ -143,7 +146,7 @@ function profileConfigRequestId(request: Request): string | null {
 
 // ── Schema defaults：仅用于 merge / repair / 缺字段补齐 ──
 // 不得包含推荐网站名单，网站列表始终为 []
-function buildSchemaDefaults(): object {
+function buildSchemaDefaults() {
   return {
     version: '1.3',
     mode: 'study',
@@ -652,8 +655,10 @@ function buildDefaultConfig(siteAccessDefaults: SystemAccessConfig): object {
   ];
   const customCompositeList: string[] = [];
   const compositeSystemDefaults = mergeWithDefaults(siteAccessDefaults.defaultUserCompositeSites || [], siteAccessDefaults.defaultCompositeSites);
+  const schemaDefaults = buildSchemaDefaults();
   return {
-    ...buildSchemaDefaults(),
+    ...schemaDefaults,
+    autonomyConfig: { ...schemaDefaults.autonomyConfig, quotaOverrunConfirmationRequired: false },
     studyList: mergeWithDefaults(customStudyList, siteAccessDefaults.defaultStudySites),
     compositeList: mergeWithDefaults(customCompositeList, compositeSystemDefaults),
     restrictedEntertainmentList: siteAccessDefaults.defaultRestrictedEntertainmentSites,
@@ -716,13 +721,26 @@ export const profilesRouter = {
         const now         = Date.now();
         const avatarColor = avatar_color || '#7c6fff';
         const siteAccessDefaults = await getSystemAccessConfig(env);
-        const defaultConfig = buildDefaultConfig(siteAccessDefaults);
-        const configStr   = JSON.stringify(stripDerivedSiteAccessFields(defaultConfig));
+        const time = clock(now);
+        const defaults = newProfileTimeDefaults(time.week);
+        const defaultConfig = { ...buildDefaultConfig(siteAccessDefaults), ...defaults.config };
+        const configStr = JSON.stringify(stripDerivedSiteAccessFields(defaultConfig));
+        const { templates, weeks } = materialize(defaults.templates, {}, time);
 
-        await env.DB.prepare(
-          `INSERT INTO profiles (id, account_id, name, avatar_color, config, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        ).bind(profileId, accountId, name, avatarColor, configStr, now, now).run();
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO profiles (id, account_id, name, avatar_color, config, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          ).bind(profileId, accountId, name, avatarColor, configStr, now, now),
+          env.DB.prepare(
+            `INSERT INTO usage_plan_templates_v1 (profile_id, revision, data_json, mutation_id, updated_at)
+             VALUES (?, 1, ?, ?, ?)`
+          ).bind(profileId, JSON.stringify(templates), crypto.randomUUID(), now),
+          ...Object.entries(weeks).map(([weekStart, plan]) => env.DB.prepare(
+            `INSERT INTO usage_plan_weeks_v1 (profile_id, week_start, revision, data_json, updated_at)
+             VALUES (?, ?, 1, ?, ?)`
+          ).bind(profileId, weekStart, JSON.stringify(plan), now)),
+        ]);
 
         return json({
           success: true,
