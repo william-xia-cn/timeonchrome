@@ -30,6 +30,7 @@ const HEARTBEAT_INTERVAL_MS = 60_000;
 const SCHEDULE_DEDUP_MS = 55_000;
 const NATIVE_RESPONSE_TIMEOUT_MS = 3_000;
 const USAGE_PLAN_STATUS_CAPABILITY = 'usage-plan-status-v1';
+const USAGE_PLAN_DIAGNOSTICS_CAPABILITY = 'usage-plan-diagnostics-v1';
 // A settled application week is a read query, not a heartbeat. Real ledger reads
 // can exceed the health budget; retain a bounded wait without changing other ACKs.
 const APPLICATION_USAGE_RESPONSE_TIMEOUT_MS = 15_000;
@@ -500,6 +501,7 @@ function ensureNativePort() {
       browserExecutionAck: response.browserExecutionAck,
       usagePlanRefresh: response.usagePlanRefresh,
       usagePlanStatus: response.usagePlanStatus,
+      usagePlanDiagnostics: response.usagePlanDiagnostics,
       requestId: response.requestId,
     });
   });
@@ -541,7 +543,8 @@ function postToNativeHost(payload, sourceStatisticsAttempt = null, strictHealth 
   const sharedWeb = payload.channel === 'sharedQuota' && ['getSharedWebSourceScope', 'bindSharedWebSourceV2'].includes(payload.messageType);
   const sourceStatisticsRead = payload.channel === 'sharedQuota'
     && payload.messageType === 'exchangeQuotaBuckets';
-  const usagePlanStatus = payload.channel === 'usagePlan' && payload.messageType === 'getUsagePlanStatus';
+  const usagePlanStatus = payload.channel === 'usagePlan'
+    && ['getUsagePlanStatus', 'getUsagePlanDiagnostics'].includes(payload.messageType);
   return new Promise((resolve, reject) => {
     const timeoutId = setTimeout(() => {
       if (!pendingAck || pendingAck.timeoutId !== timeoutId) return;
@@ -862,7 +865,7 @@ export async function readNativeUsagePlanRefreshDiagnostic() {
 
 async function performSend(options) {
   if (options.type === 'usagePlanStatus') {
-    const { current, generation, bindingReader } = options;
+    const { current, generation, bindingReader, detailed } = options;
     try {
       const readScope = async () => {
         if (!current()) return null;
@@ -874,11 +877,12 @@ async function performSend(options) {
       const before = await readScope();
       if (!before || !current()) return null;
       const ack = await postToNativeHost({ protocolVersion: 3, channel: 'usagePlan', requestId: createUuid(),
-        messageType: 'getUsagePlanStatus', extensionId: chrome.runtime.id, profileId: before.profileId,
+        messageType: detailed ? 'getUsagePlanDiagnostics' : 'getUsagePlanStatus',
+        extensionId: chrome.runtime.id, profileId: before.profileId,
         sentAtMs: safeNow(), payload: {} });
       const after = await readScope();
       return after?.profileId === before.profileId && after?.key === before.key && current()
-        ? ack.usagePlanStatus : null;
+        ? (detailed ? ack.usagePlanDiagnostics : ack.usagePlanStatus) : null;
     } catch (_) { return null; }
   }
   if (options.type === 'usagePlanRefresh') {
@@ -1513,16 +1517,25 @@ export async function requestNativeUsagePlanRefresh(isCurrent, diagnostic = null
   return startSend({ type: 'usagePlanRefresh', port, generation, isCurrent, bindingReader, diagnostic });
 }
 
-export async function readNativeUsagePlanStatusDiagnostic() {
+export function readNativeUsagePlanStatusDiagnostic() {
+  return readUsagePlanDiagnostic(false);
+}
+
+export function readNativeUsagePlanDiagnostics() {
+  return readUsagePlanDiagnostic(true);
+}
+
+async function readUsagePlanDiagnostic(detailed) {
+  const capability = detailed ? USAGE_PLAN_DIAGNOSTICS_CAPABILITY : USAGE_PLAN_STATUS_CAPABILITY;
   const port = nativePort, generation = applicationConnectionGeneration, bindingReader = applicationIdentityBindingReader;
   const current = () => port !== null && nativePort === port && applicationConnectionGeneration === generation
-    && sharedNativeV3 && sharedNativeCapabilities.has(USAGE_PLAN_STATUS_CAPABILITY)
+    && sharedNativeV3 && sharedNativeCapabilities.has(capability)
     && bindingReader && applicationIdentityBindingReader === bindingReader;
   if (!current()) return null;
   const sending = activeSendPromise;
   if (sending) await sending.catch(() => {});
   if (activeSendPromise || !current()) return null;
-  return startSend({ type: 'usagePlanStatus', generation, bindingReader, current });
+  return startSend({ type: 'usagePlanStatus', generation, bindingReader, current, detailed });
 }
 
 export function readApplicationIdentityBindingConnection() {
@@ -1557,7 +1570,7 @@ export function readNativeHostDiagnosticState() {
   const known = connected && sharedNativeV3;
   const allowed = ['application-usage-seconds-read-v1', 'shared-web-source-reusable-v2', 'quota-buckets-read-v1',
     'quota-buckets-sources-v1', 'shared-access-policy-v2', 'shared-forced-use-runtime-v2', 'daily-rest-reminder-v1',
-    USAGE_PLAN_STATUS_CAPABILITY];
+    USAGE_PLAN_STATUS_CAPABILITY, USAGE_PLAN_DIAGNOSTICS_CAPABILITY];
   return { connected, protocolVersion: known ? 3 : null,
     connectionGeneration: connected ? applicationConnectionGeneration : null,
     sourceStatisticsAttempt: lastSourceStatisticsAttempt ? { ...lastSourceStatisticsAttempt } : null,

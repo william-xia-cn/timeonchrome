@@ -19,6 +19,9 @@ async function run() {
     + 'const {PROFILE_ACCOUNT_V2_SHADOW_CACHE_KEY,isProfileAccountShadowScopeCurrent}=globalThis.__profileShadow;\n'
     + 'const readCurrentApplicationIdentityConfirmation=async()=>({confirmed:null}),readNativeHostDiagnosticState=()=>({}),readApplicationIdentityBindingDiagnostic=async()=>null;\n'
     + 'const readNativeUsagePlanRefreshDiagnostic=async()=>null,readNativeUsagePlanStatusDiagnostic=async()=>null,isUsagePlanRefreshRejection=globalThis.__usagePlanRefreshRejection;\n'
+    + 'const readNativeUsagePlanDiagnostics=async()=>null,readBrowserUsagePlanStatusDiagnostic=async()=>null;\n'
+    + 'const readSharedAccessPolicyContext=async()=>null;\n'
+    + 'const usagePlanDiagnosticDate=now=>new Date(now+28800000).toISOString().slice(0,10);\n'
     + read('extension/infra/shared-sync-diagnostics.js').replace(/^import .*;\r?\n/gm, ''));
   const now = Date.parse('2026-10-03T04:00:00Z');
   const stored = { local_guardian_status_v1: { lastSuccessAt: now, lastErrorCode: 'private_identifier' } };
@@ -285,7 +288,57 @@ async function run() {
   const changedConnection = (await callAdmin()).diagnostics;
   assert.deepEqual(changedConnection.usagePlanRefresh, model.usagePlanRefresh);
   assert.deepEqual(changedConnection.usagePlanStatus, model.usagePlanStatus);
+  const wire = { status: 'adopted', revision: 20807, usageRevision: 50522,
+    balance: { date: '2026-10-03', confirmed: true, dayRemainingSeconds: 600 } };
+  const nativeToday = mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, wire, wire, wire);
+  assert.deepEqual(nativeToday.usagePlanDiagnostics.balance,
+    { date: '2026-10-03', confirmed: true, dayRemainingSeconds: 600, weekRemainingSeconds: null });
+  assert.deepEqual(nativeToday.browserUsagePlanStatus.balance, nativeToday.usagePlanDiagnostics.balance);
+  const withdrawn = { status: 'inactive', reason: 'machine_plan_disabled' };
+  const inactiveNative = mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, withdrawn, withdrawn, wire);
+  assert.deepEqual(inactiveNative.usagePlanDiagnostics,
+    { status: 'inactive', revision: null, usageRevision: null, balance: null, reason: 'machine_plan_disabled' });
+  assert.equal(inactiveNative.browserUsagePlanStatus.balance, null);
+  const inactiveBrowser = mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, null, null, withdrawn);
+  assert.equal(inactiveBrowser.browserUsagePlanStatus.status, 'inactive');
+  assert.equal(inactiveBrowser.usagePlanDiagnostics.status, 'unverified');
+  const revisionMismatch = mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, wire, wire,
+    { ...wire, usageRevision: wire.usageRevision + 1 });
+  assert.equal(revisionMismatch.browserUsagePlanStatus.balance, null);
+  assert.equal(revisionMismatch.usagePlanDiagnostics.balance, null);
+  const staleDay = mod.buildSharedSyncDiagnostics(stored, {}, {}, now + 86400000, '1.7.74', v2, null, wire, wire, wire);
+  assert.equal(staleDay.browserUsagePlanStatus.balance, null);
+  assert.equal(staleDay.usagePlanDiagnostics.balance, null);
+  const invalid = { ...wire, balance: { ...wire.balance, confirmed: false } };
+  const invalidPlan = mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, wire, invalid);
+  assert.equal(invalidPlan.usagePlanDiagnostics.status, 'unverified');
+  assert.equal(invalidPlan.usagePlanStatus.status, 'unverified');
+  const rejectedPrivate = { ...wire, balance: { ...wire.balance, private_raw: 'private' } };
+  assert(!JSON.stringify(mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, wire, rejectedPrivate))
+    .includes('private_raw'));
+  assert.equal(mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, wire,
+    { ...wire, private_raw: 'private' }).usagePlanDiagnostics.status, 'unverified');
+  assert.equal(mod.buildSharedSyncDiagnostics(stored, {}, {}, now, '1.7.74', v2, null, null,
+    { ...withdrawn, balance: wire.balance }).usagePlanDiagnostics.status, 'unverified');
+
+  let context = 'first-scope', changeContext = false;
+  const currentWire = { ...wire, balance: { ...wire.balance, date: new Date(Date.now() + 28800000).toISOString().slice(0, 10) } };
+  mod.registerSharedSyncDiagnosticsReader({ runtime, storage: { get: async () => stored },
+    native: () => ({ connected: true, connectionGeneration: generation, capabilities: ['usage-plan-diagnostics-v1'] }),
+    observeV2: async () => v2, readPlanContext: async () => ({ scopeHash: context }),
+    readUsagePlanDiagnostics: async () => { if (changeContext) context = 'next-scope'; return currentWire; },
+    readBrowserUsagePlanStatus: async () => currentWire });
+  assert.equal((await callAdmin()).diagnostics.usagePlanDiagnostics.balance.dayRemainingSeconds, 600);
+  changeContext = true;
+  const changedScope = (await callAdmin()).diagnostics;
+  assert.equal(changedScope.usagePlanStatus.status, 'unverified');
+  assert.equal(changedScope.usagePlanDiagnostics.balance, null);
+  assert.equal(changedScope.browserUsagePlanStatus.balance, null);
+
   handover = false;
+  mod.registerSharedSyncDiagnosticsReader({ runtime, storage: { get: async () => stored },
+    native: () => ({ connected: true, connectionGeneration: generation }), observeV2: async () => v2,
+    readUsagePlanRefresh: async () => planReceipt, readUsagePlanStatus: async () => planStatus });
   Object.assign(planReceipt, { status: 'rejected', errorCode: 'USAGE_PLAN_READ_UNAVAILABLE' });
   assert.deepEqual((await callAdmin()).diagnostics.usagePlanRefresh, {
     status: 'rejected', revision: null, usageRevision: null, atMs: now, errorCode: 'USAGE_PLAN_READ_UNAVAILABLE',
@@ -355,12 +408,14 @@ async function run() {
   }
   const body = nativeSource.match(/export function readNativeHostDiagnosticState\(\) \{([\s\S]*?)\n\}/)[1];
   const inspect = new Function('nativePort', 'sharedNativeV3', 'sharedNativeCapabilities', 'applicationUsageSecondsSupported', 'lastResponseRejection',
-    "const applicationConnectionGeneration=7,lastSourceStatisticsAttempt=null,USAGE_PLAN_STATUS_CAPABILITY='usage-plan-status-v1';\n" + body);
+    "const applicationConnectionGeneration=7,lastSourceStatisticsAttempt=null,USAGE_PLAN_STATUS_CAPABILITY='usage-plan-status-v1',USAGE_PLAN_DIAGNOSTICS_CAPABILITY='usage-plan-diagnostics-v1';\n" + body);
   assert.equal(inspect({}, false, new Set(), false).applicationUsageSupported, null);
   assert.equal(inspect(null, true, new Set(), true).applicationUsageSupported, null);
   assert.equal(inspect({}, true, new Set(['private_capability', 'quota-buckets-read-v1']), false).capabilities.length, 1);
   assert.equal(inspect({}, true, new Set(['application-usage-seconds-read-v1']), true).applicationUsageSupported, true);
   assert.deepEqual(inspect({}, true, new Set(['shared-quota-state-read', 'shared-web-contribution-sync-v1']), false).capabilities, []);
+  assert.deepEqual(inspect({}, true, new Set(['usage-plan-status-v1', 'usage-plan-diagnostics-v1']), false).capabilities,
+    ['usage-plan-status-v1', 'usage-plan-diagnostics-v1']);
   const ui = await load(read('extension/admin/shared-sync-diagnostics-view.js'));
   class Element {
     constructor(doc) { this.ownerDocument = doc; this.children = []; this.textContent = ''; }

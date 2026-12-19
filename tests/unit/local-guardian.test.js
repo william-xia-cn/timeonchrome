@@ -418,14 +418,17 @@ async function run() {
   if (process.argv.includes('--usage-plan-status-only')) {
     const messages = [], storage = {};
     const samePlan = { status: 'adopted', revision: 1, usageRevision: 2 };
-    let proof, port, held, status = samePlan, defer = false, supported = false;
+    const detailedPlan = { ...samePlan, balance: { date: '2026-10-03', confirmed: true, dayRemainingSeconds: 600 } };
+    let proof, port, held, status = samePlan, defer = false, supported = false, detailed = false;
     const { module } = await loadGuardian({ storage, policy, connectNative: () => port = createPort((message, responses) => {
       messages.push(message);
       const emit = overrides => responses.listeners.forEach(listener => listener({ ok: true, receivedAt: Date.now(),
         requestId: message.requestId, supportedProtocols: [3],
         capabilities: ['shared-web-source-reusable-v2',
           ...(supported ? ['usage-plan-status-v1', 'authoritative-daily-snapshot'] : [])],
-        ...(message.channel === 'usagePlan' ? { usagePlanStatus: status } : {}), ...overrides }));
+        ...(detailed ? { capabilities: ['shared-web-source-reusable-v2', 'usage-plan-status-v1', 'usage-plan-diagnostics-v1'] } : {}),
+        ...(message.channel === 'usagePlan' ? { usagePlanStatus: status } : {}),
+        ...(message.messageType === 'getUsagePlanDiagnostics' ? { usagePlanDiagnostics: detailedPlan } : {}), ...overrides }));
       if (defer && message.channel === 'usagePlan') held = emit;
       else queueMicrotask(() => emit());
     }) });
@@ -440,6 +443,13 @@ async function run() {
     assert.deepEqual(messages.map(message => message.messageType), ['probe']);
     supported = true;
     await probe();
+    assert.equal(await module.readNativeUsagePlanDiagnostics(), null, 'old Native keeps the old status route only');
+    detailed = true;
+    await probe();
+    assert(module.readNativeHostDiagnosticState().capabilities.includes('usage-plan-diagnostics-v1'));
+    assert.deepEqual(await module.readNativeUsagePlanDiagnostics(), detailedPlan);
+    let last = messages.at(-1);
+    assert.deepEqual([last.protocolVersion, last.channel, last.messageType, last.payload], [3, 'usagePlan', 'getUsagePlanDiagnostics', {}]);
     await waitFor(() => !!storage[module.BROWSER_BRIDGE_V3_STATE_KEY]);
     const write = global.__guardianBudgetedSet;
     let diagnosticWrites = 0;

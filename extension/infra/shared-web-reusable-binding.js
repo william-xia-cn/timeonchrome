@@ -10,6 +10,14 @@ const hash = async value => [...new Uint8Array(await crypto.subtle.digest('SHA-2
 const clone = value => JSON.parse(JSON.stringify(value));
 const scopeKeys = ['applicationSourceKey', 'childScopeHash', 'assignmentVersion'];
 const fail = errorCode => ({ ok: false, errorCode });
+const PROOF_CLOCK_DIAGNOSTIC_LIMIT_MS = 300_000;
+function proofTimeFailure(claims, at) {
+  const future = claims.issuedAtMs - at;
+  const expired = at - claims.expiresAtMs;
+  if (future <= 0 && expired < 0) return null;
+  return { reason: future > 0 ? 'issued_in_future' : 'expired',
+    deltaMs: Math.min(PROOF_CLOCK_DIAGNOSTIC_LIMIT_MS, future > 0 ? future : expired) };
+}
 const DIAGNOSTIC_CODES = new Set([...SHARED_WEB_IDENTITY_ERRORS, 'shared_web_identity_changed',
   'shared_web_identity_unverified', 'shared_web_invalid_receipt', 'shared_web_scope_unavailable', 'shared_web_proof_unavailable',
   'shared_web_invalid_reusable_proof', 'shared_access_unavailable', 'shared_access_timeout',
@@ -37,7 +45,11 @@ export function createReusableSharedWebBinding({ native, exchange, now = Date.no
       const scopeProof = clone(scoped.value);
       validateSharedWebReusableProofV2(scopeProof, 'timeonchrome:shared-web-machine-scope:v2');
       const scope = scopeProof.claims;
-      if (scope.issuedAtMs > now() || scope.expiresAtMs <= now()) return fail('WEB_SOURCE_PROOF_EXPIRED');
+      const scopeClock = proofTimeFailure(scope, now());
+      if (scopeClock) {
+        trace('proof_clock', { ...scopeClock, step: 'native_scope' });
+        return fail('WEB_SOURCE_PROOF_EXPIRED');
+      }
       trace('scope_received');
       const matches = cache && cache.scopeHash === context.scopeHash
         && scopeKeys.every(key => cache.proof.claims[key] === scope[key])
@@ -58,7 +70,11 @@ export function createReusableSharedWebBinding({ native, exchange, now = Date.no
         cache = null;
         return fail('WEB_SOURCE_SCOPE_MISMATCH');
       }
-      if (proof.claims.issuedAtMs > now() || proof.claims.expiresAtMs <= now()) return fail('WEB_SOURCE_PROOF_EXPIRED');
+      const cloudClock = proofTimeFailure(proof.claims, now());
+      if (cloudClock) {
+        trace('proof_clock', { ...cloudClock, step: 'cloud_binding' });
+        return fail('WEB_SOURCE_PROOF_EXPIRED');
+      }
       const bound = await native('bindSharedWebSourceV2', { proof: clone(proof) }, expected);
       if (!await current(connection)) return fail('shared_web_identity_changed');
       if (!bound?.ok) {
@@ -149,6 +165,8 @@ export function createApplicationIdentityBinding({ readContext = readSharedAcces
         if (diagnostic !== diagnosticRow || generation !== epoch) return;
         diagnosticRow.stages[stage] = { at: now(),
           ...(Number.isInteger(result?.httpStatus) ? { httpStatus: result.httpStatus } : {}),
+          ...(stage === 'proof_clock' ? { clockReason: result.reason, clockDeltaMs: result.deltaMs,
+            proofStep: result.step } : {}),
           ...(result?.errorCode ? { code: DIAGNOSTIC_CODES.has(result.errorCode)
             ? result.errorCode : 'shared_web_binding_failed' } : {}) };
       };
@@ -169,7 +187,10 @@ export function createApplicationIdentityBinding({ readContext = readSharedAcces
         trace('finished', { errorCode: 'shared_web_identity_changed' });
         return fail('shared_web_identity_changed');
       }
-      if (bound.binding.expiresAtMs <= now()) {
+      const receiptAt = now();
+      if (bound.binding.expiresAtMs <= receiptAt) {
+        trace('proof_clock', { reason: 'expired', step: 'native_receipt',
+          deltaMs: Math.min(PROOF_CLOCK_DIAGNOSTIC_LIMIT_MS, receiptAt - bound.binding.expiresAtMs) });
         trace('finished', { errorCode: 'WEB_SOURCE_PROOF_EXPIRED' });
         return fail('WEB_SOURCE_PROOF_EXPIRED');
       }

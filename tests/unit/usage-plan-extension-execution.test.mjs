@@ -98,17 +98,23 @@ try {
     assert.equal(diagnosticContexts.length, count);
   }
   const running = await load('first service worker');
+  assert.equal(await running.readBrowserUsagePlanStatusDiagnostic(), null);
   assert.equal(await running.refreshUsagePlanExecution(), 'adopted');
+  const adoptedDiagnostic = { status: 'adopted', revision: 1, usageRevision: 1,
+    balance: { date: value.balance.date, confirmed: true, dayRemainingSeconds: 0, weekRemainingSeconds: 0 } };
+  assert.deepEqual(await running.readBrowserUsagePlanStatusDiagnostic(), adoptedDiagnostic);
   await waitForNative(1);
   const first = diagnosticContexts[0];
   assert.equal(await first.isScopeCurrent(), true);
   Date.now = () => Date.parse('2026-12-18T00:00:00+08:00');
   assert.equal(first.isPlanCurrent(), false);
+  assert.equal(await running.readBrowserUsagePlanStatusDiagnostic(), null);
   Date.now = () => Date.parse('2026-12-21T00:00:00+08:00');
   assert.equal(first.isPlanCurrent(), false);
   Date.now = () => now;
   storage.cloud_device_token = 'different-token';
   assert.equal(await first.isScopeCurrent(), false);
+  assert.equal(await running.readBrowserUsagePlanStatusDiagnostic(), null);
   storage.cloud_device_token = 'synthetic-token';
   cloudReply = { ok: true, value: await seal({ ...value, usageRevision: 2 }) };
   assert.equal(await running.refreshUsagePlanExecution(), 'adopted');
@@ -118,6 +124,10 @@ try {
 
   assert.equal(storage[cacheKey].plan.usageRevision, 2);
   const restarted = await load('new service worker with cached browser plan');
+  cloudReply = { ok: false, errorCode: 'shared_access_unavailable' };
+  assert.equal(await restarted.refreshUsagePlanExecution(), 'offline_cache');
+  assert.equal(await restarted.readBrowserUsagePlanStatusDiagnostic(), null);
+  cloudReply = { ok: true, value: await seal({ ...value, usageRevision: 2 }) };
   assert.equal(await restarted.refreshUsagePlanExecution(), 'unchanged');
   await restarted.flushUsagePlanNativeRefresh();
   assert.equal(diagnosticContexts.length, 1, 'cloud success or a browser cache alone cannot create a Native receipt');
@@ -127,8 +137,17 @@ try {
   assert.equal(await diagnosticContexts[1].isScopeCurrent(), true);
   cloudReply = { ok: false, errorCode: 'PLAN_EXECUTION_DISABLED' };
   assert.equal(await running.refreshUsagePlanExecution(), 'inactive');
+  assert.equal(await running.readBrowserUsagePlanStatusDiagnostic(), null, 'local endpoint rejection proves no cloud withdrawal');
   assert.equal(await diagnosticContexts[1].isScopeCurrent(), false);
   assert.equal(storage[cacheKey], undefined);
+  cloudReply = { ok: false, errorCode: 'PLAN_EXECUTION_DISABLED', httpStatus: 503 };
+  assert.equal(await running.refreshUsagePlanExecution(), 'inactive');
+  assert.equal(await running.readBrowserUsagePlanStatusDiagnostic(), null);
+  cloudReply = { ok: false, errorCode: 'PLAN_EXECUTION_DISABLED', httpStatus: 404 };
+  assert.equal(await running.refreshUsagePlanExecution(), 'inactive');
+  assert.deepEqual(await running.readBrowserUsagePlanStatusDiagnostic(), { status: 'inactive' });
+  Date.now = () => Date.parse('2026-12-18T00:00:00+08:00');
+  assert.equal(await running.readBrowserUsagePlanStatusDiagnostic(), null);
 } finally {
   Date.now = realNow;
   delete globalThis.chrome;
