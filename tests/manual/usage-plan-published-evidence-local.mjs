@@ -2,17 +2,20 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { buildAuditDeviceAccountFromSegments } from '../../extension/core/account-reconciliation-v2.js';
-import { hashDeviceAccountValue } from '../../extension/core/device-account-v2.js';
+import { canonicalDeviceAccountJson, hashDeviceAccountValue, splitDeviceAccountRows } from '../../extension/core/device-account-v2.js';
 import { createMachinePlanFixture } from './usage-plan-machine-fixture.mjs';
 
-export async function testPublishedEvidence({verifyBrowser,formalDeviceEndpoint=false,initializeViaParent=false}={}) {
-const fixture=await createMachinePlanFixture({publishedEvidence:true,formalDeviceEndpoint,initializeViaParent});
+export async function testPublishedEvidence({verifyBrowser,formalDeviceEndpoint=false,initializeViaParent=false,measurement,coverage,sourceRoot,fixtureOptions}={}) {
+const sixDays=Boolean(measurement||coverage);
+const fixture=await createMachinePlanFixture({publishedEvidence:true,formalDeviceEndpoint,initializeViaParent,sourceRoot,
+  ...(sixDays?{now:Date.parse('2026-12-19T08:00:00+08:00'),assignmentVersion:93}:{}),
+  ...(measurement?{d1Probe:measurement.probe}:{}),...fixtureOptions});
 const formalOrigin='https://guardian-api.william-xia-cn.workers.dev';
 const browserParams={worker:"guardian-fixture",path:"/device/usage-plan-execution/v1?contract=usage-plan-execution-v1",
   credential:fixture.browserToken,...(formalDeviceEndpoint?{origin:formalOrigin}:{})};
 const {gd,rd,now,accountId,childId,machineId,localUserId,assignmentVersion,makeApplicationAccount}=fixture;
-const week='2026-12-14',today='2026-12-17';
-const dates=[week,'2026-12-15','2026-12-16',today];
+const week='2026-12-14',today=sixDays?'2026-12-19':'2026-12-17';
+const dates=[week,'2026-12-15','2026-12-16','2026-12-17',...(sixDays?['2026-12-18',today]:[])];
 const browserDevice='browser-fixture', day=86400000;
 const start=date=>Date.parse(date+'T00:00:00+08:00');
 const exec=(db,sql,...args)=>db.prepare(sql).bind(...args).run();
@@ -25,38 +28,43 @@ async function migrations(db,directory,names){
   }
 }
 
-async function webRaw(seconds,revision=1){
-  const startMs=start(today)+3600000+(revision-1)*120000;
-  const fact={id:'chrome-web-'+revision,date:today,timezone:'Asia/Shanghai',dayStartMs:start(today),dayEndMs:start(today)+day-1,
+async function webRaw(seconds,revision=1,date=today,device=browserDevice,overrides={}){
+  const startMs=overrides.startMs??start(date)+3600000+(revision-1)*120000;
+  const fact={id:'chrome-web-'+device+'-'+date+'-'+revision,date,timezone:'Asia/Shanghai',dayStartMs:start(date),dayEndMs:start(date)+day-1,
     startMs,endMs:startMs+seconds*1000,durationSeconds:seconds,domain:'published.example',channel:'active',mode:'rest',
-    targetClassificationAtTime:'restricted',quotaBucketAtTime:'rest'};
+    targetClassificationAtTime:'restricted',quotaBucketAtTime:'rest',...overrides};
   await exec(gd,`INSERT INTO usage_segments_v1 (id,profile_id,device_id,date,day_start_ms,day_end_ms,start_ms,end_ms,
     duration_seconds,domain,channel,mode,created_at,updated_at,target_classification_at_time,quota_bucket_at_time)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,fact.id,childId,browserDevice,today,fact.dayStartMs,fact.dayEndMs,fact.startMs,
-    fact.endMs,seconds,fact.domain,fact.channel,fact.mode,fact.endMs,fact.endMs,'restricted','rest');
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,fact.id,childId,device,date,fact.dayStartMs,fact.dayEndMs,fact.startMs,
+    fact.endMs,seconds,fact.domain,fact.channel,fact.mode,fact.endMs,fact.endMs,fact.targetClassificationAtTime,fact.quotaBucketAtTime);
   return fact;
 }
 
-async function webPublish(date,revision,raw){
-  const id='web-'+date+'-'+revision, generated=date===today?start(date)+14*3600000:start(date)+day;
-  const {rows,statsHash,rawFactHash,rawFactCount}=await buildAuditDeviceAccountFromSegments(date,raw);
-  const chunkCount=rows.length?1:0;
+async function webPublish(date,revision,raw,device=browserDevice,changeRows){
+  const id='web-'+device+'-'+date+'-'+revision, generated=date===today?now-3600000:start(date)+day;
+  const {rows,rawFactHash,rawFactCount}=await buildAuditDeviceAccountFromSegments(date,raw);
+  const publishedRows=changeRows?changeRows(rows).sort((a,b)=>canonicalDeviceAccountJson(a).localeCompare(canonicalDeviceAccountJson(b))):rows;
+  const statsHash=await hashDeviceAccountValue(publishedRows);
+  const chunks=await splitDeviceAccountRows(publishedRows);
+  const manifestHash=await hashDeviceAccountValue({schemaVersion:2,date,revision,generatedAt:generated,
+    rowCount:publishedRows.length,chunkCount:chunks.length,rawFactCount,rawFactHash,statsHash,complete:true,lossCount:0});
   await gd.batch([
     gd.prepare(`INSERT INTO device_account_manifests_v2
       VALUES(?,?,?,?,?,?,?,?,?,?,?,1,0,?,'committed',?,?,?)`)
-      .bind(id,childId,browserDevice,date,revision,generated,rows.length,chunkCount,rawFactCount,rawFactHash,
-        statsHash,await hashDeviceAccountValue([id,statsHash,rawFactHash]),generated,generated,generated),
-    ...(chunkCount?[gd.prepare('INSERT INTO device_account_chunks_v2 VALUES (?,0,?,?,?,?)')
-      .bind(id,rows.length,await hashDeviceAccountValue(rows),JSON.stringify(rows),generated)]:[]),
+      .bind(id,childId,device,date,revision,generated,publishedRows.length,chunks.length,rawFactCount,rawFactHash,
+        statsHash,manifestHash,generated,generated,generated),
+    ...chunks.map(chunk=>gd.prepare('INSERT INTO device_account_chunks_v2 VALUES (?,?,?,?,?,?)')
+      .bind(id,chunk.chunkIndex,chunk.rowCount,chunk.chunkHash,JSON.stringify(chunk.rows),generated)),
     gd.prepare(`INSERT INTO device_account_heads_v2 VALUES(?,?,?,?,?,?,?,1,0,?,?,?)
       ON CONFLICT(profile_id,device_id,date) DO UPDATE SET manifest_id=excluded.manifest_id,revision=excluded.revision,
         raw_fact_hash=excluded.raw_fact_hash,stats_hash=excluded.stats_hash`)
-      .bind(childId,browserDevice,date,id,revision,statsHash,rawFactHash,generated,generated,generated),
+      .bind(childId,device,date,id,revision,statsHash,rawFactHash,generated,generated,generated),
   ]);
+  return id;
 }
 
-async function appPublish(date,revision,{rest=0,blocked=0,study=0,ordinary=rest+blocked+study,special=0}={}){
-  const settled=date===today?start(date)+14*3600000:start(date)+day;
+async function appPublish(date,revision,{rest=0,blocked=0,study=0,ordinary=rest+blocked+study,special=0,user=localUserId,assignment=assignmentVersion,publish=true}={}){
+  const settled=date===today?now-3600000:start(date)+day;
   const rows=[];
   const row=(category,hour,duration)=>({kind:category?'category':'total',hour,duration,category,subjectKey:null,displayName:null});
   rows.push(row(null,null,ordinary+special));
@@ -73,17 +81,17 @@ async function appPublish(date,revision,{rest=0,blocked=0,study=0,ordinary=rest+
     policyVersions:[1],associationVersion:null,correctionVersion:0,rawFactCount:ordinary+special?1:0,rawFactHash:'a'.repeat(64),
     complete:true,reasonCodes:[],durationUnit:'seconds',applicationUsage:{nonSpecialTotal:ordinary,
       nonSpecialCategories:{restrictedEntertainment:rest,blocked,study},specialTotal:special,complete:true,reasonCodes:[]}},rows);
-  const id='app-'+date+'-'+revision;
+  const id='app-'+date+'-'+revision+(assignment===assignmentVersion?'':'-'+assignment);
   await rd.batch([
     rd.prepare(`INSERT INTO runtime_application_account_manifests_v1
-      VALUES(?,?,?,?,?,?,?,?,?,?,'received',?,?)`).bind(id,machineId,localUserId,assignmentVersion,accountId,childId,date,revision,
+      VALUES(?,?,?,?,?,?,?,?,?,?,'received',?,?)`).bind(id,machineId,user,assignment,accountId,childId,date,revision,
         data.manifest.manifestHash,JSON.stringify(data.manifest),now,now),
     ...data.chunks.map(chunk=>rd.prepare('INSERT INTO runtime_application_account_chunks_v1 VALUES(?,?,?,?)')
       .bind(id,chunk.chunkIndex,chunk.chunkHash,JSON.stringify(chunk.rows))),
-    rd.prepare(`INSERT INTO runtime_application_account_publications_v1 VALUES(?,?,?,?,?,?,?,?,?,?)
+    ...(publish?[rd.prepare(`INSERT INTO runtime_application_account_publications_v1 VALUES(?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(machine_id,local_user_id,assignment_version,date) DO UPDATE SET manifest_id=excluded.manifest_id,
         revision=excluded.revision,source_revision=excluded.source_revision`)
-      .bind(machineId,localUserId,assignmentVersion,accountId,childId,date,revision,id,data.manifest.manifestHash,now),
+      .bind(machineId,user,assignment,accountId,childId,date,revision,id,data.manifest.manifestHash,now)]:[]),
   ]);
   return id;
 }
@@ -114,7 +122,7 @@ try {
   await exec(gd,'ALTER TABLE devices ADD COLUMN unbound_at INTEGER');
   await exec(gd,'UPDATE devices SET created_at=?',start(week)-1);
   await migrations(gd,'workers',['004_usage_segments_v1','023_device_accounts_v2','024_profile_accounts_v2',
-    '026_profile_account_snapshots_v2','027_device_account_capabilities_v2','029_usage_accounting_corrections_v1','034_effective_web_usage']);
+    '026_profile_account_snapshots_v2','027_device_account_capabilities_v2','029_usage_accounting_corrections_v1','034_effective_web_usage','038_usage_plan_evidence_sequence_v1']);
   const managed=await readFile(new URL('../../workers/migrations/013_managed_target_stats_v1.sql',import.meta.url),'utf8');
   await gd.batch([...managed.matchAll(/ALTER TABLE usage_segments_v1 ADD COLUMN [^;]+/g)].map(match=>gd.prepare(match[0])).concat(
     gd.prepare('ALTER TABLE usage_segments_v1 ADD COLUMN description_json TEXT'),
@@ -126,6 +134,33 @@ try {
   await exec(rd,'UPDATE runtime_machines_v2 SET created_at_ms=? WHERE id=?',start(week)-2,machineId);
   await exec(rd,'UPDATE runtime_user_assignments_v2 SET created_at_ms=?,effective_at_ms=? WHERE machine_id=?',
     start(week)-1,start(week)-1,machineId);
+  if(sixDays) {
+    await exec(gd,'UPDATE devices SET last_seen=? WHERE id=?',now,browserDevice);
+    const addUser=async (version,seen)=>{
+      const user='isolated-secondary-user-'+version+'-00000000000000000';
+      await exec(rd,`INSERT INTO runtime_machine_users_v2 (machine_id,local_user_id,display_name,first_seen_at_ms,last_seen_at_ms,session_active)
+        VALUES(?,?,'fixture',?,?,1)`,machineId,user,start(week)-90*day,seen);
+      await exec(rd,"INSERT INTO runtime_user_assignments_v2 VALUES(?,?,?,?,1,'override',?,?)",
+        machineId,user,version,childId,start(week)-90*day,start(week)-90*day);
+      return user;
+    };
+    await exec(rd,'UPDATE runtime_machines_v2 SET created_at_ms=? WHERE id=?',start(week)-90*day,machineId);
+    for(const date of dates){
+      await webPublish(date,1,[]);
+      await appPublish(date,1,{rest:100});
+    }
+    if(measurement) {
+      await measurement.run(fixture);
+      return;
+    }
+    await exec(gd,"INSERT INTO devices VALUES('old-web',?,'synthetic-old-browser','bound',1,?,?,NULL)",
+      childId,Date.parse('2026-09-03T05:00:00+08:00'),start(week)-120*day);
+    const inactiveUser=await addUser(2,Date.parse('2026-10-04T14:28:14+08:00'));
+    const occasionalUser=await addUser(2267,Date.parse('2026-12-16T11:30:59+08:00'));
+    await appPublish('2026-12-16',1,{rest:30,user:occasionalUser,assignment:2267});
+    await coverage({fixture,plan,privateApplication,snapshot,appPublish,webPublish,webRaw,exec,dates,inactiveUser,occasionalUser,browserParams});
+    return;
+  }
   for(const date of dates.slice(0,3)){
     await webPublish(date,1,[]);
     await appPublish(date,1);
@@ -144,6 +179,8 @@ try {
     const saved=await fixture.manage('PUT',{...body,proof:preview.data.proof});
     assert.equal(saved.status,200,JSON.stringify(saved.data));
     assert.deepEqual(saved.data.weeks.map(week=>week.weekStart),[week,'2026-12-21']);
+    assert.equal(await gd.prepare('SELECT COUNT(*) AS count FROM usage_plan_evidence_sequence_v1').first('count'),0,
+      'parent GET, POST preview and explicit plan initialization do not publish an execution sequence');
   }
   const absentApp=await plan();
   assert.equal(absentApp.balance.confirmed,false,'缺少应用发布不能推零');
@@ -238,8 +275,8 @@ try {
     .bind(row.manifest_id,row.chunk_index,row.chunk_hash,row.rows_json)));
   assert.deepEqual(await plan(),blockedWeb);
   await exec(gd,'DELETE FROM devices WHERE profile_id=?',childId);
-  await plan(503); // 删除档案流程中的无身份窗口不晋升旧证据。
-  console.log('PASS published evidence: native bindings and D1, exact blocked union, Chrome once, explicit zeros, per-kind gaps, replay, revisions, cross-account, both flags, preparation and both in-flight publication changes, no writes');
+  assert.deepEqual(await plan(),blockedWeb); // 解绑或删除设备记录后，仍按旧档案的已核验历史发布计入。
+  console.log('PASS published evidence: native bindings and D1, exact blocked union, Chrome once, explicit zeros, per-kind gaps, replay, revisions, cross-account, both flags, preparation and both in-flight publication changes, no source/config/ACK edits');
 } finally {await fixture.close();}
 }
 

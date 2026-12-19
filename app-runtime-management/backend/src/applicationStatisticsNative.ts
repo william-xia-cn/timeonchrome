@@ -13,6 +13,8 @@ type Publication={date:string;manifest_id:string;revision:number;machine_id:stri
 type Filters={display?:boolean;machineId?:string;localUserId?:string;platform?:string;fixedIdentityOnly?:boolean;emptyAsZero?:boolean;
   effective?:{result?:Projection;post?:ApplicationEvidence;accepted?:boolean};
   groupStatus?:Map<string,boolean>;
+  planGroupReady?:(head:Source)=>Promise<boolean>;
+  planSignal?:AbortSignal;
   quotaRead?:boolean;rejectReadFailure?:boolean;onlySource?:{machineId:string;localUserId:string;assignmentVersion:number};
   excludeSources?:ReadonlyArray<{machineId:string;localUserId:string;assignmentVersion:number}>};
 type StatisticsRow=ProjectedRow&{target?:NativeApplicationManagementTarget};
@@ -135,7 +137,7 @@ function chunkQuery(db:D1Database,id:string){
 }
 
 async function planWeekMaterial(db:D1Database,account:string,child:string,start:number,publications:Publication[],
-  hasLedger:boolean,withBaseline:boolean,hasRules:boolean){
+  hasLedger:boolean,withBaseline:boolean,hasRules:boolean,prefetchChunkLimit?:number){
   const ids=new Set<number>();
   const batch:D1PreparedStatement[]=[];
   const enqueue=(statement:D1PreparedStatement)=>batch.push(statement)-1;
@@ -155,7 +157,10 @@ async function planWeekMaterial(db:D1Database,account:string,child:string,start:
     for(const version of manifest.policyVersions)if(version>0)ids.add(version);
   }
   // 0013 的 (manifest_id,chunk_index) 主键与索引范围约束每份清单至多 100 块。
-  const chunks=byId.size?enqueue(db.prepare(`SELECT manifest_id,chunk_index,rows_json FROM runtime_application_account_chunks_v1
+  const chunkCount=[...material.values()].reduce((n,item)=>n+item.manifest.chunkCount,0);
+  const prefetch=byId.size>0&&(prefetchChunkLimit===undefined||chunkCount<=prefetchChunkLimit);
+  if(!prefetch)material.clear();
+  const chunks=prefetch?enqueue(db.prepare(`SELECT manifest_id,chunk_index,rows_json FROM runtime_application_account_chunks_v1
     WHERE manifest_id IN (SELECT value FROM json_each(?1)) ORDER BY manifest_id,chunk_index`)
     .bind(JSON.stringify([...byId.keys()]))):-1;
   const policies=ids.size&&(hasRules||baseline>=0)?enqueue(policyQuery(db,account,child,[...ids])):-1;
@@ -208,11 +213,82 @@ export async function readEffectiveSourceWeek(env:Env,account:string,child:strin
   return {revision,projections};
 }
 
+/** 计划读取复用同周发布索引和已验证分块。调用者固定并复核可见发布头。 */
+export async function readUsagePlanNativeDays(db:D1Database,account:string,child:string,week:string,through:string,prepared:boolean,signal?:AbortSignal){
+  const start=Date.parse(week+'T00:00:00+08:00');
+  const end=new Date(start+6*DAY+OFFSET).toISOString().slice(0,10);
+  signal?.throwIfAborted();
+  const [index,schema,decisions]=await db.batch([
+    publicationQuery(db,account,child,week,end,{fixedIdentityOnly:true}),
+    retirementTable(db),
+    db.prepare(`SELECT machine AS machine_id,native_id,classification,at_ms,version FROM effective_app_decisions_v1
+      WHERE account=? AND child=? AND at_ms>=? AND at_ms<? ORDER BY version,native_id LIMIT 4097`)
+      .bind(account,child,start,start+7*DAY),
+  ]);
+  const heads=index.results as Publication[];
+  const days=new Map<string,Awaited<ReturnType<typeof readNativeApplicationStatisticsSeconds>>>();
+  if(heads.length>700||decisions.results.length>4096)
+    throw new HttpError(503,'APPLICATION_STATISTICS_SOURCE_LIMIT','统计来源超过单次读取限制。');
+  if(!heads.length)return {heads,days};
+  // 大范围保留逐块读取，避免把整周大清单装成一份 D1 结果。
+  const withMaterial=heads.length<=16&&heads.reduce((total,head)=>total+head.manifest_json.length,0)<=256*1024;
+  const materialPlan=await planWeekMaterial(db,account,child,start,withMaterial?heads:[],!!schema.results.length,
+    prepared,!!decisions.results.length,32);
+  signal?.throwIfAborted();
+  const values=materialPlan.batch.length?await db.batch(materialPlan.batch):[];
+  const retirement=(values[materialPlan.ledger]?.results[0] as ApplicationLedgerRetirement|undefined)??null;
+  const rules=decisions.results as (EffectiveWeekReads['rules'][number]&{machine_id:string})[];
+  const reads=new Map<string,EffectiveWeekReads>();
+  for(const machine of new Set(heads.map(head=>head.machine_id))){
+    reads.set(machine,{rules:rules.filter(rule=>rule.machine_id===machine),
+      baseline:prepared?await weekStartBlocks((values[materialPlan.baseline]?.results[0] as PolicyVersion|undefined)??null,machine,start):[],
+      ...(withMaterial&&materialPlan.policies>=0?{policies:values[materialPlan.policies].results as EffectiveWeekReads['policies']}:{})});
+  }
+  if(materialPlan.chunks>=0)for(const row of values[materialPlan.chunks].results as (Chunk&{manifest_id:string})[]){
+    materialPlan.byId.get(row.manifest_id)!.push(row);
+  }
+  const groupStatus=new Map<string,Promise<boolean>>();
+  const batch={retirement,reads,material:materialPlan.material};
+  const byDate=new Map<string,Publication[]>();
+  for(const head of heads){
+    const items=byDate.get(head.date)??[];
+    items.push(head);
+    byDate.set(head.date,items);
+  }
+  const planGroupReady=(head:Source)=>{
+    const key=JSON.stringify([head.machine_id,head.local_user_id,head.assignment_version]);
+    let check=groupStatus.get(key);
+    if(!check){
+      const peers=heads.filter(peer=>peer.machine_id===head.machine_id&&
+        peer.local_user_id===head.local_user_id&&peer.assignment_version===head.assignment_version);
+      check=Promise.all(peers.map(async peer=>{
+        signal?.throwIfAborted();
+        const effective:NonNullable<Filters['effective']>={};
+        await readNativeApplicationStatisticsSeconds(db,account,child,peer.date,{fixedIdentityOnly:true,effective,planSignal:signal},
+          {...batch,heads:[peer]});
+        return !effective.result||effective.result.day.complete;
+      })).then(values=>values.every(Boolean));
+      groupStatus.set(key,check);
+    }
+    return check;
+  };
+  const entries=[...byDate].filter(([date])=>date<=through);
+  for(let index=0;index<entries.length;index+=withMaterial?7:2){
+    signal?.throwIfAborted();
+    await Promise.all(entries.slice(index,index+(withMaterial?7:2)).map(async ([date,heads])=>{
+      days.set(date,await readNativeApplicationStatisticsSeconds(db,account,child,date,
+        {quotaRead:true,fixedIdentityOnly:true,rejectReadFailure:true,planGroupReady,planSignal:signal},{...batch,heads}));
+    }));
+  }
+  return {heads,days};
+}
+
 /** 持久化来源统计读取；不加载原账，不调用云端统计重算器。 */
 export async function readNativeApplicationStatisticsSeconds(db:D1Database,account:string,child:string,date:string,filters:Filters={},
-  batch?:{reads?:EffectiveWeekReads;material?:WeekMaterial;heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>;quotaReuse?:QuotaReuse}) {
+  batch?:{reads?:EffectiveWeekReads|Map<string,EffectiveWeekReads>;material?:WeekMaterial;heads:Publication[];retirement:Awaited<ReturnType<typeof readApplicationLedgerRetirement>>;quotaReuse?:QuotaReuse}) {
   const reuse=batch?.quotaReuse;
-  reuse?.signal?.throwIfAborted();
+  const signal=filters.planSignal??reuse?.signal;
+  signal?.throwIfAborted();
   const retirement=batch?batch.retirement:await readApplicationLedgerRetirement(db,account);
   const initialRevision=filters.effective||batch?null:await effectiveRevision(db,account,child);
   let hasEffective=false;
@@ -224,7 +300,7 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
   const reasonCodes=new Set<string>();
   const applicationUsage:Array<ApplicationUsageSeconds|undefined>=[];
   for(const head of heads.results){
-    reuse?.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     // 排除范围由已认证调用者推导；同机器其他用户仍保留。普通统计调用不传此选项。
     if(filters.excludeSources?.some(source=>source.machineId===head.machine_id&&source.localUserId===head.local_user_id
       &&source.assignmentVersion===head.assignment_version))continue;
@@ -264,13 +340,14 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
     let projection:Projection|null=null,projectionError=false;
     if(fixedIdentity){
       try{
+        signal?.throwIfAborted();
         projection=cached?.projection!==undefined?cached.projection
-          :await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post,verified?batch?.reads:undefined);
+          :await effectiveApplicationDay(db,account,child,head,manifest,rows,filters.effective?.post,batch?.reads instanceof Map?batch.reads.get(head.machine_id):verified?batch?.reads:undefined);
         if(projection)hasEffective=true;
         if(filters.effective&&projection){
           filters.effective.result=projection;
           filters.effective.accepted=!!filters.effective.post;
-        }else if(projection?.day.complete&&!await groupReady(db,account,child,date,head,filters.groupStatus)){
+        }else if(projection?.day.complete&&!await (filters.planGroupReady?.(head)??groupReady(db,account,child,date,head,filters.groupStatus))){
           projection={day:pendingGroup(projection.day)};
         }
       }catch(error){

@@ -45,7 +45,7 @@ function normalizeRawSegment(row: any): any {
   };
 }
 
-export async function readRawSegments(env: Env, profileId: string, deviceId: string, date: string, rawCutoff: number): Promise<any[]> {
+export async function readRawSegments(env: Env, profileId: string, deviceId: string, date: string, rawCutoff: number, limit?:number): Promise<any[]> {
   const result = await env.DB.prepare(
     `SELECT id, date, timezone, day_start_ms, day_end_ms, start_ms, end_ms, duration_seconds,
             domain, channel, mode, source_state, settlement_reason, parent_segment_id,
@@ -55,8 +55,8 @@ export async function readRawSegments(env: Env, profileId: string, deviceId: str
             target_rule_id, target_match_level, target_classification_at_time, quota_bucket_at_time
        FROM usage_segments_v1
       WHERE profile_id = ? AND device_id = ? AND date = ? AND created_at <= ?
-      ORDER BY id ASC`
-  ).bind(profileId, deviceId, date, rawCutoff).all<any>();
+      ORDER BY id ASC${limit===undefined?'':' LIMIT ?'}`
+  ).bind(profileId, deviceId, date, rawCutoff, ...(limit===undefined?[]:[limit])).all<any>();
   return (result.results || []).map(normalizeRawSegment);
 }
 

@@ -99,7 +99,7 @@ export async function handleUsagePlanExecution(request:Request,env:ExecutionEnv,
     const cursor=cursorFromQuery(query);
     const body=request.method==='POST'?await readBody(request):null;
     const evidence=await readPlanEvidence(env,owner.account_id,binding.profileId,time.week,time.today,now,
-      transport==='https'?'published':'available');
+      transport==='https'?'published':'available',true);
     const params={scope:{childId:binding.profileId,bindingId:binding.deviceId},
       policyVersion:owner.policy_version,storedRevision:owner.plan_revision,state,time,evidence};
     const current=await projectUsagePlanExecution(params);

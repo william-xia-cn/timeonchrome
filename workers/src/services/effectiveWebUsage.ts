@@ -4,6 +4,7 @@ import {buildAuditDeviceAccountFromSegments,compareDeviceAccountAudit} from '../
 import {validateDeviceAccountRows} from '../../../extension/core/device-account-v2.js';
 import {splitSegmentByLocalHour} from '../../../extension/core/usage-segments.js';
 import {readRawSegments} from './accountReconciliationV2';
+import type {WebMembers} from './usagePlanEvidenceAdapters';
 import {readManifestAccountV2,type DeviceAccountManifestV2} from './profileAccountsV2';
 import {correctionHourSlices,getBeijingWeekForTimestamp,listUsageAccountingCorrections,type UsageAccountingCorrection} from './usageAccountingCorrections';
 
@@ -126,7 +127,9 @@ export function deriveWebDay(account:DeviceAccountManifestV2,raw:any[],rules:Rul
 
 type ActiveEvidence = {id:string;startMs:number;endMs:number;durationSeconds:number;timezone:string;quotaBucketAtTime:Bucket};
 
-export async function projectWeb(env:Env,childId:string,from:string,to:string,sourceId?:string,includeActiveEvidence=false){
+type PlanPublicationReader=(head:{date:string;device_id:string;manifest_id:string})=>
+  Promise<{account:DeviceAccountManifestV2|null;raw:any[];proof:WebMembers|null}>;
+export async function projectWeb(env:Env,childId:string,from:string,to:string,sourceId?:string,includeActiveEvidence=false,planRead?:PlanPublicationReader){
   let activeEvidence:ActiveEvidence[]|undefined;
   const weekStart=getBeijingWeekForTimestamp(Date.parse(from+'T00:00:00+08:00')).weekStart;
   const end=getBeijingWeekForTimestamp(Date.parse(to+'T00:00:00+08:00')).weekEnd;
@@ -136,11 +139,12 @@ export async function projectWeb(env:Env,childId:string,from:string,to:string,so
   const readCurrentProfile=()=>currentWeek>=weekStart&&currentWeek<=end?env.DB.prepare(`SELECT p.config,p.version FROM profiles p
     JOIN effective_web_week_v1 w ON w.profile_id=p.id AND w.week=?2 WHERE p.id=?1`)
     .bind(childId,currentWeek).first<{config:string;version:number}>():Promise.resolve(null);
-  const currentProfile=await readCurrentProfile();
   // 即使只读一天或一台设备，也先检查同周完整发布组。最后才按授权范围裁剪结果。
-  const prior=await listUsageAccountingCorrections(env,childId,{from:weekStart,to:end});
-  const rules=(await env.DB.prepare(`SELECT * FROM effective_web_decisions_v1 WHERE profile_id=? AND at_ms>=? AND at_ms<? ORDER BY at_ms,id`)
+  const readPrior=()=>listUsageAccountingCorrections(env,childId,{from:weekStart,to:end});
+  const readRules=async()=>(await env.DB.prepare(`SELECT * FROM effective_web_decisions_v1 WHERE profile_id=? AND at_ms>=? AND at_ms<? ORDER BY at_ms,id`)
     .bind(childId,Date.parse(weekStart+'T00:00:00+08:00'),Date.parse(end+'T00:00:00+08:00')+86400000).all<Rule>()).results;
+  const [currentProfile,prior,rules]=planRead?await Promise.all([readCurrentProfile(),readPrior(),readRules()])
+    :[await readCurrentProfile(),await readPrior(),await readRules()] as const;
   if(currentProfile){
     // Explicit current blocks apply to this week, including any set before activation.
     const at_ms=Date.parse(currentWeek+'T00:00:00+08:00');
@@ -193,14 +197,24 @@ export async function projectWeb(env:Env,childId:string,from:string,to:string,so
       const relevant=decisions.get(week)??[];
       const old=prior.filter(c=>c.date===h.date&&c.deviceId===h.device_id);
       if(!relevant.length&&!old.length)continue;
-      const account=await readManifestAccountV2(env,h.manifest_id);
+      const prepared=await planRead?.(h);
+      const account=prepared?prepared.account:await readManifestAccountV2(env,h.manifest_id);
       if(!account||account.profileId!==childId||account.deviceId!==h.device_id||account.date!==h.date)throw new Error('WEB_HEAD_MISMATCH');
-      const raw=await readRawSegments(env,childId,h.device_id,h.date,account.generatedAt);
+      const raw=prepared?prepared.proof?.members??prepared.raw:await readRawSegments(env,childId,h.device_id,h.date,account.generatedAt);
       const touches=(s:any)=>s.channel==='active'&&relevant.some(r=>applies(r,s));
       const hit=old.length>0||raw.some(touches);
-      const audit=await buildAuditDeviceAccountFromSegments(h.date,raw);
-      const matched=compareDeviceAccountAudit({rows:account.rows,rawFactCount:account.rawFactCount,rawFactHash:account.rawFactHash,
-        statsHash:account.statsHash,totalSeconds:validateDeviceAccountRows(account.rows,h.date).totalSeconds},audit).matched;
+      let matched:boolean;
+      if(prepared){
+        const excluded=prepared.proof?.excluded;
+        // 若被排除的账有更正规则或更正记录，不能把争议从计划中静默拿掉。
+        matched=!!prepared.proof&&(excluded
+          ?!touches(excluded)&&!old.some(change=>change.segmentId===excluded.id)
+          :prepared.proof.strictStatsMatched);
+      }else{
+        const audit=await buildAuditDeviceAccountFromSegments(h.date,raw);
+        matched=compareDeviceAccountAudit({rows:account.rows,rawFactCount:account.rawFactCount,rawFactHash:account.rawFactHash,
+          statsHash:account.statsHash,totalSeconds:validateDeviceAccountRows(account.rows,h.date).totalSeconds},audit).matched;
+      }
       if(!hit&&matched)continue;
       const result=deriveWebDay(matched?account:{...account,complete:false},raw,relevant,old);
       if(!result.day.complete)failed.add(week);

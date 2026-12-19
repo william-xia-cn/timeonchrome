@@ -8,6 +8,8 @@ export const MACHINE_USAGE_PLAN_ROUTE='/v2/machines/usage-plan-execution/v1';
 const CONTRACT='usage-plan-execution-v1';
 const ONLINE_MS=600_000; // 与机器列表的 online 窗口一致。
 const MAX_RESPONSE=512*1024;
+const GUARDIAN_MAX_MS=5000;
+const PLAN_DEADLINE_HEADER='X-Usage-Plan-Deadline-Ms';
 const keys=['contract','localUserId','assignmentVersion'];
 type MachinePlanEnv=Env & {USAGE_PLAN_MACHINE_EXECUTION_ENABLED?:string};
 type Grant={
@@ -34,20 +36,27 @@ function intervals(value:unknown) {
   return true;
 }
 
-async function readProjectedPlan(response:Response,childId:string,bindingId:string,now:number) {
+async function readProjectedPlan(response:Response,childId:string,bindingId:string,now:number,signal?:AbortSignal) {
   const reader=response.body?.getReader();
   if(!reader) throw Error('empty plan');
   let length=0;
   const parts:Uint8Array[]=[];
+  const cancel=()=>{void reader.cancel().catch(()=>{});};
+  signal?.addEventListener('abort',cancel,{once:true});
   try {
     for (;;) {
+      signal?.throwIfAborted();
       const {done,value}=await reader.read();
       if(done) break;
       length+=value.byteLength;
       if(length>MAX_RESPONSE) {await reader.cancel();throw Error('oversize plan');}
       parts.push(value);
     }
-  } finally {reader.releaseLock();}
+  } finally {
+    signal?.removeEventListener('abort',cancel);
+    reader.releaseLock();
+  }
+  signal?.throwIfAborted();
   const bytes=new Uint8Array(length);
   let start=0;
   for(const part of parts) {bytes.set(part,start);start+=part.byteLength;}
@@ -134,20 +143,45 @@ export async function routeMachineUsagePlan(request:Request,env:MachinePlanEnv,n
   const capability=env.GUARDIAN_COMPUTER_USAGE;
   if(!capability) throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');
   let plan:Record<string,unknown>|undefined,capabilityStatus=0;
+  let stage='guardian_fetch';
+  const signal=AbortSignal.timeout(GUARDIAN_MAX_MS);
   try {
-    const response=await capability.fetch(new Request('https://guardian-capability/readMachineUsagePlanExecution',{
-      method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(5000),
-      body:JSON.stringify({schemaVersion:1,accountId:machine.accountId,childId:before.child_id,machineId:machine.machineId,
-        localUserId,assignmentVersion,bindingId}),
-    }));
-    capabilityStatus=response.status;
-    if(response.ok) plan=await readProjectedPlan(response,before.child_id,bindingId,currentTime());
-    else await response.body?.cancel();
-  } catch { /* 已读结果仍须通过最终的机器和分配复核。 */ }
+    const read=async()=>{
+      const response=await capability.fetch(new Request('https://guardian-capability/readMachineUsagePlanExecution',{
+        method:'POST',headers:{'content-type':'application/json',[PLAN_DEADLINE_HEADER]:String(currentTime()+GUARDIAN_MAX_MS)},signal,
+        body:JSON.stringify({schemaVersion:1,accountId:machine.accountId,childId:before.child_id,machineId:machine.machineId,
+          localUserId,assignmentVersion,bindingId}),
+      }));
+      signal.throwIfAborted();
+      capabilityStatus=response.status;
+      if(!response.ok){stage='guardian_status';await response.body?.cancel();return;}
+      stage='guardian_decode';
+      return await readProjectedPlan(response,before.child_id,bindingId,currentTime(),signal);
+    };
+    // 进到响应体读取时仍受同一预算约束。取消不会省略最后的分配复核。
+    let rejectAbort:()=>void=()=>{};
+    const aborted=new Promise<never>((_,reject)=>{
+      rejectAbort=()=>reject(signal.reason);
+      signal.addEventListener('abort',rejectAbort,{once:true});
+    });
+    try{plan=await Promise.race([read(),aborted]);}
+    finally{signal.removeEventListener('abort',rejectAbort);}
+  } catch {
+    stage=signal.aborted?'guardian_timeout':stage;
+  }
+  const unavailable=(reason:string)=>{
+    try{console.warn(JSON.stringify({event:'machine_usage_plan_read',stage:reason,
+      status:capabilityStatus,durationMs:Math.round(performance.now()-started)}));}catch{}
+  };
   const after=await readGrant(currentTime());
-  if(!after || !online(after,currentTime()) || !sameGrant(before,after)) throw scopeChanged();
-  if(capabilityStatus===403||capabilityStatus===409) throw scopeChanged();
+  if(!after || !online(after,currentTime()) || !sameGrant(before,after)){
+    unavailable('assignment_recheck');
+    throw scopeChanged();
+  }
+  if(capabilityStatus===403||capabilityStatus===409){unavailable('guardian_scope');throw scopeChanged();}
   if(capabilityStatus===404) return errorResponse(404,'USAGE_PLAN_EXECUTION_DISABLED','计划读取能力尚未启用。');
-  if(!plan) throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');
+  if(!plan){unavailable(stage);throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');}
+  if(new Date(now+28800000).toISOString().slice(0,10)!==new Date(currentTime()+28800000).toISOString().slice(0,10))
+    throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');
   return jsonResponse(plan,{headers:{'cache-control':'no-store'}});
 }
