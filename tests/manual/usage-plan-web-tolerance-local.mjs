@@ -45,7 +45,7 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
       return response.data;
     };
     const first=await plan(), exact=await fixture.readEvidence();
-    assert.equal(exact.webToleranceSeconds,24);
+    assert.equal(exact.webToleranceSeconds,5);
     assert.equal(exact.days[monday].actualCompositeSeconds,91,'同起点的 1／90 秒都是发布成员');
     assert.equal(exact.days[monday].legacyBorrowSeconds,0);
     assert.deepEqual(restByDay(exact),[23683,19873,18177,16001,668,0]);
@@ -60,7 +60,7 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     assert.equal(settled.occupancy.weekRemainingSeconds,0);
     const unchanged=await snapshot();
     assert.deepEqual(await plan(),first);
-    assert.equal((await fixture.readEvidence()).webToleranceSeconds,24);
+    assert.equal((await fixture.readEvidence()).webToleranceSeconds,5);
     assert.deepEqual(await snapshot(),unchanged);
 
     const approvedBy=fixture.accountId;
@@ -78,7 +78,7 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     const corrected=await plan();
     assert(corrected.usageRevision>first.usageRevision);
     assert.equal(corrected.balance.weekUsedRestSeconds,78625,'已核对更正优先于历史 study 桶');
-    assert.equal((await fixture.readEvidence()).webToleranceSeconds,24);
+    assert.equal((await fixture.readEvidence()).webToleranceSeconds,5);
     await exec(gd,"DELETE FROM usage_segment_corrections_v1 WHERE id='fixture-correction'");
     await exec(gd,"DELETE FROM usage_accounting_correction_batches_v1 WHERE id='fixture-correction'");
     assert.equal((await plan()).balance.weekUsedRestSeconds,78622);
@@ -86,15 +86,18 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     // 增补证据在不同设备、不同日，且显式复合原桶不会被推成历史休息借用。
     const atBuffer=await webRaw(3600,7,friday,device,composite);
     await webPublish(friday,2,[atBuffer]);
-    const edge=await webRaw(156,2,friday,secondDevice,{...composite,targetClassificationAtTime:null});
+    const edge=await webRaw(713,2,friday,secondDevice,{...composite,targetClassificationAtTime:null});
+    const delta=await webRaw(175,4,friday,secondDevice,composite);
     await webPublish(friday,176,[fridayFact,edge],secondDevice);
     const atLimit=await plan(), limitEvidence=await fixture.readEvidence();
     assert.equal(limitEvidence.webToleranceSeconds,180);
-    assert.equal(limitEvidence.days[friday].explicitCompositeSeconds,156);
-    assert.equal(limitEvidence.days[friday].actualCompositeSeconds,3756);
+    assert.equal(limitEvidence.days[friday].explicitCompositeSeconds,713);
+    assert.equal(limitEvidence.days[friday].actualCompositeSeconds,4313);
     assert.equal((await preview()).occupancy.days[friday].borrowedSeconds,0);
     assert.equal(atLimit.balance.weekUsedRestSeconds,78622);
     const next=await webRaw(1,3,friday,secondDevice,study);
+    await exec(gd,'DELETE FROM usage_segments_v1 WHERE id=?',delta.id);
+    const largerDelta=await webRaw(176,4,friday,secondDevice,composite);
     await webPublish(friday,177,[fridayFact,edge,next],secondDevice);
     const over=await plan(), overflow=await fixture.readEvidence();
     assert.equal(overflow.webToleranceSeconds,181);
@@ -124,17 +127,17 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     await appPublish(previous,1,{rest:45});
     await appPublish(previous,1,{user:occasionalUser,assignment:2267});
     const prior=await fixture.readEvidence(previous,now,false,previous);
-    assert.equal(prior.webToleranceSeconds,180);
+    assert.equal(prior.webToleranceSeconds??0,0);
     assert.equal(prior.days[previous].status,'confirmed');
     assert.equal(prior.days[previous].actualRestSeconds,45);
     assert.equal((await fixture.readEvidence()).webToleranceSeconds,181);
 
-    await exec(gd,'DELETE FROM usage_segments_v1 WHERE id IN (?,?)',edge.id,next.id);
+    await exec(gd,'DELETE FROM usage_segments_v1 WHERE id IN (?,?,?)',edge.id,next.id,largerDelta.id);
     await webPublish(friday,178,[fridayFact],secondDevice);
     const late=await plan();
     assert(late.usageRevision>over.usageRevision);
     assert.equal(late.balance.weekUsedRestSeconds,78622);
-    assert.equal((await fixture.readEvidence()).webToleranceSeconds,24);
+    assert.equal((await fixture.readEvidence()).webToleranceSeconds,5);
 
     // 清单自身摘要失配不能用原段容差掩盖。
     const stored=await gd.prepare('SELECT manifest_hash FROM device_account_manifests_v2 WHERE id=?').bind(mondayId).first('manifest_hash');
@@ -165,7 +168,7 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     await plan(503);
     const recovered=await fixture.readEvidence();
     assert.equal(recovered.days[friday].status,'confirmed');
-    assert.equal(recovered.webToleranceSeconds,25,'同一条未知分类的清单外迟到事实仅按剔除计一次');
+    assert.equal(recovered.webToleranceSeconds,6,'同一条未知分类的清单外迟到事实仅按剔除计一次');
     const last=await plan();
     assert(last.usageRevision>late.usageRevision);
 
@@ -175,7 +178,7 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     await exec(gd,'INSERT INTO effective_web_decisions_v1 (profile_id,profile_version,host,decision,at_ms) VALUES(?,?,?,?,?)',
       childId,1,extra.domain,'blocked',now);
     assert.equal((await fixture.readEvidence()).days[monday].status,'unconfirmed');
-    console.log('PASS published member identity, 24/180/181 seconds, shared weekly cap and reset, strict scope and race, portal and device/cloud wire');
+    console.log('PASS published member identity, 5/180/181 seconds, shared weekly cap and reset, strict scope and race, portal and device/cloud wire');
     console.log(JSON.stringify({complete:{restByDay:expectedRest,used:first.balance.weekUsedRestSeconds,remaining:first.balance.weekRemainingSeconds},
       partial:{used:exhausted.occupancy.weekUsedSeconds,remaining:exhausted.occupancy.weekRemainingSeconds,wire:over.balance.weekRemainingSeconds}}));
   },

@@ -14,8 +14,8 @@ const formalOrigin='https://guardian-api.william-xia-cn.workers.dev';
 const browserParams={worker:"guardian-fixture",path:"/device/usage-plan-execution/v1?contract=usage-plan-execution-v1",
   credential:fixture.browserToken,...(formalDeviceEndpoint?{origin:formalOrigin}:{})};
 const {gd,rd,now,accountId,childId,machineId,localUserId,assignmentVersion,makeApplicationAccount}=fixture;
-const week='2026-12-14',today=sixDays?'2026-12-19':'2026-12-17';
-const dates=[week,'2026-12-15','2026-12-16','2026-12-17',...(sixDays?['2026-12-18',today]:[])];
+const week='2026-12-14',today=new Date(now+8*3600000).toISOString().slice(0,10);
+const dates=[week,'2026-12-15','2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20'].filter(date=>date<=today);
 const browserDevice='browser-fixture', day=86400000;
 const start=date=>Date.parse(date+'T00:00:00+08:00');
 const exec=(db,sql,...args)=>db.prepare(sql).bind(...args).run();
@@ -63,14 +63,14 @@ async function webPublish(date,revision,raw,device=browserDevice,changeRows){
   return id;
 }
 
-async function appPublish(date,revision,{rest=0,blocked=0,study=0,ordinary=rest+blocked+study,special=0,user=localUserId,assignment=assignmentVersion,publish=true}={}){
+async function appPublish(date,revision,{rest=0,blocked=0,study=0,unclassified=0,ordinary=rest+blocked+study+unclassified,special=0,user=localUserId,assignment=assignmentVersion,publish=true}={}){
   const settled=date===today?now-3600000:start(date)+day;
   const rows=[];
   const row=(category,hour,duration)=>({kind:category?'category':'total',hour,duration,category,subjectKey:null,displayName:null});
   rows.push(row(null,null,ordinary+special));
   const part=(seconds,hour)=>Math.min(3600,Math.max(0,seconds-hour*3600));
   for(let hour=0;hour<24;hour++)rows.push(row(null,hour,part(ordinary+special,hour)));
-  for(const [name,value] of Object.entries({restrictedEntertainment:rest,blocked,study,other:special})){
+  for(const [name,value] of Object.entries({restrictedEntertainment:rest,blocked,study,unclassified,other:special})){
     if(value){
       rows.push(row(name,null,value));
       for(let hour=0;part(value,hour)>0;hour++)rows.push(row(name,hour,part(value,hour)));
@@ -80,7 +80,7 @@ async function appPublish(date,revision,{rest=0,blocked=0,study=0,ordinary=rest+
     childId,generatedAtMs:settled,settledThroughMs:settled,algorithmVersion:'application-fixed-identity-seconds-v1',
     policyVersions:[1],associationVersion:null,correctionVersion:0,rawFactCount:ordinary+special?1:0,rawFactHash:'a'.repeat(64),
     complete:true,reasonCodes:[],durationUnit:'seconds',applicationUsage:{nonSpecialTotal:ordinary,
-      nonSpecialCategories:{restrictedEntertainment:rest,blocked,study},specialTotal:special,complete:true,reasonCodes:[]}},rows);
+      nonSpecialCategories:{restrictedEntertainment:rest,blocked,study,...(unclassified?{unclassified}:{})},specialTotal:special,complete:true,reasonCodes:[]}},rows);
   const id='app-'+date+'-'+revision+(assignment===assignmentVersion?'':'-'+assignment);
   await rd.batch([
     rd.prepare(`INSERT INTO runtime_application_account_manifests_v1

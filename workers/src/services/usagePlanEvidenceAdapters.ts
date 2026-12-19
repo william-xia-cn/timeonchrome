@@ -112,7 +112,7 @@ export async function adaptPublishedWebPlanFacts(scope: Scope, input: {
     const counted=fact.channel==='active' && fact.durationSeconds>0;
     const unknown=counted&&fact.targetClassificationAtTime==null;
     if(unknown&&(!account.manifestVerified||!explicitBuckets.has(fact.quotaBucketAtTime)||
-      fact.durationSeconds>WEB_PLAN_TOLERANCE_SECONDS||(change&&change.effectiveTargetClassification==null)))return null;
+      (change&&change.effectiveTargetClassification==null)))return null;
     const original=counted?unknown?null:webCategory(fact.targetClassificationAtTime):'other';
     const category=counted&&change?webCategory(change.effectiveTargetClassification):original;
     const quotaBucket=counted?webCategory(bucket):'other';

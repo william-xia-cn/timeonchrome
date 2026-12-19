@@ -56,12 +56,18 @@ export async function projectUsagePlanExecution({scope,policyVersion,storedRevis
   const occupancy=budgetOverview(current,evidence,time.today);
   const today=occupancy.days[time.today];
   const confirmed=today?.status==='confirmed';
+  // 只使用已确认整日，缺日的零散证据和超额使用量均不作推断。
+  const weekCap=amountSeconds(current.weekRest);
+  const completeDayTotal=Object.values(occupancy.days).reduce((sum,day)=>
+    day.status==='confirmed'?sum+day.restSeconds:sum,0);
+  const weekRemaining=occupancy.weekRemainingSeconds ??
+    (Number.isFinite(weekCap)&&completeDayTotal>=weekCap?0:null);
   const todayPlan=current.days.find(day=>day.date===time.today);
   const compositeCap=amountSeconds(todayPlan?.budgets.composite.standard);
   const balance={date:time.today,confirmed,
     compositeRemainingSeconds:confirmed && compositeCap!==Infinity?Math.max(0,compositeCap-today.actualCompositeSeconds):null,
     dayRemainingSeconds:confirmed?today.dailyRemainingSeconds:null,
-    weekRemainingSeconds:confirmed?occupancy.weekRemainingSeconds:null,
+    weekRemainingSeconds:confirmed?weekRemaining:null,
     usedRestSeconds:confirmed?today.restSeconds:null,
     weekUsedRestSeconds:confirmed && occupancy.status==='confirmed'?occupancy.weekUsedSeconds:null,
   };

@@ -84,11 +84,12 @@ async function readProjectedPlan(response:Response,childId:string,bindingId:stri
   if(balance.confirmed) {
     const {restSeconds,weekRestSeconds,compositeSeconds}=value.days[index];
     const {usedRestSeconds,weekUsedRestSeconds,dayRemainingSeconds,weekRemainingSeconds,compositeRemainingSeconds}=balance;
+    const provenExhausted=weekRestSeconds!==null&&weekUsedRestSeconds===null&&weekRemainingSeconds===0;
     if(!version(usedRestSeconds)||
       dayRemainingSeconds!==(restSeconds===null?null:Math.max(0,restSeconds-usedRestSeconds))||
       (compositeSeconds===null?compositeRemainingSeconds!==null:!version(compositeRemainingSeconds,0,compositeSeconds))||
       (weekUsedRestSeconds!==null&&!version(weekUsedRestSeconds,usedRestSeconds))||
-      weekRemainingSeconds!==(weekRestSeconds===null||weekUsedRestSeconds===null?null:Math.max(0,weekRestSeconds-weekUsedRestSeconds)))
+      (!provenExhausted&&weekRemainingSeconds!==(weekRestSeconds===null||weekUsedRestSeconds===null?null:Math.max(0,weekRestSeconds-weekUsedRestSeconds))))
       throw Error('plan balance mismatch');
   }
   const {digest,...signed}=value;

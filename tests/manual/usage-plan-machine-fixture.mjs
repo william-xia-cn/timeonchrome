@@ -218,7 +218,8 @@ export async function createMachinePlanFixture(options={}) {
       'CREATE TABLE machine_plan_ack_sentinel (revision INTEGER PRIMARY KEY)',
     ].map(sql=>rd.prepare(sql)));
     const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];
-    const config={timeQuota:{weekly:{restMinutes:options.weekRestMinutes??600},daily:Object.fromEntries(days.map(key=>[key,{restMinutes:options.dayRestMinutes??120,compositeMinutes:60}]))},
+    const config={timeQuota:{weekly:{restMinutes:options.weekRestMinutes??600},daily:Object.fromEntries(days.map(key=>[key,{
+      restMinutes:options.dayRestMinutes??120,compositeMinutes:options.compositeMinutes?.[key]??60}]))},
       timeWindows:{daily:Object.fromEntries(days.map(key=>[key,{studyWindows:null,compositeWindows:[{start:'08:00',end:'12:00'}],
         restWindows:[{start:'14:00',end:'20:00'}]}]))},storedSentinel:'unchanged'};
     const templates=initialTemplates(config,week);
