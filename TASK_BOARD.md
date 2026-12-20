@@ -1,5 +1,15 @@
 # TASK_BOARD
 
+## 2026-12-21｜Pierce Mac 0.1.56 → 0.1.102 保留数据升级与实机验收通过
+
+- [02:45 原交接](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7892413803) 已由 [03:03 Pierce 回执](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7892686924) 完成，任务和回复标识匹配。[固定实机报告](https://github.com/william-xia-cn/TimeWhereNative/blob/15dc78d5b5e0ba3f7f61d674af4948b19ca0952e/agents/macos/MAC-HANDOFF-2026-09-30.md#L221) 与回执的包摘要一致。已核对构建提交 `1849a79` 与报告提交 `15dc78d` 相对已验 `0d77290` 均只改交接文档。
+- **制包和升级通过。** Pierce 用原证书新签 0.1.102，ZIP SHA-256 `82a5c88a87334be35c489657aa8ebcfa0c367076a735e225ff2998e212b01421`。据原机报告，27 项签名、264 项载荷、整包验签、同发布者升级预检及一致性备份通过。02:58:46 开始保留数据安装，一次管理员授权。旧程序与恢复备份仅留原机。
+- **实机读回通过。** 五个 arm64 入口均为 `0.1.102.0`，Daemon 健康，SessionAgent 自动恢复并收到新会话观察。原配对、绑定、密钥和配置保留，策略已应用、存储就绪、记账受保护。五类原账按升级前行号上界核对原字段摘要，数据库完整性通过，同一七天统计完整且已知累计用量未减少。02:59:10 有安装后的自然心跳，用户上报成功，Native 与独立 Guardian 双通道均活跃，扩展为 1.7.77。
+- **范围已收口。** 无额外 Xcode 安装、重绑、强制同步、公开发布或执行开关变更。沿 D-116，Pierce 负责安装验证，本轮未再派发或联系 Thomas。跨重启和长期运行不在本次验收范围。
+
+- [Pierce 02:27 回执](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7892142037) 和 [固定报告](https://github.com/william-xia-cn/TimeWhereNative/blob/1849a792f154832fed5f8416c9d88d727559731d/agents/macos/MAC-HANDOFF-2026-09-30.md) 已核。1.60.1、1.59.1 每版 Portable 1,777 项全过，190 项逐名通过。原 127 项按原机 35 个失败方法展开 214 条通过，96 项同名、31 项按方法映射。Windows 的 238 条包括两代生命周期 54 条及缺依赖组 106 条，Pierce 对应为 28、108 条，其他分组数量相同。
+- PO 批准复用 Thomas 既有 XCTest 77 项和同步状态聚焦 8 项。Pierce 只有 CLT，两版 XCTest 均未运行。自 `78786ee` 至 `0d77290` 未改 Swift，三份 Swift 契约测试向量在两版间仅换行不同。无需另装 Xcode，不重复跑矩阵。
+
 ## 时间管理 · 云端多档案执行白名单
 
 - [x] 以与 `48fd93e` 同树的本地候选为基线。Guardian 的网页执行、孩子周表和机器读取改用 `USAGE_PLAN_EXECUTION_PROFILE_IDS`。名单仅用于云端管理试点范围，兼容原单值，家长控制台不增加开关。家长预览和滚周继续独立。
