@@ -8,6 +8,7 @@ export { ComputerUsageService } from './services/computerUsage';
 import { profilesRouter } from './routes/profiles';
 import { handleUsagePlan, maintainUsagePlanPreview } from './routes/usagePlan';
 import { handleUsagePlanExecution, USAGE_PLAN_DEVICE_ROUTE } from './routes/usagePlanExecution';
+import { handleUsagePlanWeek, USAGE_PLAN_WEEK_ROUTE } from './routes/usagePlanWeek';
 import { deviceRouter } from './routes/device';
 import { statsRouter } from './routes/stats';
 import { deviceAccountsV2Router } from './routes/deviceAccountsV2';
@@ -165,6 +166,7 @@ async function routeRequest(request: Request, env: Env, ctx?: ExecutionContext):
   const usagePlan = path.match(/^\/profiles\/([^/]+)\/usage-plan\/v1$/);
   if (usagePlan) return handleUsagePlan(request,env,usagePlan[1]);
   if (path===USAGE_PLAN_DEVICE_ROUTE) return handleUsagePlanExecution(request,env);
+  if (path===USAGE_PLAN_WEEK_ROUTE) return handleUsagePlanWeek(request,env);
 
   // 路由分发
   const computerUsage = path.match(/^\/profiles\/([^/]+)\/computer-usage\/v1$/);
@@ -355,7 +357,7 @@ export default {
     }
 
     // 隔离执行读写只涉及计划表。既有设备路径继续使用原审计。
-    const auditRequest = path.startsWith('/device/') && path!==USAGE_PLAN_DEVICE_ROUTE ? request.clone() : null;
+    const auditRequest = path.startsWith('/device/') && ![USAGE_PLAN_DEVICE_ROUTE,USAGE_PLAN_WEEK_ROUTE].includes(path) ? request.clone() : null;
     const auditStartedAt = Date.now();
     let response: Response;
 

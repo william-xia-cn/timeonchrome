@@ -1,0 +1,31 @@
+body { width: 364px; font-size: 13px; color:#153e39; }
+.header { padding:10px 14px; }
+#runtime-compact { margin:8px 12px; padding:0; }
+#runtime-compact .runtime-compact-main {display:flex; justify-content:space-between; align-items:center;}
+#site-request-entry { margin:8px 12px; padding:0; }
+#site-request-open-btn, #goto-plan { background:#2056cf; font:inherit; font-weight:650; border-radius:8px; padding:9px 12px; color:white; width:100%; cursor:pointer; border:none; }
+#site-request-open-btn { color:#174cae; background:#e5eeff; border:1px solid #8aaef0; }
+#site-request-open-btn:hover {background:#d4e3ff}
+#site-request-entry:has(.request-entry-status:not(:empty)) {flex-wrap:wrap}
+#site-request-entry .request-entry-status.ok {display:block;color:#086753;font-weight:600}
+#site-request-special-options {grid-template-columns:repeat(auto-fit,minmax(86px,1fr))}
+#site-request-special-options button:disabled,#site-request-submit-btn:disabled {opacity:.65;cursor:default}
+#time-summary { margin:8px 12px; font-size:13px; line-height:1.45; font-variant-numeric:tabular-nums; }
+#time-summary > div { margin-bottom:8px; border:1px solid #cce4db; background:white; border-radius:10px; padding:9px 11px; }
+#time-summary .summary-line { display:flex; align-items:center; justify-content:space-between; gap:4px; }
+#time-summary small {display:block;color:#466860;font-size:11px;}
+#time-summary progress {display:block; width:100%; height:6px; border:none; margin-top:4px; accent-color:#198470;}
+#time-summary progress::-webkit-progress-bar {background:#dfede8;border-radius:5px;}
+#time-summary progress::-webkit-progress-value {background:#198470;border-radius:5px;}
+#time-summary .study {background:#e9f2ff;color:#204d98;}
+#time-summary .mixed {background:#fff3da;color:#774905;}
+#time-summary .free {background:#ddf8ef;color:#095b50;}
+#time-summary .slot {padding:8px 11px; margin:-9px -11px 6px; border-radius:9px 9px 0 0;}
+#time-summary .slot .summary-line:first-child {font-size:14px; font-weight:700;}
+#time-summary .slot-detail {font-size:12px;margin:2px 0;}
+#time-summary .budget-hero strong {color:#006b5d;font-size:20px;}
+#time-summary .next-free, #time-balance .summary-line + .summary-line, #time-balance progress + .summary-line {margin-top:5px;}
+#time-summary .usage-trio {display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin:6px 0;}
+#time-summary .usage-trio .summary-line {display:grid;justify-content:center;gap:1px;text-align:center;padding:5px 2px;border-radius:6px;font-size:12px;}
+#classic-controls > summary:not([hidden]) {cursor:pointer;padding:4px 14px 10px;color:#365952;}
+#site-request-panel[style*="display: block"] ~ #time-summary {display:none;}

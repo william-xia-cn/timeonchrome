@@ -1,7 +1,9 @@
 // background-new.js — 完整 wiring 入口
 
 import { initSignal } from './core/signal.js';
-import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution } from './product/usage-plan-runtime.js';
+import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution, selectUsagePlanExecution } from './product/usage-plan-runtime.js';
+import { handleTimePlanMessage } from './product/time-plan-client.js';
+import { badgeReading, timeIcon } from './product/time-badge.js';
 import { initCompositePageObserver } from './infra/composite-page-observer.js';
 import { initSharedReminderContentBridge } from './product/shared-reminder-content-bridge.js';
 import { initSharedAccessPolicyV2Reader } from './infra/shared-access-policy-reader.js';
@@ -1063,6 +1065,34 @@ async function getPopupLocalSnapshot(tabHint = null) {
   return snapshot;
 }
 
+async function showTimeBadge(tab) {
+  const selection = await selectUsagePlanExecution(Date.now());
+  if (!selection || !tab?.url || !/^https?:/.test(tab.url)) return false;
+  const [config,records] = await Promise.all([getConfig(),getSiteClassificationRequestRecords({includeAll:true})]);
+  const {classification} = resolveSiteAccessClassification(config,records,{url:tab.url,
+    specialSiteTargets:getTabSpecialSiteTargets(tab.id,tab.url)});
+  const kind = !classification || classification === 'unclassified' ? 'composite' : popupClassificationCategory(classification);
+  let stats;
+  if (kind && kind !== 'rest') {
+    const {daily_usage_stats_v1:daily} = await chrome.storage.local.get('daily_usage_stats_v1');
+    const today = daily?.[selection.date];
+    if (today) stats = buildPopupSettledModeStatsFromDay(today);
+    const live = await getTimingSession();
+    if (live?.state === 'ACTIVE' && live.startTime && live.tabId === tab.id &&
+      popupClassificationCategory(live.targetClassificationAtTime ?? live.mode) === kind) {
+      const seconds = Math.floor(getCappedElapsedMs(live,Date.now())/1000);
+      stats ??= {};
+      stats[kind+'Seconds'] = (stats[kind+'Seconds'] ?? 0) + Math.max(0,seconds);
+    }
+  }
+  const reading = badgeReading(kind,stats,selection);
+  if (!reading) return false;
+  await chrome.action.setIcon({imageData:timeIcon(reading)});
+  await chrome.action.setBadgeText({text:''});
+  await chrome.action.setTitle({title:reading.title});
+  return true;
+}
+
 async function updateCurrentTabBadge() {
   if (!chrome.action?.setBadgeText) return;
 
@@ -1073,7 +1103,8 @@ async function updateCurrentTabBadge() {
       ? 'paused'
       : normalizeMode(rawSession?.[SESSION_KEY]?.currentMode || 'study');
 
-    const { domain } = await getCurrentActiveDomain();
+    const { tab, domain } = await getCurrentActiveDomain();
+    if (monitoringEnabled && domain && await showTimeBadge(tab).catch(() => false)) return;
     await chrome.action.setIcon?.({ path: modeToActionIconPath(runtimeMode) }).catch(() => {});
     const modeText = modeToBadgeText(runtimeMode);
     await chrome.action.setBadgeText({ text: modeText });
@@ -1866,6 +1897,14 @@ globalThis.debugTriggerAutoTransition = async (options = {}) => {
 };
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'TIME_PLAN_WEEK') {
+    handleTimePlanMessage(msg, sender, async () => {
+      scheduleCurrentTabBadgeUpdate();
+      const [tab] = await chrome.tabs.query({ active:true, lastFocusedWindow:true });
+      if (tab?.id) await reevaluateTabById(tab.id,{source:'usage_plan_execution_refresh'});
+    }).then(sendResponse, () => sendResponse({ok:false,code:'PLAN_WEEK_UNAVAILABLE'}));
+    return true;
+  }
   // These messages belong exclusively to native-host-client.js (or its UI
   // notification). Do not race its asynchronous response with generic routing.
   if (msg?.type === 'TIMEONCHROME_LOCAL_HEALTH_PROBE'

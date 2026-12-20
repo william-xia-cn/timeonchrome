@@ -1,0 +1,468 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { extname, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { canonicalHash } from '../../workers/src/services/usagePlanEvidence.mjs';
+
+const require = createRequire(import.meta.url);
+const dependencies = resolve(process.env.USAGE_PLAN_DEPS || 'node_modules');
+const workerDependencies = resolve(process.env.USAGE_PLAN_WORKER_DEPS || 'app-runtime-management/backend/node_modules');
+const { build } = require(resolve(workerDependencies, 'esbuild'));
+const { chromium } = require(resolve(dependencies, 'playwright'));
+const secret = 'local-parent-time-management-fixture';
+const scratch = await mkdtemp(resolve(tmpdir(), 'parent-time-management-'));
+const out = resolve(process.env.PLAN_PARENT_OUTPUT || 'output/playwright/parent-time-management');
+const sqlite = new DatabaseSync(':memory:');
+let server;
+let browser;
+
+function statement(sql, args = []) {
+  function executeBindings() {
+    const positional = [];
+    const normalized = sql.replace(/\?(\d+)/g, (_, key) => {
+      positional.push(args[Number(key) - 1]);
+      return '?';
+    });
+    return [sqlite.prepare(normalized), positional.length ? positional : args];
+  }
+  return {
+    bind: (...params) => statement(sql, params),
+    first: async column => {
+      const [prepared, values] = executeBindings();
+      const row = prepared.get(...values);
+      return column ? row?.[column] ?? null : row || null;
+    },
+    all: async () => {
+      const [prepared, values] = executeBindings();
+      return { results: prepared.all(...values) };
+    },
+    run: async () => {
+      const [prepared, values] = executeBindings();
+      return { meta: prepared.run(...values) };
+    },
+    execute() {
+      const [prepared, values] = executeBindings();
+      if (prepared.columns().length) return { results: prepared.all(...values), meta: { changes: 0 } };
+      return { results: [], meta: prepared.run(...values) };
+    },
+  };
+}
+const DB = { prepare: statement, async batch(statements) {
+  sqlite.exec('BEGIN');
+  try {
+    const result = statements.map(item => item.execute());
+    sqlite.exec('COMMIT');
+    return result;
+  } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+} };
+try {
+  const bundle = resolve(scratch, 'guardian.mjs');
+  await mkdir(out, { recursive: true });
+  await build({
+    entryPoints: ['workers/src/index.ts'], bundle: true, format: 'esm', outfile: bundle,
+    nodePaths: [dependencies, workerDependencies],
+    plugins: [{ name: 'local-guardian-worker', setup(b) {
+      b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'worker', namespace: 'local' }));
+      b.onLoad({ filter: /.*/, namespace: 'local' }, () => ({ contents: 'export class WorkerEntrypoint {}' }));
+    } }],
+  });
+  const { default: guardian } = await import(pathToFileURL(bundle));
+  sqlite.exec(await readFile('workers/schema.sql', 'utf8'));
+  sqlite.exec("ALTER TABLE profiles ADD COLUMN avatar_color TEXT NOT NULL DEFAULT '#557568'");
+  await Promise.all([]); // 所有结构由生产 schema 和所需的生产迁移提供。
+  for (const migration of ['031_profile_config_history_v1.sql', '036_usage_plan_preview_v1.sql']) {
+    sqlite.exec(await readFile('workers/migrations/' + migration, 'utf8'));
+  }
+  sqlite.exec("INSERT INTO accounts VALUES ('parent','parent@fixture.invalid','fixture',1)");
+  const tokenHead = [{ alg: 'HS256', typ: 'JWT' }, { account_id: 'parent' }]
+    .map(value => Buffer.from(JSON.stringify(value)).toString('base64url')).join('.');
+  const token = tokenHead + '.' + createHmac('sha256', secret).update(tokenHead).digest('base64url');
+  const env = { DB, JWT_SECRET: secret, USAGE_PLAN_PREVIEW_ENABLED: 'true',
+    USAGE_PLAN_BUDGET_PREVIEW_ENABLED: 'true' };
+  const logs = [];
+  const fetchWorker = async (path, method = 'GET', body, headers = {}) => {
+    const response = await guardian.fetch(new Request('https://guardian.fixture.invalid' + path, {
+      method, body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', ...headers },
+    }), env, {});
+    logs.push({ path, method, status: response.status, body });
+    if (path.includes('/usage-plan/v1') && response.status >= 500) {
+      console.error('isolated plan route failed', method, body?.operations?.map(item => item.type), await response.clone().json());
+    }
+    return response;
+  };
+  async function create(name) {
+    const result = await fetchWorker('/profiles', 'POST', { name });
+    const data = await result.json();
+    assert.equal(result.status, 200, JSON.stringify(data));
+    return data.profile.id;
+  }
+  const child = await create('隔离档案甲');
+  const second = await create('隔离档案乙');
+  const legacy = 'older-parent-fixture';
+  sqlite.prepare('INSERT INTO profiles (id,account_id,name,config,version,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+    .run(legacy, 'parent', '旧档案', '{}', 1, 1, 1);
+  env.USAGE_PLAN_PREVIEW_PROFILE_IDS = child + ',' + legacy;
+  const path = '/profiles/' + child + '/usage-plan/v1';
+  const read = async () => (await fetchWorker(path)).json();
+  const first = await read();
+  const shift = (date, days) => new Date(Date.parse(date + 'T00:00Z') + days * 86400000).toISOString().slice(0, 10);
+  env.USAGE_PLAN_EVIDENCE = { async fetch(request) {
+    const { accountId, profileId, weekStart, through } = Object.fromEntries(new URL(request.url).searchParams);
+    const days = [];
+    const effectiveRevision = 'fixture:1';
+    for (let date = weekStart; date <= through; date = shift(date, 1)) {
+      const sample = date === first.today;
+      const evidenceCutoffMs = Date.parse(date + 'T00:00:00+08:00');
+      const rows = sample ? [{ id: 'rest-fixture', category: 'rest', originalCategory: 'rest', quotaBucket: 'rest',
+        seconds: 1800, endMs: evidenceCutoffMs, duplicateWeb: false }] : [];
+      const source = { kind: 'web', source: 'isolated-web', manifestId: 'manifest-' + date,
+        revision: 1, rawHash: 'f'.repeat(64), evidenceCutoffMs, factCount: rows.length,
+        projectionHash: await canonicalHash({ effectiveRevision, rows }) };
+      const manifest = { ...source, accountId, profileId, date, effectiveRevision, rows, published: true, originalVerified: true, complete: true };
+      days.push({ date, coverageComplete: true, emptyKinds: ['application'], expected: [source], manifests: [manifest] });
+    }
+    return Response.json({ accountId, profileId, weekStart, through, effectiveRevision, days });
+  } };
+  const historicalWeek = { ...first.week, weekStart: shift(first.weekStart, -7),
+    days: first.week.days.map(day => ({ ...day, date: shift(day.date, -7) })) };
+  sqlite.prepare('INSERT INTO usage_plan_weeks_v1 (profile_id,week_start,revision,data_json,updated_at) VALUES (?,?,?,?,?)')
+    .run(child, historicalWeek.weekStart, first.revision, JSON.stringify(historicalWeek), 1);
+  const beforeConfig = JSON.parse(sqlite.prepare('SELECT config FROM profiles WHERE id=?').get(child).config);
+  const before = () => sqlite.prepare('SELECT count(*) AS count FROM usage_plan_weeks_v1').get().count;
+  const initialWeekCount = before();
+  const localPages = resolve('pages');
+  server = createServer(async (req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    const candidate = resolve(localPages, '.' + (pathname === '/' ? '/index.html' : pathname));
+    if (!candidate.startsWith(localPages + sep)) return res.writeHead(404).end();
+    try {
+      const types = { '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.svg': 'image/svg+xml' };
+      res.writeHead(200, { 'content-type': types[extname(candidate)] || 'application/octet-stream' });
+      res.end(await readFile(candidate));
+    } catch { res.end(); }
+  });
+  await new Promise((done, fail) => server.once('error', fail).listen(0, '127.0.0.1', done));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--no-proxy-server'] });
+  const context = await browser.newContext({ viewport: { width: 1380, height: 960 } });
+  await context.addInitScript(({ token, child }) => {
+    localStorage.setItem('toc_session', JSON.stringify({ token, email: 'parent@fixture.invalid' }));
+    localStorage.setItem('toc_currentProfileId', JSON.stringify(child));
+  }, { token, child });
+  let delay = false;
+  let release;
+  let intercepted;
+  await context.route('**/*', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const workerOrigin = url.hostname === 'guardian-api.william-xia-cn.workers.dev';
+    if (!workerOrigin && url.origin !== origin) return route.abort();
+    if (!workerOrigin && !url.pathname.startsWith('/profiles/')) return route.continue();
+    if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: {
+      'access-control-allow-origin': origin, 'access-control-allow-methods': 'GET,POST,PUT,OPTIONS',
+      'access-control-allow-headers': 'authorization,content-type,if-match' } });
+    const response = await fetchWorker(url.pathname + url.search, request.method(),
+      request.postData() ? JSON.parse(request.postData()) : undefined,
+      { Authorization: request.headers().authorization || '' });
+    if (delay && request.method() === 'GET' && url.pathname === path) {
+      delay = false;
+      intercepted();
+      await new Promise(resolve => { release = resolve; });
+    }
+    await route.fulfill({ status: response.status, headers: { 'content-type': 'application/json',
+      'access-control-allow-origin': origin }, body: await response.text() }).catch(error => {
+      if (!context.pages().some(page => !page.isClosed())) return;
+      throw error;
+    });
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('pageerror', error => {
+    errors.push(error.message);
+    console.error(error);
+  });
+  const clickPage = name => page.locator('.nav-item[data-page="' + name + '"]').click();
+  const status = page.locator('#time-management-status');
+  const editor = page.locator('#time-management-editor');
+  const confirm = editor.getByRole('button', { name: '确认保存' });
+  const preview = async () => {
+    await editor.getByRole('button', { name: '预览变更' }).click();
+    await confirm.waitFor();
+  };
+  const save = async () => {
+    await confirm.click();
+    await editor.waitFor({ state: 'hidden' });
+    await status.getByText(/计划已保存/).waitFor();
+  };
+  const drag = async (surface, delta) => {
+    await surface.scrollIntoViewIfNeeded();
+    const [x,y] = await surface.evaluate((target, direction) => {
+      const box = target.getBoundingClientRect();
+      for (let y = box.top + 4; y < box.bottom - 3; y += 4) {
+        for (let x = box.left + 105; x < box.right - 105; x += 10) {
+          const node = document.elementFromPoint(x,y);
+          if (target.contains(node) && !node.closest('button, input, select, summary, label, a')) return [x,y];
+        }
+      }
+      throw new Error('No draggable point: ' + target.className + ' / ' + direction);
+    }, delta);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + (delta > 0 ? -90 : 90), y + 2, { steps: 7 });
+    await page.mouse.up();
+  };
+  const openPlan = async () => {
+    await clickPage('time-management');
+    await status.getByText(/计划修订/).waitFor();
+  };
+  await page.goto(origin + '/?usagePlanPreview=1');
+  await page.locator('#current-profile-name').getByText('隔离档案甲').waitFor();
+  await openPlan();
+  assert.equal(before(), initialWeekCount, 'GET must not create or replace plan storage');
+  assert.equal(logs.filter(item => item.path.startsWith(path) && item.method !== 'GET').length, 0);
+
+  const routine = page.locator('#time-panel-routine');
+  await routine.locator('.tm-summary-label').getByText('当前例程模板', { exact: true }).click();
+  await page.screenshot({ path: resolve(out, 'routine-desktop.png'), fullPage: true });
+  await routine.getByRole('heading', { name: '实际周例程', exact: true }).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(out, 'routine-actual-desktop.png') });
+  await routine.getByText('操作', { exact: true }).click();
+  await routine.getByRole('button', { name: '复制为新模板' }).click();
+  await editor.getByLabel('模板名称').fill('课外安排');
+  await preview();
+  assert.equal((await read()).revision, first.revision);
+  await editor.getByLabel('模板名称').fill('课外例程');
+  assert.equal(await confirm.isVisible(), false, 'editing invalidates proof');
+  await preview();
+  await save();
+  const created = await read();
+  assert.equal(created.templates.library.routine.length, 2);
+  assert.equal(created.templates.library.routine[1].name, '课外例程');
+  assert.deepEqual(created.week, first.week, 'template library changes do not update active weekly snapshots');
+
+  const routineToolbar = routine.locator('.tm-toolbar');
+  await routineToolbar.getByText('课外例程', { exact: true }).waitFor();
+  await routineToolbar.getByText('未生效', { exact: true }).waitFor();
+  assert.equal(await routine.locator('.tm-summary-label').getByText('当前生效', { exact: true }).count(), 1);
+  assert.equal(await routineToolbar.getByRole('button', { name: /默认例程/ }).count(), 1);
+  await drag(routineToolbar, 1);
+  await routineToolbar.getByText('当前生效', { exact: true }).waitFor();
+  await drag(routineToolbar, 1);
+  await routineToolbar.getByText('课外例程', { exact: true }).waitFor();
+  await routine.getByText('操作', { exact: true }).click();
+  await routine.getByRole('button', { name: '应用模板' }).click();
+  const nextWeek = created.weeks[1].weekStart;
+  await editor.getByLabel('生效日期（北京时间）').fill(nextWeek);
+  await preview();
+  await save();
+  assert.equal((await read()).templates.routines.find(row => row.start === nextWeek).templateName, '课外例程');
+
+  await drag(routine.locator('.tm-period-bar'), 1);
+  await routine.getByText(nextWeek + ' 至', { exact: false }).waitFor();
+  const actualDay = routine.locator('.tm-card').last().locator('.tm-day').first();
+  await actualDay.getByRole('button', { name: /睡觉时间/ }).click();
+  await editor.getByLabel('名称', { exact: true }).fill('家长实际例程');
+  const openCategories = editor.getByRole('group', { name: '时段开放归类（始终开放学习）' });
+  await openCategories.getByLabel('复合').check();
+  await editor.getByLabel('允许孩子自主调整', { exact: true }).check();
+  const flexibleCategories = editor.getByRole('group', { name: '允许孩子调整的归类' });
+  assert.equal(await flexibleCategories.getByLabel('复合').isChecked(), true, 'first enable copies currently selected categories');
+  await openCategories.getByLabel('复合').uncheck();
+  assert.equal(await flexibleCategories.getByLabel('复合').isChecked(), true, 'subsequent opening edits leave the grant independent');
+  await flexibleCategories.getByLabel('复合').uncheck();
+  await flexibleCategories.getByLabel('休息').check();
+  await preview();
+  await save();
+  const actual = (await read()).weeks[1].days[0];
+  assert.equal(actual.routines[0].name, '家长实际例程');
+  assert.deepEqual(actual.routines[0].open, []);
+  assert.deepEqual(actual.allow.find(row => row.start === 0).open, ['rest']);
+  const editedRow = actualDay.getByRole('button', { name: /家长实际例程/ });
+  await editedRow.click();
+  await editor.getByLabel('结束时间', { exact: true }).fill('08:00');
+  await editor.getByRole('button', { name: '预览变更' }).click();
+  await editor.getByRole('alert').getByText(/与已有例程重叠/).waitFor();
+  await editor.getByRole('button', { name: '取消' }).click();
+  await editedRow.click();
+  await editor.getByLabel('结束时间', { exact: true }).fill('06:30');
+  await preview();
+  await save();
+  assert.equal((await read()).weeks[1].days[0].routines[0].end, 390);
+
+  await page.getByRole('tab', { name: '时间预算管理' }).click();
+  const budget = page.locator('#time-panel-budget');
+  await budget.getByRole('heading', { name: '预算管理-休息时间', exact: true }).waitFor();
+  assert.equal(await budget.getByText('设置休息的日预算和周预算。特别说明，当复合时间不够时会自动借用休息时间的预算。', { exact: true }).count(), 1);
+  await budget.getByText('预算模板', { exact: true }).click();
+  await page.screenshot({ path: resolve(out, 'budget-desktop.png'), fullPage: true });
+  const actualBudget = budget.locator('.tm-card').filter({ has: page.getByRole('heading', { name: '实际周预算', exact: true }) });
+  const weekBudget = actualBudget.locator('.tm-week-budget');
+  const previewWeekBudget = async value => {
+    await weekBudget.getByLabel('整周休息预算（分钟）').fill(value);
+    assert.equal(await editor.isVisible(), false, 'actual amount input stays inline');
+    await weekBudget.getByRole('button', { name: '预览保存' }).click();
+    await confirm.waitFor();
+    await editor.getByText('余额变化', { exact: true }).waitFor();
+  };
+  await previewWeekBudget('1300');
+  const current = await read();
+  const reply = await fetchWorker(path, 'POST', { expectedRevision: current.revision,
+    operations: [{ type: 'save-template', kind: 'budget', id: 'competing', name: '并发预算', template: current.budgetTemplate }] });
+  assert.equal(reply.status, 200);
+  const concurrent = await reply.json();
+  assert.equal((await fetchWorker(path, 'PUT', { expectedRevision: current.revision,
+    operations: [{ type: 'save-template', kind: 'budget', id: 'competing', name: '并发预算', template: current.budgetTemplate }],
+    proof: concurrent.proof })).status, 200);
+  await confirm.click();
+  await editor.getByRole('alert').getByText(/修订已变化/).waitFor();
+  await editor.getByRole('button', { name: '取消' }).click();
+  await budget.getByRole('button', { name: '本周' }).click();
+  await status.getByText(/计划修订/).waitFor();
+  await drag(budget.locator('.tm-period-bar'), 1);
+  await budget.getByText(nextWeek + ' 至', { exact: false }).waitFor();
+  await previewWeekBudget('1300');
+  await save();
+  assert.equal((await read()).weeks[1].weekRest, 1300);
+  await actualBudget.getByRole('button', { name: '编辑', exact: true }).first().click();
+  await editor.getByRole('heading', { name: new RegExp(nextWeek) }).waitFor();
+  await editor.getByRole('button', { name: '取消' }).click();
+  const budgetToolbar = budget.locator('.tm-toolbar');
+  await drag(budgetToolbar, 1);
+  await budgetToolbar.getByText('并发预算', { exact: true }).waitFor();
+  await budgetToolbar.getByText('未生效', { exact: true }).waitFor();
+  const templateBudget = budget.locator('.tm-card').first().locator('.tm-week-budget');
+  await templateBudget.getByLabel('整周休息预算（分钟）').fill('1430');
+  await templateBudget.getByRole('button', { name: '预览保存' }).click();
+  await confirm.waitFor();
+  await save();
+  assert.equal((await read()).templates.library.budget.find(entry => entry.id === 'competing').template.weekRest, 1430);
+  assert.equal((await read()).weeks[1].weekRest, 1300, 'inline template budget save does not replace effective plan');
+  await budget.locator('.tm-card').first().getByRole('button', { name: '编辑', exact: true }).first().click();
+  await editor.getByLabel('标准预算（分钟）').fill('195');
+  await preview();
+  await save();
+  await budgetToolbar.getByText('操作', { exact: true }).click();
+  await budgetToolbar.getByRole('button', { name: '应用模板', exact: true }).click();
+  assert.equal(await editor.getByLabel('生效日期（北京时间）').inputValue(), nextWeek);
+  await preview();
+  await editor.getByText(nextWeek + ' 日余额 · 待核 → 待核', { exact: true }).waitFor();
+  await editor.getByText(nextWeek + ' 当周余额 · 待核 → 待核', { exact: true }).waitFor();
+  await save();
+  const appliedBudget = (await read()).weeks[1];
+  assert.equal(appliedBudget.weekRest, 1430);
+  assert.equal(appliedBudget.days[0].budgets.rest.standard, 195);
+  await budget.getByRole('button', { name: '本周', exact: true }).click();
+  await budget.getByText(first.weekStart + ' 至', { exact: false }).waitFor();
+  await actualBudget.getByRole('button', { name: '编辑', exact: true }).first().click();
+  await editor.getByRole('heading', { name: new RegExp(first.today) }).waitFor();
+  await editor.getByLabel('标准预算（分钟）').fill('190');
+  await preview();
+  await editor.getByText(first.today + ' 日余额 · 150 分钟 → 160 分钟', { exact: true }).waitFor();
+  await editor.getByText(first.weekStart + ' 当周余额 · 1230 分钟 → 1230 分钟', { exact: true }).waitFor();
+  await page.screenshot({ path: resolve(out, 'budget-balances-preview.png') });
+  await editor.getByRole('button', { name: '取消' }).click();
+  assert.equal(await budget.getByText('复合时间预算', { exact: true }).count(), 1);
+  await budget.getByText('在线总额', { exact: true }).click();
+  await budget.getByLabel('周一（分钟）', { exact: true }).fill('550');
+  await budget.getByRole('button', { name: '保存在线总额' }).click();
+  await budget.getByText('配置已保存并读回核对。').waitFor();
+  const withOnline = JSON.parse(sqlite.prepare('SELECT config FROM profiles WHERE id=?').get(child).config);
+  assert.equal(withOnline.timeQuota.daily.monday.onlineMinutes, 550);
+  assert.deepEqual(withOnline.timeQuota.daily.monday.restMinutes, beforeConfig.timeQuota.daily.monday.restMinutes);
+  assert.deepEqual(withOnline.timeQuota.weekly, beforeConfig.timeQuota.weekly);
+
+  await page.getByRole('tab', { name: '其他配置' }).click();
+  const settings = page.locator('#time-panel-settings');
+  await settings.getByText('强行使用管理 · 只读', { exact: true }).waitFor().catch(async error => {
+    console.error(await settings.innerText(), logs.filter(item => item.path.endsWith('/config')));
+    throw error;
+  });
+  assert.equal(await settings.locator('#save-autonomy-btn').count(), 0);
+  await settings.getByLabel('正常进入休息前确认').uncheck();
+  await settings.getByRole('button', { name: '保存进入提醒' }).click();
+  await settings.getByText('配置已保存并读回核对。').waitFor();
+  const afterConfig = JSON.parse(sqlite.prepare('SELECT config FROM profiles WHERE id=?').get(child).config);
+  assert.equal(afterConfig.autonomyConfig.restrictedEntryConfirmationRequired, false);
+  for (const key of ['timeQuota', 'downtimeConfig', 'forcedUsePolicyV1', 'timeWindows']) {
+    assert.deepEqual(afterConfig[key], withOnline[key], key);
+  }
+  await settings.locator('#daily-rest-enabled + .toggle-track').click();
+  assert.equal(await settings.locator('#daily-rest-enabled').isChecked(), true);
+  await settings.locator('#daily-rest-first').fill('105');
+  await settings.getByRole('button', { name: '保存累计提醒' }).click();
+  await page.getByText('累计提醒已保存并核对', { exact: true }).waitFor();
+  const withReminder = JSON.parse(sqlite.prepare('SELECT config FROM profiles WHERE id=?').get(child).config);
+  assert.equal(withReminder.restConfig.firstReminderMinutes, 105);
+  assert.equal(withReminder.restConfig.weeklyFirstReminderMinutes, beforeConfig.restConfig.weeklyFirstReminderMinutes);
+  await settings.locator('#downtime-enabled + .toggle-track').click();
+  assert.equal(await settings.locator('#downtime-enabled').isChecked(), false);
+  await settings.getByRole('button', { name: '保存停用时间' }).click();
+  await page.getByText('停用时间配置已保存，网站执行需新控件支持', { exact: true }).waitFor();
+  const withDowntime = JSON.parse(sqlite.prepare('SELECT config FROM profiles WHERE id=?').get(child).config);
+  assert.deepEqual(withDowntime.downtimeConfig, { ...beforeConfig.downtimeConfig, enabled: false });
+  assert.deepEqual(withDowntime.forcedUsePolicyV1, beforeConfig.forcedUsePolicyV1);
+  await page.screenshot({ path: resolve(out, 'settings-desktop.png'), fullPage: true });
+  await settings.getByRole('heading', { name: '强行使用管理 · 只读', exact: true }).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(out, 'settings-forced-desktop.png') });
+  await clickPage('rules');
+  await page.locator('#usage-plan-preview-entry').waitFor();
+  assert.equal(await page.locator('#page-rules').locator('#daily-rest-settings').count(), 1);
+  assert.equal(await page.locator('#page-rules').locator('#downtime-fields').count(), 1);
+
+  await page.setViewportSize({ width: 390, height: 850 });
+  await openPlan();
+  await page.getByRole('tab', { name: '时间例程管理' }).click();
+  await routine.getByRole('button', { name: '上一周' }).click();
+  await routine.getByText(historicalWeek.weekStart + ' 至', { exact: false }).waitFor();
+  const historical = routine.locator('.tm-card').last();
+  assert.equal(await historical.getByText('历史只读', { exact: true }).count(), 7);
+  assert.equal(await historical.locator('.tm-day button').count(), 0);
+  await page.getByRole('tab', { name: '时间预算管理' }).click();
+  assert.equal(await budget.locator('.tm-week-budget').count(), 1, 'only the template is editable while viewing history');
+  await page.getByRole('tab', { name: '时间例程管理' }).click();
+  await routine.getByRole('button', { name: '本周' }).click();
+  await routine.getByText(first.weekStart + ' 至', { exact: false }).waitFor();
+  await page.screenshot({ path: resolve(out, 'routine-mobile.png'), fullPage: true });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'only week calendar scrolls');
+  const observed = new Promise(resolve => { intercepted = resolve; });
+  delay = true;
+  await routine.getByRole('button', { name: '本周' }).click();
+  await observed;
+  await page.locator('#profile-selector-btn').click();
+  await page.locator('.profile-option[data-id="' + second + '"]').click();
+  await status.getByText('当前档案的时间计划暂未开放。').waitFor();
+  const stale = page.waitForResponse(response => response.url().includes(path));
+  release();
+  await stale;
+  assert.equal(await routine.getByText('家长实际例程', { exact: false }).count(), 0);
+  await page.locator('#profile-selector-btn').click();
+  await page.locator('.profile-option[data-id="' + legacy + '"]').click();
+  await status.getByText(/计划修订 0/).waitFor();
+  assert.equal(sqlite.prepare('SELECT count(*) n FROM usage_plan_weeks_v1 WHERE profile_id=?').get(legacy).n, 0);
+  if (!(await routine.locator('.tm-toolbar').isVisible())) {
+    await routine.locator('.tm-summary-label').click();
+  }
+  await routine.getByText('操作', { exact: true }).click();
+  await routine.getByRole('button', { name: '复制为新模板' }).click();
+  await editor.getByLabel('模板名称').fill('首个旧档案模板');
+  await preview();
+  await editor.getByText(/首次保存会同时初始化本周和下周的基线周表/).waitFor();
+  assert.equal(sqlite.prepare('SELECT count(*) n FROM usage_plan_weeks_v1 WHERE profile_id=?').get(legacy).n, 0);
+  await page.screenshot({ path: resolve(out, 'routine-initialization-mobile.png') });
+  await save();
+  assert.equal(sqlite.prepare('SELECT count(*) n FROM usage_plan_weeks_v1 WHERE profile_id=?').get(legacy).n, 2);
+  assert.deepEqual(errors, []);
+  console.log('PASS actual Guardian / real Chrome: read, save/apply library, preserved effective plan, day permission, stale proof, budget, isolated config, legacy access, mobile, profile swap');
+} finally {
+  await browser?.close();
+  if (server) await new Promise(done => server.close(done));
+  sqlite.close();
+  await rm(scratch, { recursive: true, force: true });
+}

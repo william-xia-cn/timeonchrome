@@ -1,5 +1,19 @@
 # TimeOnChrome — 技术设计文档
 
+## 时间管理正式界面与整周调整（2026-12-20）
+
+仅周表读数经现有内部授权向 Runtime 申请 X-Usage-Plan-Display=1，带回已确认应用非特殊小时分类合计。Guardian 用同版网页成员按北京时间拆小时，并将校验通过的展示数据单独返回。明细不可核对时只保留能确认的日合计。展示字段不参与执行指纹与扣费。
+
+本轮以 49e30aa 为基线。管理层调整计划，执行层仍消费 usage-plan-execution-v1。仅在已授权的档案与设备范围开放。保留访问管理、统计、旧终端和原有执行开关。打开页面不写入计划，读失败不借用其他档案数据。已保存、设备已采用及当前停用分开呈现。
+
+- 家长在访问管理下方并列进入时间管理，三个页签为时间例程管理、时间预算管理和其他配置。按天或周一安排生效，模板库独立于已生效快照。复用 /profiles/:id/usage-plan/v1 的 GET、POST 预览、PUT 校验保存及周表。模板库保存采用 save-template，字段 kind（routine 或 budget）、id、name、template。templates.library 为 {routine:[{id,name,template}],budget:[…]}，老档案缺库时从当前版本起步。应用沿用 routine-template、budget-template，允许携带 templateId、templateName，按生效日期记录来源。实际日期的例程替换采用 actual-routines，提交 date、routines、allow、maxAdded，保护已发生部分及当天授权。开放归类与初始复制的调整授权独立。停用、提醒、在线总额沿用原配置保存规则，不双写。强行使用只读。新默认只适用于新建档案。
+- 孩子在控件「我的时间」第一项查看今日概览及周表。复用设备身份与目标档案门禁，新增 /device/usage-plan-week/v1?contract=usage-plan-execution-v1，可选 weekStart。GET 返回 {cursor,today,minute,weekStart,week,days,defaultRoutine,occupancy,balance}，weekStart 是所选周一，week 为实际周，days 按周一到周日含原日字段及 allow、maxAdded、templateRoutines、defaultRoutine、usedRestSeconds（未知为 null）。balance 对应本周执行读数。历史只读。POST 预览、PUT 应用请求 {expected:cursor,weekStart,operations,proof?}。操作为 {kind:'move',date,start,end,target} 或 {kind:'budget',date,standard,link,pinned}。时刻和目标预算为分钟，pinned 是跳过联动的日期数组。POST 返回结果周及 proof。PUT 重验绑定、日期、计划与用量修订、摘要和最终安排后原子保存，旧版冲突拒绝，不局部落库。保存后本机请求重新采用，其他设备按原同步规则。
+- 仅本周剩余日期和下周整周可改。实际休息与含借用的预算消费分列。当天预算消费不超过 180 秒可调，超过则仅该日预算只读，待核允许起草，提交须有依据。固定仅跳过联动，联动仅及同周后续可调日期，尊重上下限和已用量。移动当日获授权的开放休息时间块，默认 30 分钟，不足时缩短，目标按授权开放。原位置恢复默认，重移草稿还原原样，重移已应用块恢复对应模板。历史、锁定与跨日禁止移动。按最终安排校验每日总量。
+- 使用分析保留原入口。周表按小时分列网页和应用的实际复合、休息，学习仅展示电脑用量日合计。无可靠分类时展示缺证，不估算。图标按学习、复合累计向上及可支配休息余额向下展示，Popup 展示当前与下次自由时间、调整入口和按范围申请用于学习。无数据不补零，已证明耗尽可单列零余额，不倒推累计。
+- 验证使用隔离数据、真实 Worker 路由、Windows Chrome unpacked、桌面和窄屏目视，覆盖两周调整、并发、撤回、旧档案兼容。复用已有计量与终端证据，不调整历史账、原始计时、日终分配和提醒策略，不执行线上操作。
+
+**兼容与一致性。** 整周草稿一次至多 48 步，固定日期随联动操作提交。Guardian 在同一 D1 批次内校验档案、绑定和周表修订再保存。Runtime 应用证据来自独立数据库，提交前重读比对，两个库之间没有跨库事务。执行读取沿用原契约。原设备单项 POST 只接受授权内、以整分钟表示的休息预算修改，复用相同的消费校验。旧插入、取消、复合预算等写法返回 PLAN_WEEK_ADJUSTMENT_REQUIRED，防止绕过整周移动与权限限制。仅管理界面打开或模板入库不会打开终端执行。
+
 ## 时间管理默认模板（2026-12-20）
 
 只用于新建档案及本地家长、孩子原型的初始值。已有档案仍按原配置及已保存的模板、实际周表读取，旧档案缺少周表时沿用原初始化规则。跳过自定义配置、导入和历史数据，不改计时、统计和执行门禁。

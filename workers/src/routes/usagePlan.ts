@@ -1,12 +1,13 @@
 import { json, verifyAccountToken, type Env } from '../db/middleware';
 import { migrateLegacyTimeWindows } from './profiles';
 import { initialTemplates, clock, addDays, monday, generatedWeek, legacyComparison, applies, PlanError, requirePlan, same } from '../services/usagePlanCalendar.mjs';
-import { assessBudgets, materialize, planOperation } from '../services/usagePlan.mjs';
+import { assessBudgets, dayRules, materialize, planOperation, templateLibrary } from '../services/usagePlan.mjs';
 import { budgetOverview, canonicalHash, normalizeUsageEvidence, unavailable } from '../services/usagePlanEvidence.mjs';
 import { applyBudgetDayEnd, decideBudgetRequest } from '../services/usagePlanLifecycle.mjs';
 
 import { readPublishedUsagePlanEvidence, type PublishedEvidenceEnv } from '../services/usagePlanPublishedEvidence';
 import { usagePlanPreviewProfiles, type UsagePlanTargetEnv } from '../services/usagePlanTarget';
+import { displayUsageForWeek } from '../services/usagePlanDisplay.mjs';
 
 export type PlanEnv = PublishedEvidenceEnv & UsagePlanTargetEnv & {
   USAGE_PLAN_PREVIEW_ENABLED?: string;
@@ -16,15 +17,17 @@ export type PlanEnv = PublishedEvidenceEnv & UsagePlanTargetEnv & {
 const BUDGET_COMMANDS = ['day-end','decide-next-week-request'];
 
 export async function readPlanEvidence(env: PlanEnv, accountId: string, profileId: string, weekStart: string, today: string, now: number,
-  source:'available'|'published'='available',forExecution=false,limits?:{signal:AbortSignal;deadline:number}) {
+  source:'available'|'published'='available',forExecution=false,limits?:{signal:AbortSignal;deadline:number},includeDisplay=false) {
   const injected=source==='available'?env.USAGE_PLAN_EVIDENCE:undefined;
   if ((!injected && env.USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED!=='true') || weekStart>today) return unavailable();
   const through=[addDays(weekStart,6),today].sort()[0];
   const scope={accountId,profileId,weekStart,through};
   try {
     if(!injected){
-      const input=await readPublishedUsagePlanEvidence(env,scope,now,forExecution,limits);
-      return {...await normalizeUsageEvidence(input,scope,now,true),executionSequence:input.executionSequence};
+      const input=await readPublishedUsagePlanEvidence(env,scope,now,forExecution,limits,includeDisplay);
+      const verified=await normalizeUsageEvidence(input,scope,now,true);
+      return {...verified,executionSequence:input.executionSequence,writeGuard:input.writeGuard,
+        ...(includeDisplay?{displayUsage:displayUsageForWeek(input,verified)}:{})};
     }
     const url=new URL('https://usage-plan-evidence.internal/v1/confirmed');
     for (const [key,value] of Object.entries(scope)) url.searchParams.set(key,value);
@@ -34,7 +37,7 @@ export async function readPlanEvidence(env: PlanEnv, accountId: string, profileI
     const verified=await normalizeUsageEvidence(input,scope,now);
     const executionSequence=typeof input?.executionSequence==='number' &&
       Number.isSafeInteger(input.executionSequence) && input.executionSequence>=0 ? input.executionSequence : null;
-    return {...verified,executionSequence};
+    return {...verified,executionSequence,...(includeDisplay?{displayUsage:displayUsageForWeek(input,verified)}:{})};
   } catch {
     return unavailable();
   }
@@ -122,11 +125,13 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
         evidence[key]=await readPlanEvidence(env,accountId,profileId,key,time.today,now);
       }));
     }
-    const snapshot = (state: typeof initial, rev: number, persisted: boolean) => ({
+    const snapshot = (state: typeof initial, rev: number, persisted: boolean) => {
+      const decorate=(week: typeof initial.weeks[string])=>({...week,days:week.days.map(day=>({...day,...dayRules(state.templates,day)}))});
+      return ({
       revision:rev, today:time.today, minute:time.minute, weekStart:time.week, selectedWeek:weekKey,
-      week:state.weeks[weekKey], weeks:[time.week,nextWeek].map(key => state.weeks[key]),
+      week:decorate(state.weeks[weekKey]), weeks:[time.week,nextWeek].map(key => decorate(state.weeks[key])),
       persisted, previewOnly:true,
-      templates:state.templates,
+      templates:{...state.templates,library:templateLibrary(state.templates,time)},
       routineTemplate:applies(state.templates.routines,time.today),
       budgetTemplate:applies(state.templates.budgets,time.week),
       legacy:state.weeks[weekKey] ? legacyComparison(state.weeks[weekKey],config) : null,
@@ -134,7 +139,8 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
       occupancyByWeek:budgetPreview?Object.fromEntries([...new Set([time.week,nextWeek,weekKey])].map(key=>
         [key,budgetOverview(state.weeks[key],evidence[key],time.today,request.method==='GET')])):undefined,
       budgetPreview,
-    });
+      });
+    };
     if (request.method === 'GET') {
       return reply(snapshot(initial,revision,Boolean(storedWeeks[weekKey])));
     }

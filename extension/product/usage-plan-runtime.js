@@ -46,6 +46,7 @@ export async function flushUsagePlanNativeRefresh() {
   }
 }
 
+export { scope as readTimePlanScope };
 async function scope() {
   const cloud = await readSharedAccessPolicyCloudScope();
   if (!cloud?.ok || !isUsagePlanEndpoint(cloud.apiBase)) return null;

@@ -1185,6 +1185,9 @@
         <div class="nav-item" data-page="rules">
           <span class="nav-icon"><img src="assets/icons/rules.svg" alt=""></span><span>访问管理</span>
         </div>
+        <button class="nav-item time-management-nav" type="button" data-page="time-management">
+          <span class="nav-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-9 2v3l3 1"/></svg></span><span>时间管理</span>
+        </button>
         <div class="nav-item" data-page="sites">
           <span class="nav-icon"><img src="assets/icons/request.svg" alt=""></span><span>网站管理 <span id="review-badge" style="display:none;background:#ef4444;color:#fff;border-radius:10px;font-size:10px;padding:1px 5px;margin-left:4px;"></span></span>
         </div>
@@ -1233,6 +1236,19 @@
     <!-- 主内容 -->
     <div class="main-content">
 
+      <section class="page time-management" id="page-time-management" aria-labelledby="time-management-heading">
+        <h2 id="time-management-heading">时间管理</h2>
+        <div class="tabs" role="tablist" aria-label="时间管理">
+          <button type="button" class="tab-btn" id="time-tab-routine" role="tab" aria-controls="time-panel-routine" aria-selected="true">时间例程管理</button>
+          <button type="button" class="tab-btn" id="time-tab-budget" role="tab" aria-controls="time-panel-budget" aria-selected="false" tabindex="-1">时间预算管理</button>
+          <button type="button" class="tab-btn" id="time-tab-settings" role="tab" aria-controls="time-panel-settings" aria-selected="false" tabindex="-1">其他配置</button>
+        </div>
+        <p id="time-management-status" role="status"></p>
+        <section id="time-panel-routine" role="tabpanel" aria-labelledby="time-tab-routine"></section>
+        <section id="time-panel-budget" role="tabpanel" aria-labelledby="time-tab-budget" hidden></section>
+        <section id="time-panel-settings" role="tabpanel" aria-labelledby="time-tab-settings" hidden></section>
+        <dialog id="time-management-editor" aria-labelledby="time-editor-title"></dialog>
+      </section>
       <!-- 访问管理 -->
       <div class="page" id="page-rules">
         <div class="page-header">
@@ -2162,6 +2178,8 @@
 <script src="runtime-management-loader.js"></script>
 <link rel="stylesheet" href="usage-plan-preview.css">
 <script defer src="usage-plan-preview.js"></script>
+<link rel="stylesheet" href="time-management.css">
+<script defer src="time-management.js"></script>
 <script src="access-config-domains.js"></script>
 <script type="module" src="downtime-config.js"></script>
 <script>
@@ -2172,6 +2190,7 @@ let accountToken = null;
 let accountSessionGeneration = 0;
 let accountRefreshInFlight = null;
 let currentProfileId = null;
+let profileSelectionGeneration = 0;
 let runtimeManagementController = null;
 let runtimeManagementEpoch = 0;
 function disposeRuntimeManagement() {
@@ -2407,6 +2426,7 @@ function clearAccountSession(message = '') {
   accountRefreshInFlight = null;
   accountToken = null; saveLocal('session', null);
   currentProfileId = null; profiles = [];
+  window.resetTimeManagement?.();
   showScreen('login');
   document.getElementById('login-password').value = '';
   const error = document.getElementById('login-error');
@@ -2541,7 +2561,8 @@ function renderProfileOptions() {
 
 async function selectProfile(id) {
   const generation = accountSessionGeneration;
-  const isCurrent = () => generation === accountSessionGeneration && currentProfileId === id;
+  const selection = ++profileSelectionGeneration;
+  const isCurrent = () => generation === accountSessionGeneration && currentProfileId === id && selection === profileSelectionGeneration;
   disposeRuntimeManagement();
   cloudStatsRequestVersion++;
   cloudComputerReader.invalidate();
@@ -2550,6 +2571,7 @@ async function selectProfile(id) {
   document.getElementById('cloud-usage-table').innerHTML='';
   for(const chart of ['cloud-usage-week-chart','cloud-usage-main-chart','cloud-usage-legend'])document.getElementById(chart)?.replaceChildren();
   currentProfileId = id;
+  window.resetTimeManagement?.();
   cloudUsageState.detail = null;
   window.resetCompositeReviews?.();
   remoteConfigVersion = null;
@@ -2753,6 +2775,8 @@ function setupNav() {
 }
 
 function renderPage(name) {
+  if (name === 'time-management') { disposeRuntimeManagement(); void window.renderTimeManagement?.(); return; }
+  window.leaveTimeManagement?.();
   if(name==='apps'||name==='devices'){void renderRuntimeManagement(name);return;}
   disposeRuntimeManagement();
   if (!remoteConfig) return;
@@ -6441,6 +6465,10 @@ function renderDowntimePage() {
 async function saveDowntimeConfig() {
   if (!currentProfileId || !remoteConfig || downtimeSaving) return;
   const profileId = currentProfileId;
+  const selection = profileSelectionGeneration;
+  const session = accountSessionGeneration;
+  const stillSelected = () => currentProfileId === profileId && profileSelectionGeneration === selection &&
+    accountSessionGeneration === session;
   const helper = window.TimeOnChromeDowntime;
   if (downtimeRenderedProfile !== profileId) {
     document.getElementById('downtime-config-error').textContent = '当前档案配置尚未加载，请稍后重试。'; return;
@@ -6471,19 +6499,19 @@ async function saveDowntimeConfig() {
     const normalized = helper.normalize(policy);
     const write = await saveProfileConfig({ downtimeConfig: normalized }, 'downtime_config_save');
     saved = true;
-    if (currentProfileId !== profileId) return;
+    if (!stillSelected()) return;
     const version = Number(write.version);
     if (remoteConfigVersion !== version) { error.textContent = '保存已完成，但页面版本已变化，请重新载入确认。'; return; }
     remoteConfig = { ...remoteConfig, downtimeConfig: normalized }; downtimeDraft = null;
     const result = await api(`/profiles/${profileId}/config`);
-    if (currentProfileId !== profileId || remoteConfigVersion !== version || Number(result.version) !== version) {
-      if (currentProfileId === profileId) error.textContent = '保存已完成，但云端版本已变化，请重新载入确认。'; return;
+    if (!stillSelected() || remoteConfigVersion !== version || Number(result.version) !== version) {
+      if (stillSelected()) error.textContent = '保存已完成，但云端版本已变化，请重新载入确认。'; return;
     }
     applyProfileConfigResponse(result);
-    if (cloudRulesManagementActiveTab === 'downtime') renderDowntimePage();
+    if (cloudRulesManagementActiveTab === 'downtime' || document.getElementById('time-panel-settings').contains(error)) renderDowntimePage();
     toast(closingIncompleteDraft ? '停用时间已关闭；未完成的时段修改未保存。' : '停用时间配置已保存，网站执行需新控件支持');
   } catch (failure) {
-    if (currentProfileId === profileId) error.textContent = saved ? '保存已成功，但最新配置回读失败，请重新载入确认。' : failure.message || '保存失败';
+    if (stillSelected()) error.textContent = saved ? '保存已成功，但最新配置回读失败，请重新载入确认。' : failure.message || '保存失败';
   } finally {
     downtimeSaving = false;
     if (downtimeRenderedProfile === currentProfileId) updateDowntimeInputs();
@@ -6507,6 +6535,10 @@ async function saveDailyReminder() {
   const button = document.getElementById('save-daily-rest');
   if (button.disabled || !currentProfileId || !remoteConfig) return;
   const child = currentProfileId;
+  const selection = profileSelectionGeneration;
+  const session = accountSessionGeneration;
+  const stillSelected = () => currentProfileId === child && profileSelectionGeneration === selection &&
+    accountSessionGeneration === session;
   const enabled = document.getElementById('daily-rest-enabled').checked;
   const patch = {dailyReminderEnabled:enabled};
   if (enabled) {
@@ -6523,9 +6555,9 @@ async function saveDailyReminder() {
   try {
     const response = await saveProfileConfig({restConfig:patch},'daily_rest_reminder_save');
     saved = true;
-    if (child !== currentProfileId || remoteConfigVersion !== Number(response.version)) return;
+    if (!stillSelected() || remoteConfigVersion !== Number(response.version)) return;
     const result = await api('/profiles/' + child + '/config');
-    if (child !== currentProfileId || remoteConfigVersion !== Number(response.version)) return;
+    if (!stillSelected() || remoteConfigVersion !== Number(response.version)) return;
     if (Number(result.version) !== remoteConfigVersion ||
         Object.entries(patch).some(([key,value])=>result.data?.restConfig?.[key] !== value)) {
       throw new Error('读回内容与本次保存不一致，请刷新核对');
@@ -6534,7 +6566,7 @@ async function saveDailyReminder() {
     renderDailyReminder();
     toast('累计提醒已保存并核对');
   } catch (error) {
-    if (child === currentProfileId) toast((saved ? '已提交，核对失败。' : '保存失败。') + error.message,false);
+    if (stillSelected()) toast((saved ? '已提交，核对失败。' : '保存失败。') + error.message,false);
   } finally {
     button.disabled = false;
   }
@@ -10560,7 +10592,7 @@ async function api(path, method='GET', body=null, conditionalHeaders=null) {
     error.status = r.status;
     const code=data.code||data.error?.code;
     error.code = typeof code==='string'&&/^[A-Z][A-Z0-9_]{1,95}$/.test(code)?code:null;
-    if (localPlan) error.planDetails = data;
+    if (/^\/profiles\/[^/]+\/usage-plan\/v1(?:\?|$)/.test(path)) error.planDetails = data;
     error.currentVersion = data.currentVersion;
     error.updatedAt = data.updated_at;
     throw error;
@@ -10588,6 +10620,8 @@ async function saveProfileConfig(data, sourceAction) {
   }
   const profileId = currentProfileId;
   const expectedVersion = remoteConfigVersion;
+  const selection = profileSelectionGeneration;
+  const isCurrent = () => selection === profileSelectionGeneration && profileId === currentProfileId && remoteConfigVersion === expectedVersion;
   try {
     const result = await api(`/profiles/${profileId}/config`, 'PUT', {
       data,
@@ -10596,15 +10630,15 @@ async function saveProfileConfig(data, sourceAction) {
       ...(sourceAction==='site_access_save' && Array.isArray(data.customStudyList) && pendingSiteResets.get(remoteConfig)?.size
         ? {explicitSiteResets:[...pendingSiteResets.get(remoteConfig)]}:{}),
     });
-    if (profileId === currentProfileId && remoteConfigVersion === expectedVersion && Number.isInteger(Number(result?.version))) {
+    if (isCurrent() && Number.isInteger(Number(result?.version))) {
       remoteConfigVersion = Number(result.version);
     }
     return result;
   } catch (error) {
     if (error?.status === 409 && error?.code === 'PROFILE_CONFIG_VERSION_CONFLICT') {
-      if (profileId === currentProfileId && remoteConfigVersion === expectedVersion) {
+      if (isCurrent()) {
         const latest = await api(`/profiles/${profileId}/config`);
-        if (profileId !== currentProfileId || remoteConfigVersion !== expectedVersion) {
+        if (!isCurrent()) {
           throw new Error('配置页面已切换或版本已更新，请重新预览后保存。');
         }
         applyProfileConfigResponse(latest);

@@ -436,7 +436,7 @@ export async function readSharedAccessPolicyCloudScope() {
     : { ok: false, errorCode: 'shared_access_inactive' };
 }
 
-async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, reportHttpStatus = false } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null) {
+async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, reportHttpStatus = false } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null, weekMethod = null) {
   const statistics = path === '/device/source-statistics';
   let httpStatus = null;
   const failure = (errorCode, stage) => ({ ok: false, errorCode,
@@ -451,7 +451,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, repo
   try {
     if (signal?.aborted) return failure('shared_access_cancelled', 'cancelled');
     const response = await fetch(`${apiBase}${path}`, {
-      method: body === undefined ? 'GET' : 'POST',
+      method: weekMethod ?? (body === undefined ? 'GET' : 'POST'),
       headers: { ...(bindingAttemptId ? { 'X-TimeOnChrome-Request-Id': bindingAttemptId } : {}),
         Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal,
@@ -478,7 +478,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, repo
           : bindingAttemptId ? 'shared_access_timeout' : 'shared_access_unavailable', signal?.aborted ? 'cancelled' : 'timeout');
         if (done) break;
         bytes += value.byteLength;
-        if (bytes > 64 * 1024) {
+        if (bytes > (weekMethod ? 1024 : 64) * 1024) {
           cancelReader();
           return failure('shared_access_invalid_policy', 'size');
         }
@@ -507,6 +507,20 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, repo
     clearTimeout(timeout);
     signal?.removeEventListener('abort', abort);
   }
+}
+
+export async function requestTimePlanWeek(options, method, weekStart, body) {
+  if (!isUsagePlanEndpoint(options.apiBase) || !['GET','POST','PUT'].includes(method)) {
+    return {ok:false,errorCode:'PLAN_EXECUTION_DISABLED'};
+  }
+  const query = new URLSearchParams({contract:'usage-plan-execution-v1'});
+  if (weekStart) query.set('weekStart', weekStart);
+  const codes = new Set(['PLAN_EXECUTION_DISABLED','PLAN_SCOPE_UNAVAILABLE','PLAN_PREVIEW_CHANGED',
+    'PLAN_SCOPE_CHANGED','PLAN_REVISION_CHANGED','PLAN_NOT_READY','WEEK_NOT_STORED','PLAN_NOT_SAVABLE',
+    'BUDGET_NOT_AUTHORIZED','ROUTINE_MOVE_NOT_AUTHORIZED','INVALID_ROUTINE_MOVE','ROUTINE_MOVE_SOURCE_INVALID',
+    'INVALID_WEEK_START','PLAN_WEEK_UNAVAILABLE','PLAN_EVIDENCE_UNAVAILABLE','BUDGET_CONSUMED']);
+  return readCapturedSharedDeviceJson(options, '/device/usage-plan-week/v1?' + query,
+    method === 'GET' ? undefined : body, codes, null, method);
 }
 
 // Dedicated derived protocol: never calls original ledger or aggregate upload ACKs.

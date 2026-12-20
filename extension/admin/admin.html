@@ -164,6 +164,7 @@
     }
     .toc-ui-icon.small { width: 16px; height: 16px; vertical-align: -3px; }
     .nav-icon { width: 20px; text-align: center; display: inline-flex; align-items: center; justify-content: center; }
+    #page-time iframe { display: block; width: 100%; min-height: 220px; border: 0; border-radius: 12px; }
 
     .sidebar-footer {
       margin-top: auto;
@@ -1972,7 +1973,10 @@
       </div>
     </div>
 
-    <div class="nav-item active" data-page="stats">
+    <div class="nav-item active" data-page="time">
+      <span class="nav-icon"><img src="../icons/ui/dashboard.svg" alt=""></span> 我的时间
+    </div>
+    <div class="nav-item" data-page="stats">
       <span class="nav-icon"><img src="../icons/ui/stats.svg" alt=""></span> 使用分析
     </div>
     <div class="nav-item" data-page="rules">
@@ -1995,6 +1999,7 @@
   </div>
 
   <div class="content">
+    <div class="page active" id="page-time"></div>
     <!-- 访问管理（只读） -->
     <div class="page" id="page-rules">
       <div class="page-header">
@@ -2134,7 +2139,7 @@
     </div>
 
     <!-- 使用分析 -->
-    <div class="page active" id="page-stats">
+    <div class="page" id="page-stats">
       <div class="usage-analysis-shell">
         <div class="usage-analysis-topbar">
           <div class="usage-analysis-title">
