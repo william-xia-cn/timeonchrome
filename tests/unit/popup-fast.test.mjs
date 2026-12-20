@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
+const client=readFileSync(new URL('../../extension/product/time-plan-client.js',import.meta.url),'utf8');
+let calls=0;
+const now=Date.now(),date=new Date(now+28800000).toISOString().slice(0,10);
+const scope={identity:'a',bindingId:'b',childId:'c',policyVersion:1};
+const balance={date,confirmed:true,dayRemainingSeconds:7200,weekRemainingSeconds:4260,usedRestSeconds:0,weekUsedRestSeconds:0};
+const status={status:'adopted',balance,revision:4,usageRevision:9,weekStart:'2026-12-14'};
+const value={today:date,minute:4,weekStart:'2026-12-14',executionRevision:4,balance,days:Array(7).fill({}),
+  cursor:{...scope,today:date,weekStart:'2026-12-14',usageRevision:5}};
+const selection={balance,date,minute:151,plan:{restSeconds:7200,weekRestSeconds:4260}};
+let clock=now,change=false;
+let onChange;
+const env={URL,Date:class extends Date{static now(){return clock;}},chrome:{runtime:{id:'ext'},storage:{onChanged:{addListener(fn){onChange=fn;}}}},
+  readTimePlanScope:async()=>({...scope}),
+  readPopupPlanSnapshot:async()=>{if(change)onChange({cloud_profile_id:{}},'local');
+    return status.status==='adopted'?{...status,selection}:null;},
+  requestTimePlanWeek:async()=>{calls++;return {ok:true,value};}};
+const get=vm.runInNewContext(client.replace(/^import .*$/gm,'').replace(/^export /gm,'')+'\nhandleTimePlanMessage',env);
+const read=(localOnly=true,path='popup/popup.html')=>get({method:localOnly?'POPUP_PREVIEW':'GET'},{id:'ext',url:'chrome-extension://ext/'+path});
+assert.equal((await read()).budget.balance.weekRemainingSeconds,4260);
+assert.equal((await read(true,'time-management/index.html')).ok,false);
+assert.equal(calls,0);
+assert((await read(false)).ok);
+assert.equal((await read()).value.minute,151);
+status.usageRevision++;
+const stale=await read();
+assert(stale.budget && stale.schedule && !stale.value);
+status.usageRevision--;
+scope.identity='b';
+assert((await read()).budget);
+scope.identity='a';
+onChange({cloud_device_token:{}},'local');
+assert((await read()).budget);
+await read(false);
+clock+=31000;
+assert((await read()).schedule && !(await read()).value);
+status.status='inactive';
+assert(!(await read()).ok);
+status.status='adopted';
+balance.confirmed=false;
+const unknown=await read();
+assert(unknown.schedule && !unknown.budget && !unknown.value);
+balance.confirmed=true;
+selection.date='2000-01-01';
+assert(!(await read()).ok);
+selection.date=date;
+change=true;
+assert(!(await read()).ok);
+assert.equal(calls,2);
+console.log('PASS 本机只读、短时命中、修订变化、过期、撤回、未确认、跨日、换档与读取次数');

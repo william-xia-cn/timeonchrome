@@ -1,5 +1,11 @@
 # TASK_BOARD
 
+## 2026-12-21｜驻留图标和 Popup 受管发布
+
+- [x] **1.7.78 受管更新**（2026-12-21，北京时间）。已部署到 timeonchrome-update 生产环境 `acdacb31`，前版 `7819d3ea`。以受管 1.7.77 为基线，仅引入已验 1.7.77.3 的 10 个展示相关文件和正式版本号。206 个发布文件核对通过，CRX3 验签、固定 ID、权限、更新地址一致。生产 [更新源](https://timeonchrome-update.pages.dev/timeonchrome/update.xml) 已指向 1.7.78，XML、SHA256SUMS、新包及 37 个历史包均返回 200，40 项哈希一致。新包 SHA-256 为 `372aa1ac2387d4a64f4e9a222e6bff9e06555bd4397fc6a27b62f916c9ab1a35`。终端自然更新待观察。未更改日常 unpacked、绑定、配置、账本、后端或家长控制台，未提交 CWS。
+- 复用 1.7.77.3 的 16 项专项、110 个模块静态链接和隔离 Chromium 目视核对。图标覆盖四种状态、四类页面及五种尺寸，Popup 四态在 392px 无横向溢出。仓库源码只移入本次发布增量，保留主线已有的确认与配额读取逻辑。
+- 本地归档以 `54934ad` 为基础。将 `background.js` 和 `popup/popup.js` 的本次差异回套受管 1.7.77 后，10 个展示文件内容均与 1.7.78 一致（忽略换行格式），清单仅改版本字段。仓库路径下 17 项专项通过，含周表与执行快照配对，109 个模块静态链接通过。
+
 ## 2026-12-21｜Pierce Mac 0.1.56 → 0.1.102 保留数据升级与实机验收通过
 
 - [02:45 原交接](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7892413803) 已由 [03:03 Pierce 回执](https://github.com/william-xia-cn/TimeWhereNative/issues/12#issuecomment-7892686924) 完成，任务和回复标识匹配。[固定实机报告](https://github.com/william-xia-cn/TimeWhereNative/blob/15dc78d5b5e0ba3f7f61d674af4948b19ca0952e/agents/macos/MAC-HANDOFF-2026-09-30.md#L221) 与回执的包摘要一致。已核对构建提交 `1849a79` 与报告提交 `15dc78d` 相对已验 `0d77290` 均只改交接文档。

@@ -11,6 +11,11 @@ const REVOKED = new Set(['PLAN_EXECUTION_DISABLED', 'PLAN_CONTRACT_UNSUPPORTED',
 let active = null;
 let inFlight = null;
 let pendingNative = null;
+let onPlanSelectionChanged = () => {};
+
+export function setUsagePlanSelectionListener(listener) {
+  onPlanSelectionChanged = listener;
+}
 
 export function usagePlanDiagnosticDate(now = Date.now()) {
   return new Date(now + 28_800_000).toISOString().slice(0, 10);
@@ -130,7 +135,11 @@ export function refreshUsagePlanExecution(hint) {
     return Promise.resolve('invalid_hint');
   }
   if (inFlight) return inFlight;
-  inFlight = refresh().catch(() => 'unavailable').finally(() => { inFlight = null; });
+  const previous = active?.usable ? active.cursor : null;
+  inFlight = refresh().catch(() => 'unavailable').then(status => {
+    if ((active?.usable ? active.cursor : null) !== previous) onPlanSelectionChanged();
+    return status;
+  }).finally(() => { inFlight = null; });
   return inFlight;
 }
 
@@ -154,4 +163,19 @@ export async function selectUsagePlanExecution(nowMs) {
   const session = active;
   const current = await scope().catch(() => null);
   return session === active && same(session.scope, current) ? session.runtime.select(nowMs, current) : null;
+}
+
+// Popup only. Select from the same confirmed observation before and after the binding recheck.
+export async function readPopupPlanSnapshot(expected) {
+  const session = active, observation = session?.observedCloud;
+  if (!session?.usable || observation?.status !== 'adopted' || !same(session.scope, expected)) return null;
+  const current = await scope().catch(() => null);
+  if (active !== session || !session.usable || observation !== session.observedCloud ||
+      observation.cursor !== session.cursor || !same(session.scope, current)) return null;
+  const now = Date.now(), date = usagePlanDiagnosticDate(now);
+  const {revision, usageRevision, weekStart, balance} = session.cursor;
+  if (balance.date !== date || weekStart !== getBeijingWeekPeriod(date).weekStart) return null;
+  const selection = session.runtime.select(now, current);
+  if (!selection || selection.fallback || selection.date !== date) return null;
+  return {revision, usageRevision, weekStart, selection};
 }

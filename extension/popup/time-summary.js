@@ -52,12 +52,10 @@ function meter(parent,name,used,limit) {
     progress.setAttribute('aria-label',name);
   }
 }
-function render(data,slots) {
-  const {today,minute,occupancy,usage,week}=data;
-  const day=data.days.find(day=>day.date===today);
-  const actual=usage?.[today], spent=occupancy.days[today];
+function renderSlots({minute},slots) {
   const {current,next,free}=slots;
   const box=byId('time-slots');
+  box.className='';
   box.replaceChildren();
   const name=row=>row.source==='child'?'自主安排':row.name;
   const when=row=>(row.offset===0?'':row.offset===1?'明天 ':row.date.slice(5)+' ')+range(row);
@@ -74,40 +72,111 @@ function render(data,slots) {
   } else node(box,'p','当前例程待确认');
   const soon=line(box,'下次自由时间',free?when(free):'暂无可确认的安排','next-free');
   if(free)node(soon.firstChild,'small',duration(free.start+free.offset*1440-minute)+'后开始');
-  const budget=byId('time-balance');
-  const remaining=availableBudget(data);
-  budget.replaceChildren();
-  line(budget,'今天还可支配的休息预算',fmt(remaining),'budget-hero');
-  if(remaining!=null && occupancy.weekRemainingSeconds===remaining && spent.dailyRemainingSeconds>remaining)
-    node(budget,'small','受本周休息预算限制');
-  meter(budget,'今日已消费',spent.restSeconds,day.budgets.rest.standard);
-  meter(budget,'本周已消费',occupancy.weekUsedSeconds,week.weekRest);
+}
+
+function render(data,slots) {
+  const {today,occupancy,usage,week}=data;
+  const day=data.days.find(day=>day.date===today);
+  const actual=usage?.[today], spent=occupancy.days[today];
+  renderSlots(data,slots);
+  renderBudget(availableBudget(data),spent.dailyRemainingSeconds,occupancy.weekRemainingSeconds,
+    spent.restSeconds,day.budgets.rest.standard,occupancy.weekUsedSeconds,week.weekRest);
+  renderActual({...spent,computerStudySeconds:actual?.computerStudySeconds});
+}
+
+function renderActual(actual) {
   const totals=byId('time-actual');
+  totals.className='';
   totals.replaceChildren();
   node(totals,'b','今日电脑使用');
   const trio=node(totals,'div',null,'usage-trio');
-  line(trio,'学习',fmt(actual?.computerStudySeconds),'study');
-  line(trio,'复合',fmt(spent.actualCompositeSeconds),'mixed');
-  line(trio,'休息',fmt(spent.actualRestSeconds),'free');
-  line(totals,'复合借用休息预算',fmt(spent.borrowedSeconds));
+  line(trio,'学习',fmt(actual.computerStudySeconds),'study');
+  line(trio,'复合',fmt(actual.actualCompositeSeconds),'mixed');
+  line(trio,'休息',fmt(actual.actualRestSeconds),'free');
+  line(totals,'复合借用休息预算',fmt(actual.borrowedSeconds));
+  if(actual.syncedAtMs!=null) {
+    const time=new Date(actual.syncedAtMs+28800000).toISOString().slice(11,19);
+    node(totals,'small','上次同步 '+time+'（北京时间） · 正在更新…');
+  }
+}
+
+function renderBudget(remaining,daily,weekly,dayUsed,dayLimit,weekUsed,weekLimit) {
+  const budget=byId('time-balance');
+  budget.className='';
+  budget.replaceChildren();
+  line(budget,'今天还可支配的休息预算',fmt(remaining),'budget-hero');
+  if(remaining!=null && weekly===remaining && daily>remaining)
+    node(budget,'small','受本周休息预算限制');
+  meter(budget,'今日已消费',dayUsed,dayLimit);
+  meter(budget,'本周已消费',weekUsed,weekLimit);
+}
+
+function pendingSection(id,title) {
+  const box=byId(id);
+  box.replaceChildren();
+  box.className='pending';
+  node(box,'b',title);
+  node(box,'span','正在同步…');
+}
+
+function showPreview(result) {
+  if(!result?.ok)return;
+  if(result.value) {
+    render(result.value,readSlots(result.value));
+  } else {
+    const {date,day,week,balance}=result.budget||{};
+    if(result.schedule)renderSlots(result.schedule,readSlots(result.schedule));
+    else pendingSection('time-slots','当前例程');
+    if(balance?.confirmed && balance.date===date){
+      const daily=day===null?Infinity:balance.dayRemainingSeconds;
+      const weekly=week===null?Infinity:balance.weekRemainingSeconds;
+      const remaining=daily===0||weekly===0?0:daily==null||weekly==null?null:Math.min(daily,weekly);
+      const minutes=seconds=>seconds===null?null:seconds/60;
+      renderBudget(remaining,daily,weekly,balance.usedRestSeconds,minutes(day),balance.weekUsedRestSeconds,minutes(week));
+    }else pendingSection('time-balance','今天还可支配的休息预算');
+    if(result.actual)renderActual(result.actual);
+    else pendingSection('time-actual','今日电脑使用');
+  }
+  byId('time-summary-loading').textContent='本机已确认 · 正在同步最新计划和用量…';
   byId('time-summary').hidden=false;
+}
+
+function showSummary() {
   const classic=byId('classic-controls');
   classic.open=false;
   classic.querySelector('summary').hidden=false;
+  classic.hidden=false;
+  byId('time-summary-loading').hidden=true;
+  byId('time-summary').hidden=false;
+}
+
+function showClassic() {
+  const classic=byId('classic-controls');
+  byId('time-summary-loading').hidden=true;
+  byId('time-summary').hidden=true;
+  classic.open=true;
+  classic.hidden=false;
 }
 
 async function load() {
   const read=weekStart=>chrome.runtime.sendMessage({type:'TIME_PLAN_WEEK',method:'GET',weekStart});
-  const response=await read();
-  if(!response?.ok)return;
+  let pending=true;
+  chrome.runtime.sendMessage({type:'TIME_PLAN_WEEK',method:'POPUP_PREVIEW'})
+    .then(result=>{if(pending)showPreview(result);}).catch(()=>{});
+  let response;
+  try { response=await read(); } finally { pending=false; }
+  if(!response?.ok){showClassic();return;}
   const data=response.value;
   const slots=readSlots(data);
   render(data,slots);
+  showSummary();
   if(!slots.free) {
-    const start=new Date(Date.parse(data.weekStart+'T00:00:00Z')+7*86400000).toISOString().slice(0,10);
-    const next=await read(start);
-    if(next?.ok && ['childId','bindingId','policyVersion','revision','today'].every(k=>next.value.cursor[k]===data.cursor[k]))
-      render(data,readSlots(data,next.value.days));
+    try {
+      const start=new Date(Date.parse(data.weekStart+'T00:00:00Z')+7*86400000).toISOString().slice(0,10);
+      const next=await read(start);
+      if(next?.ok && ['childId','bindingId','policyVersion','revision','today'].every(k=>next.value.cursor[k]===data.cursor[k]))
+        renderSlots(data,readSlots(data,next.value.days));
+    } catch { /* The current-week summary is already visible. */ }
   }
 }
 if(typeof document!=='undefined'){
@@ -116,5 +185,5 @@ if(typeof document!=='undefined'){
     if(area==='local' && ['cloud_profile_id','cloud_device_id','cloud_device_token','cloud_profile_config_version','cloud_monitoring_enabled']
       .some(key=>Object.hasOwn(changes,key)))window.close();
   });
-  load().catch(()=>{ /* 计划未开放时保留原有本地入口。 */ });
+  load().catch(showClassic);
 }

@@ -1,9 +1,9 @@
 // background-new.js — 完整 wiring 入口
 
 import { initSignal } from './core/signal.js';
-import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution, selectUsagePlanExecution } from './product/usage-plan-runtime.js';
+import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution, readTimePlanScope, readPopupPlanSnapshot, setUsagePlanSelectionListener } from './product/usage-plan-runtime.js';
 import { handleTimePlanMessage } from './product/time-plan-client.js';
-import { badgeReading, timeIcon } from './product/time-badge.js';
+import { badgeReading, paintRestBadge } from './product/time-badge.js';
 import { initCompositePageObserver } from './infra/composite-page-observer.js';
 import { initSharedReminderContentBridge } from './product/shared-reminder-content-bridge.js';
 import { initSharedAccessPolicyV2Reader } from './infra/shared-access-policy-reader.js';
@@ -34,7 +34,7 @@ import { handleMessage, configureForcedUsePromptRequester } from './message-rout
 import { initFocusLedger, getFocusLedger, resetFocusLedger, exportCalibrationReport } from './debug/focus-ledger.js';
 import { getEvents, clearEvents } from './core/event-log.js';
 import { createTimingAuditId, emitTrace, getTrace, clearTrace } from './core/timing-trace.js';
-import { computeAllDomains } from './core/aggregate.js';
+import { restStatus, unknownRest } from './product/rest-status.js';
 import { logClientEventBestEffort, logFallbackEventBestEffort } from './infra/client-logs.js';
 import { resolveManagedTargetAttribution } from './core/managed-targets.js';
 import { normalizeRuntimeSiteAccessConfig } from './core/site-access-config-normalizer.js';
@@ -714,16 +714,6 @@ initSignal((rawEvent) => {
 
 // ── Action badge: current active tab's today duration ─────────────────────────
 
-function formatBadgeDuration(seconds) {
-  const secs = Math.max(0, Math.floor(seconds || 0));
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  if (h > 0) return `${h}h${m}m${s}s`;
-  if (m > 0) return `${m}m${s}s`;
-  return `${s}s`;
-}
-
 function normalizeMode(mode) {
   if (mode === 'whitelist') return 'study';
   if (mode === 'blacklist') return 'rest';
@@ -735,41 +725,6 @@ function normalizeDomainForFastStatus(domain) {
   if (typeof domain !== 'string') return null;
   const value = domain.trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/g, '');
   return value || null;
-}
-
-function modeToActionIconPath(mode) {
-  const normalized = mode === 'composite' || mode === 'rest' || mode === 'study'
-    ? mode
-    : 'locked';
-  return {
-    16: `icons/action-${normalized}16.png`,
-    32: `icons/action-${normalized}32.png`,
-    48: `icons/action-${normalized}48.png`,
-  };
-}
-
-function modeToBadgeText(mode) {
-  if (mode === 'paused') return '停';
-  if (mode === 'locked') return '锁';
-  if (mode === 'composite') return '综';
-  if (mode === 'rest') return '休';
-  return '学';
-}
-
-function modeToBadgeColor(mode) {
-  if (mode === 'paused') return '#e2e8f0';
-  if (mode === 'locked') return '#fecaca';
-  if (mode === 'composite') return '#d8d2ff';
-  if (mode === 'rest') return '#fde7b3';
-  return '#b8f3df';
-}
-
-function modeToLabel(mode) {
-  if (mode === 'paused') return '暂停';
-  if (mode === 'locked') return '锁定';
-  if (mode === 'composite') return '复合';
-  if (mode === 'rest') return '休息';
-  return '学习';
 }
 
 function normalizeActiveTabHint(tabHint = null) {
@@ -961,7 +916,7 @@ function buildPopupCloudStatus(storage = {}, activation = null, syncSnapshot = n
     managedPolicy,
   };
 }
-async function getPopupLocalSnapshot(tabHint = null) {
+async function getPopupLocalSnapshot(tabHint = null, siteOnly = false) {
   const startedAt = Date.now();
   const timings = {};
   const mark = (key, from) => { timings[key] = Date.now() - from; };
@@ -983,7 +938,7 @@ async function getPopupLocalSnapshot(tabHint = null) {
   const storagePromise = chrome.storage.local.get([
     CONFIG_KEY,
     SESSION_KEY,
-    'daily_usage_stats_v1',
+    ...(siteOnly ? [] : ['daily_usage_stats_v1']),
     SITE_CLASSIFICATION_REQUESTS_KEY,
     'cloud_profile_name',
     'cloud_device_token',
@@ -1026,13 +981,19 @@ async function getPopupLocalSnapshot(tabHint = null) {
     specialSiteTargets,
     currentManagedTarget: currentTarget?.fallback ? null : currentTarget,
     config: popupConfig,
-    stats: buildPopupSettledModeStatsFromDay(todayStats),
+    ...(!siteOnly && { stats: buildPopupSettledModeStatsFromDay(todayStats) }),
     cloudStatus: buildPopupCloudStatus(storage || {}, activation),
     privacyConsent,
     activation,
     childName: storage?.cloud_profile_name || null,
     timings,
   };
+  // The current site and application controls need no usage aggregation or network calls.
+  if (siteOnly) {
+
+    snapshot.timings.totalMs = Date.now() - startedAt;
+    return snapshot;
+  }
   if (getQuotaAccountingVersion(popupConfig) === 2) {
     const usage = await getQuotaUsageForConfig(popupConfig, getDateKey());
     snapshot.quotaReadModel = usage?.quotaReadModel || null;
@@ -1065,10 +1026,22 @@ async function getPopupLocalSnapshot(tabHint = null) {
   return snapshot;
 }
 
-async function showTimeBadge(tab) {
-  const selection = await selectUsagePlanExecution(Date.now());
-  if (!selection || !tab?.url || !/^https?:/.test(tab.url)) return false;
-  const [config,records] = await Promise.all([getConfig(),getSiteClassificationRequestRecords({includeAll:true})]);
+async function readRestDisplay() {
+  if (!isMonitoringEnabled()) return {status:unknownRest};
+  const [scope, data] = await Promise.all([
+    readTimePlanScope(),
+    chrome.storage.local.get([CONFIG_KEY, SESSION_KEY, SITE_CLASSIFICATION_REQUESTS_KEY]),
+  ]);
+  const snapshot = scope && await readPopupPlanSnapshot(scope);
+  if (!snapshot || !isMonitoringEnabled()) return {status:unknownRest};
+  const selection = snapshot.selection;
+  return {status:restStatus(selection, data[CONFIG_KEY], data[SESSION_KEY]), selection, data};
+}
+
+async function readTabBadge(tab, {selection, data}) {
+  if (!selection || !data?.[CONFIG_KEY] || !/^https?:/.test(tab?.url || '')) return null;
+  const config = normalizeRuntimeSiteAccessConfig({...DEFAULT_CONFIG, ...data[CONFIG_KEY]}, {fallbackConfig:DEFAULT_CONFIG}).config;
+  const records = Array.isArray(data[SITE_CLASSIFICATION_REQUESTS_KEY]) ? data[SITE_CLASSIFICATION_REQUESTS_KEY] : [];
   const {classification} = resolveSiteAccessClassification(config,records,{url:tab.url,
     specialSiteTargets:getTabSpecialSiteTargets(tab.id,tab.url)});
   const kind = !classification || classification === 'unclassified' ? 'composite' : popupClassificationCategory(classification);
@@ -1085,53 +1058,17 @@ async function showTimeBadge(tab) {
       stats[kind+'Seconds'] = (stats[kind+'Seconds'] ?? 0) + Math.max(0,seconds);
     }
   }
-  const reading = badgeReading(kind,stats,selection);
-  if (!reading) return false;
-  await chrome.action.setIcon({imageData:timeIcon(reading)});
-  await chrome.action.setBadgeText({text:''});
-  await chrome.action.setTitle({title:reading.title});
-  return true;
+  return badgeReading(kind,stats,selection);
 }
 
 async function updateCurrentTabBadge() {
   if (!chrome.action?.setBadgeText) return;
-
-  try {
-    const monitoringEnabled = isMonitoringEnabled();
-    const rawSession = await chrome.storage.local.get(SESSION_KEY);
-    const runtimeMode = !monitoringEnabled
-      ? 'paused'
-      : normalizeMode(rawSession?.[SESSION_KEY]?.currentMode || 'study');
-
-    const { tab, domain } = await getCurrentActiveDomain();
-    if (monitoringEnabled && domain && await showTimeBadge(tab).catch(() => false)) return;
-    await chrome.action.setIcon?.({ path: modeToActionIconPath(runtimeMode) }).catch(() => {});
-    const modeText = modeToBadgeText(runtimeMode);
-    await chrome.action.setBadgeText({ text: modeText });
-    await chrome.action.setBadgeBackgroundColor({ color: modeToBadgeColor(runtimeMode) });
-
-    if (!domain) {
-      await chrome.action.setTitle({ title: `TimeOnChrome\n模式 ${modeToLabel(runtimeMode)}` });
-      return;
-    }
-
-    const events = await getEvents();
-    const stats = computeAllDomains(events, getDateKey());
-    const session = await getTimingSession();
-    let seconds = stats[domain] || 0;
-
-    if (session?.state === 'ACTIVE' && session.domain === domain && session.startTime) {
-      seconds += Math.max(0, Math.floor(getCappedElapsedMs(session, Date.now()) / 1000));
-    }
-
-    const text = formatBadgeDuration(seconds);
-    await chrome.action.setTitle({
-      title: `TimeOnChrome\n模式 ${modeToLabel(runtimeMode)}\n${domain}\n今日 ${text}`,
-    });
-  } catch (err) {
-    await chrome.action.setBadgeText({ text: '' }).catch(() => {});
-    await chrome.action.setTitle({ title: 'TimeOnChrome' }).catch(() => {});
-  }
+  const [display, active] = await Promise.all([
+    readRestDisplay().catch(() => ({status:unknownRest})),
+    getCurrentActiveDomain().catch(() => null),
+  ]);
+  const reading = await readTabBadge(active?.tab, display).catch(() => null);
+  await paintRestBadge(reading, display.status);
 }
 
 function scheduleCurrentTabBadgeUpdate() {
@@ -1140,6 +1077,7 @@ function scheduleCurrentTabBadgeUpdate() {
     .catch(() => {});
 }
 
+setUsagePlanSelectionListener(scheduleCurrentTabBadgeUpdate);
 const badgeTimer = setInterval(scheduleCurrentTabBadgeUpdate, 1000);
 badgeTimer?.unref?.();
 
@@ -1897,6 +1835,11 @@ globalThis.debugTriggerAutoTransition = async (options = {}) => {
 };
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'GET_POPUP_REST_STATUS') {
+    if (sender.id !== chrome.runtime.id || sender.url?.split(/[?#]/)[0] !== chrome.runtime.getURL('popup/popup.html')) return false;
+    readRestDisplay().then(({status}) => sendResponse(status), () => sendResponse(unknownRest));
+    return true;
+  }
   if (msg?.type === 'TIME_PLAN_WEEK') {
     handleTimePlanMessage(msg, sender, async () => {
       scheduleCurrentTabBadgeUpdate();
@@ -2102,7 +2045,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'GET_POPUP_LOCAL_SNAPSHOT') {
     (async () => {
       try {
-        sendResponse(await getPopupLocalSnapshot(msg?.activeTabHint || msg?.activeTab || null));
+        sendResponse(await getPopupLocalSnapshot(msg?.activeTabHint || msg?.activeTab || null, msg.siteOnly === true));
       } catch (err) {
         const storage = await chrome.storage.local.get([
           'cloud_device_token',
