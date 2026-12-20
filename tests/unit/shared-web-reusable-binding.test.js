@@ -15,7 +15,8 @@ async function run() {
   const isolatedBinding = bindingSource.replace(/^import[\s\S]*?;\r?\n/gm, '');
   const { createReusableSharedWebBinding, createApplicationIdentityBinding } = await import('data:text/javascript;base64,' + Buffer.from(
     'const {validateSharedWebReusableProofV2,canonicalSharedWebSync}=globalThis.__bindingContract;\n'
-    + 'const {SHARED_WEB_IDENTITY_ERRORS}=globalThis.__bindingNativeCore;\n' + isolatedBinding).toString('base64'));
+    + 'const {PROOF_CLOCK_DIAGNOSTIC_LIMIT_MS,SHARED_WEB_IDENTITY_ERRORS,sharedWebProofTimeFailure}=globalThis.__bindingNativeCore;\n'
+    + isolatedBinding).toString('base64'));
   const diagnosticsSource = fs.readFileSync(path.join(root, 'extension/infra/shared-sync-diagnostics.js'), 'utf8');
   assert.match(diagnosticsSource, /import \{ readCurrentApplicationIdentityConfirmation \} from '\.\/shared-web-reusable-binding\.js'/);
   const key = await crypto.subtle.importKey('jwk', vectors.publicJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
@@ -68,22 +69,58 @@ async function run() {
   scope.claims.assignmentVersion++;
   assert.equal((await bind()).errorCode, 'WEB_SOURCE_SCOPE_MISMATCH');
   scope.claims.assignmentVersion--;
-  for(const [issueAt, expireAt, reason, deltaMs] of [
-    [clock+863, clock+300000, 'issued_in_future', 863],
-    [clock-10000, clock-7, 'expired', 7],
-  ]){
+  const captureScope = () => nativeCore.captureSharedWebNativeReceipt('getSharedWebSourceScope',
+    { sharedWebSourceScope: scope }, {}, clock);
+  for (const skew of [0, 588, 5000]) {
     binding.invalidate();
-    proof.claims.issuedAtMs=issueAt;
-    proof.claims.expiresAtMs=expireAt;
-    const attempts=[];
-    const nativeCalls=calls.filter(c=>c.method==='bindSharedWebSourceV2').length;
-    assert.deepEqual(await binding.bind(context, connection, c=>c===connection, null,
-      { id: 'test', generation: 1, trace: (stage,payload)=>attempts.push([stage,payload]) }), {
-      ok:false, errorCode:'WEB_SOURCE_PROOF_EXPIRED',
-    });
-    assert.deepEqual(attempts.at(-1),['proof_clock',{reason,deltaMs,step:'cloud_binding'}]);
-    assert.equal(calls.filter(c=>c.method==='bindSharedWebSourceV2').length,nativeCalls);
+    for (const value of [scope, proof]) {
+      value.claims.issuedAtMs = clock + skew;
+      value.claims.expiresAtMs = value.claims.issuedAtMs + 300_000;
+    }
+    assert.deepEqual(captureScope(), scope, `scope transport accepts ${skew}ms`);
+    assert.equal((await bind()).ok, true, `same-profile binding accepts ${skew}ms for both proofs`);
+    assert.deepEqual(binding.readProof(context), proof, `proof read accepts cached ${skew}ms`);
+    const exchangesBeforeRebind = exchangeCount;
+    connection = {};
+    offline = true;
+    assert.equal((await bind()).ok, true, `cached ${skew}ms proof can rebind to a new connection point`);
+    assert.equal(exchangeCount, exchangesBeforeRebind, 'usable cached proof does not call the cloud');
+    offline = false;
   }
+  clock--;
+  assert.equal(binding.readProof(context), null, 'clock rollback can make the cached proof too far ahead');
+  scope.claims.issuedAtMs = clock;
+  scope.claims.expiresAtMs = clock + 300_000;
+  const exchangesBeforeRollback = exchangeCount;
+  assert.equal((await bind()).errorCode, 'WEB_SOURCE_PROOF_EXPIRED');
+  assert.equal(exchangeCount, exchangesBeforeRollback + 1, 'a cached proof 5001ms ahead must be reissued');
+  clock++;
+
+  for (const [issuedAtMs, expiresAtMs, reason, deltaMs] of [
+    [clock + 5001, clock + 300_000, 'issued_in_future', 5001],
+    [clock - 10000, clock, 'expired', 0],
+    [clock - 10000, clock - 7, 'expired', 7],
+  ]) {
+    for (const [value, step] of [[scope, 'native_scope'], [proof, 'cloud_binding']]) {
+      binding.invalidate();
+      Object.assign(value.claims, { issuedAtMs, expiresAtMs });
+      const attempts = [];
+      const exchangesBefore = exchangeCount;
+      const nativeCalls = calls.filter(c => c.method === 'bindSharedWebSourceV2').length;
+      if (value === scope) assert.throws(captureScope, /WEB_SOURCE_PROOF_EXPIRED/);
+      assert.deepEqual(await binding.bind(context, connection, c => c === connection, null,
+        { id: 'test', generation: 1, trace: (stage, payload) => attempts.push([stage, payload]) }), {
+        ok: false, errorCode: 'WEB_SOURCE_PROOF_EXPIRED',
+      });
+      assert.deepEqual(attempts.at(-1), ['proof_clock', { reason, deltaMs, step }]);
+      assert.equal(exchangeCount, exchangesBefore + (value === scope ? 0 : 1));
+      assert.equal(calls.filter(c => c.method === 'bindSharedWebSourceV2').length, nativeCalls);
+      Object.assign(value.claims, { issuedAtMs: clock, expiresAtMs: clock + 300_000 });
+    }
+  }
+  scope.claims.expiresAtMs++;
+  assert.throws(captureScope, /INVALID_WEB_SOURCE_BINDING/, 'the five-minute maximum lifetime still applies');
+  scope.claims.expiresAtMs--;
   const earlierClock=clock;
   clock=1_000_000;
   scope.claims.issuedAtMs=clock;
@@ -180,6 +217,6 @@ async function run() {
     assert.equal((await cloud.requestCloudSharedWebSourceBindingV2({}, { data: 'a'.repeat(1801) })).errorCode, 'INVALID_WEB_SOURCE_SCOPE');
     assert.equal(requests.length, count);
   } finally { global.fetch = savedFetch; }
-  console.log('[Shared Web Reusable Binding] passed: fixed signatures, scope, expiry, reconnect, revocation and direct HTTP proof');
+  console.log('[Shared Web Reusable Binding] passed: fixed signatures, scope, 5s skew, expiry, reconnect, revocation and direct HTTP proof');
 }
 run().catch(e => { console.error(e); process.exit(1); });
