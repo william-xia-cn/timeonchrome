@@ -96,7 +96,23 @@ async function readBasis(db:D1Database,scope:ReadScope) {
     basis:await sha256Hex(JSON.stringify([accountId,childId,fromDate,toDate,state,heads,stages,activityDates]))};
 }
 
-export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now:number,signal?:AbortSignal) {
+// 只传分类合计。无法从小时统计中独立排除特殊应用或重叠时，不分摊日值。
+export function applicationDisplayHours(rows:ReadonlyArray<{kind:string;hour:number|null;category:string|null;duration:number}>,
+  daily:Record<string,number>) {
+  const hours=Array.from({length:24},(_,hour)=>({hour,compositeSeconds:0,restSeconds:0}));
+  const sums:Record<string,number>={};
+  for(const row of rows){
+    const key=row.category;
+    if(row.kind!=='category'||row.hour===null||!key||!['composite','unclassified','restrictedEntertainment','blocked'].includes(key))continue;
+    if(!hours[row.hour]||!Number.isSafeInteger(row.duration)||row.duration<0)return null;
+    sums[key]=(sums[key]??0)+row.duration;
+    hours[row.hour][key==='composite'||key==='unclassified'?'compositeSeconds':'restSeconds']+=row.duration;
+  }
+  if(['composite','unclassified','restrictedEntertainment','blocked'].some(k=>(sums[k]??0)!==(daily[k]??0)))return null;
+  return hours.filter(row=>row.compositeSeconds||row.restSeconds);
+}
+
+export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now:number,signal?:AbortSignal,display=false) {
   signal?.throwIfAborted();
   const initial=await readBasis(db,scope);
   if(scope.basis!==undefined) {
@@ -138,7 +154,8 @@ export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now
           return weeklyPublishers.has(key)?row.seen<start||row.seen>=start+DAY:Math.max(row.seen,row.starts)<startWeek-SILENCE_MS;
         })){
           const {complete,reasonCodes,references,applicationUsage}=value;
-          snapshot={complete,reasonCodes,references,applicationUsage};
+          snapshot={complete,reasonCodes,references,applicationUsage,
+            ...(display?{displayHours:applicationDisplayHours(value.rows,applicationUsage.nonSpecialCategories)}:{})};
         }
       }
     }

@@ -1,0 +1,64 @@
+#today-overview {
+  display:grid;
+  grid-template-columns:1.25fr 1fr 1fr;
+  gap:12px 22px;
+  margin:16px 0 10px;
+  padding:15px 20px 10px;
+  color:#173f35;
+  background:#f5faf7;
+  border:1px solid var(--line);
+  border-radius:14px;
+  font-variant-numeric:tabular-nums;
+}
+#today-overview h2,#today-overview h3,#today-overview p,#today-overview dl,#today-overview dd {margin:0}
+#today-overview h2 {font-size:15px}
+#today-overview h2 small {margin-left:5px;color:#42625a;font-size:12px;font-weight:500}
+.today-hero p {font-size:13px}
+.today-hero strong {display:block;color:#096e60;font-size:32px;line-height:1.1}
+#today-overview dd small,.today-hero strong small {font-size:12px;font-weight:500}
+.today-reason {color:#42625a}
+.today-budget {align-self:center;border-left:1px solid var(--line);padding-left:18px}
+#today-overview h3 {font-size:14px;margin-bottom:5px}
+#today-overview dl {display:flex;flex-wrap:wrap;gap:4px 14px}
+#today-overview dt {font-size:12px;color:#42625a}
+#today-overview dd {font-size:15px;font-weight:650;white-space:nowrap}
+#today-overview .today-use {grid-column:1/-1;border-top:1px solid var(--line);padding-top:8px;gap:6px 20px}
+.today-use > div {display:flex;align-items:baseline;gap:5px}
+@media(max-width:790px) {
+  #today-overview {grid-template-columns:1fr 1fr;gap:8px 14px;padding:12px}
+  .today-hero {grid-column:1/-1}
+  .today-hero strong {display:inline;font-size:25px}
+  .today-hero p {margin-top:4px}
+  .today-budget:nth-child(2) {border-left:0;padding-left:0}
+  .today-budget {padding-left:10px}
+}
+@media(max-width:375px) {
+  #today-overview dl {gap:4px 8px}
+  .today-use > div {flex-wrap:wrap}
+}
+
+.today-budget dd {color:#173f35}
+.today-budget dl > div:last-child dd {color:#096e60;font-size:19px}
+.today-progress {
+  display:block;
+  appearance:none;
+  width:100%;
+  height:4px;
+  margin-top:7px;
+  border:none;
+  border-radius:10px;
+  overflow:hidden;
+  background:#deebe4;
+}
+.today-progress::-webkit-progress-bar {background:#deebe4}
+.today-progress::-webkit-progress-value {background:#2b8a75;border-radius:10px}
+.today-progress::-moz-progress-bar {background:#2b8a75;border-radius:10px}
+.today-use > div:nth-child(-n+3)::before {content:"";width:7px;height:7px;align-self:center;border-radius:50%}
+.today-use > div:nth-child(1)::before {background:#427bc4}
+.today-use > div:nth-child(2)::before {background:#c58b16}
+.today-use > div:nth-child(3)::before {background:#288f79}
+.today-use > div:nth-child(4) {border-left:1px solid var(--line);padding-left:12px}
+@media(max-width:525px) {
+  #today-overview .today-use {column-gap:10px}
+  .today-use > div:nth-child(4) {border-left:0;padding-left:0;border-top:1px solid var(--line);padding-top:4px;flex-basis:100%}
+}

@@ -495,6 +495,7 @@
 
     .empty { color: #496d5f; font-size: 12px; text-align: center; padding: 12px; }
   </style>
+  <link rel="stylesheet" href="time-summary.css">
 </head>
 <body>
   <div class="header">
@@ -520,13 +521,13 @@
 
   <div id="popup-content">
     <div class="runtime-compact" id="runtime-compact"></div>
-    <div class="request-entry" id="site-request-entry">
-      <button class="request-open-btn" id="site-request-open-btn">申请归为学习网站</button>
+    <div class="request-entry" id="site-request-entry" style="display:none">
+      <button class="request-open-btn" id="site-request-open-btn">申请用于学习</button>
       <div class="request-entry-status" id="site-request-entry-status"></div>
     </div>
     <div class="request-panel" id="site-request-panel" style="display:none;">
-      <div class="request-panel-title" id="site-request-panel-title">申请归为学习网站</div>
-      <div class="request-help" id="site-request-help-primary">未归类网站访问时会自动生成访问记录。这里用于主动申请归为学习网站；家长批准前仍按待归类时间计入。</div>
+      <div class="request-panel-title" id="site-request-panel-title">申请用于学习</div>
+      <div class="request-help" id="site-request-help-primary">选择申请范围，家长批准前仍按当前规则计时。</div>
       <div class="request-help" id="site-request-help-secondary">你可以修改下方内容来调整申请范围。<br>example.com 表示整个网站；<br>learn.example.com 表示子域名；<br>https://example.com/course/1 表示这个具体链接。</div>
       <div class="request-special-options" id="site-request-special-options"></div>
       <div class="request-special-summary" id="site-request-special-summary"></div>
@@ -534,11 +535,19 @@
       <div class="request-preview" id="site-request-preview"></div>
       <div class="request-status" id="site-request-status"></div>
       <div class="request-actions">
-        <button class="request-submit" id="site-request-submit-btn">提交学习申请</button>
+        <button class="request-submit" id="site-request-submit-btn">提交申请</button>
         <button class="request-back" id="site-request-back-btn">返回</button>
       </div>
     </div>
 
+    <section id="time-summary" hidden aria-label="我的时间">
+      <div id="time-slots"></div>
+      <div id="time-balance"></div>
+      <div id="time-actual"></div>
+      <button id="goto-plan">查看和调整时间计划</button>
+    </section>
+    <details id="classic-controls" open>
+    <summary hidden>模式切换与原用量详情</summary>
     <div class="mode-bar">
       <button class="mode-btn" id="btn-study">
         <span class="mode-btn-label"><img class="popup-mini-logo" src="../icons/app-icon.png" alt="">学习模式</span>
@@ -564,8 +573,10 @@
       <div style="font-size:11px;color:var(--muted);">可在管理中心标记后从本地统计排除</div>
     </div>
     </div>
+    </details>
   </div>
 
   <script src="popup.js"></script>
+  <script type="module" src="time-summary.js"></script>
 </body>
 </html>

@@ -149,9 +149,26 @@ let usageAnalysisState = {
 let usageAnalysisLastView = null;
 
 // ── Child view gate（Soft Gate）────────────────────────────────────────────
-// 当 URL 包含 ?view=stats 时，以只读模式直接进入使用分析，跳过登录/注册/绑定流程
+// 孩子入口跳过家长登录，时间计划由后台以设备身份校验。
 const urlParams = new URLSearchParams(location.search);
-const isChildView = urlParams.get('view') === 'stats';
+const childPage = urlParams.get('view');
+const isChildView = childPage === 'stats' || childPage === 'time';
+
+function selectTimeOrStats(page) {
+  document.querySelectorAll('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.page === page));
+  document.querySelectorAll('.page').forEach(item => item.classList.toggle('active', item.id === 'page-' + page));
+  if (page === 'time') {
+    const container = document.getElementById('page-time');
+    if (container.firstChild) return;
+    const frame = document.createElement('iframe');
+    frame.title = '我的时间计划';
+    frame.src = '../time-management/index.html' + (urlParams.get('adjust') === '1' ? '?adjust=1' : '');
+    container.append(frame);
+  } else {
+    document.getElementById('page-time').replaceChildren();
+    return renderStatsPage();
+  }
+}
 
 async function readLocalGuardianConfig() {
   const storage = await new Promise((resolve) => chrome.storage.local.get(['guardian_config'], resolve));
@@ -237,9 +254,9 @@ async function enterChildView() {
   const sidebarNameEl = document.getElementById('sidebar-child-name');
   if (sidebarNameEl && profileName) sidebarNameEl.textContent = profileName + ' 的面板';
 
-  // 加载配置并渲染使用分析
+  // 加载配置并进入孩子请求的页面
   config = await readLocalGuardianConfig();
-  renderStatsPage();
+  await selectTimeOrStats(childPage);
 }
 
 async function enterLocalReadOnlyMode() {
@@ -255,15 +272,8 @@ async function enterLocalReadOnlyMode() {
   const sidebarNameEl = document.getElementById('sidebar-child-name');
   if (sidebarNameEl) sidebarNameEl.textContent = '本地模式';
 
-  document.querySelectorAll('.nav-item').forEach((item) => {
-    const page = item.dataset.page;
-    if (page === 'stats') item.classList.add('active');
-  });
-  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  document.getElementById('page-stats')?.classList.add('active');
-
   config = await readLocalGuardianConfig();
-  await renderStatsPage();
+  await selectTimeOrStats(childPage === 'time' ? 'time' : 'stats');
 }
 
 function openCloudLogin() {
@@ -565,9 +575,9 @@ async function enterMainScreen() {
   const sidebarNameEl = document.getElementById('sidebar-child-name');
   if (sidebarNameEl && childName) sidebarNameEl.textContent = childName + ' 的面板';
 
-  // 渲染使用分析
+  // 家长进入面板时也默认展示孩子的时间计划。
   config = await sendMsg({ type: 'GET_CONFIG' });
-  renderStatsPage();
+  await selectTimeOrStats('time');
 }
 
 /**
@@ -1413,6 +1423,10 @@ function isLatestAdminRefreshRequest(requestSeq) {
 
 async function refreshPageByNav(page, requestSeq) {
   try {
+    if (page === 'time') {
+      await selectTimeOrStats(page);
+      return;
+    }
     if (page === 'rules' || page === 'sites') {
       const useLocalReadModel = typeof isChildView !== 'undefined' && isChildView;
       config = useLocalReadModel
@@ -1455,6 +1469,7 @@ function setupNavigation() {
     item.addEventListener('click', async () => {
       const page = item.dataset.page;
       if (!page) return;
+      if (page !== 'time') document.getElementById('page-time').replaceChildren();
 
       document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
       item.classList.add('active');

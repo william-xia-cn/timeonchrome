@@ -62,29 +62,60 @@ export async function checkFormalDeviceExecution(fixture,{appPublish,today}={}) 
   await expect({method:'POST',body:{...body,config:{timeQuota:{}}}},422,'PLAN_INTENT_INVALID');
   await expect({method:'POST',body:{...body,expected:{...cursor(before),digest:'c'.repeat(64)}}},
     409,'PLAN_DIGEST_CONFLICT');
+  const highUse=await expect({method:'POST',body},422,'PLAN_INTENT_BLOCKED');
+  assert(highUse.data.blockers.some(row=>row.code==='BUDGET_ALREADY_CONSUMED'));
   assert.deepEqual(await planSnapshot(),initialPlans);
-  const after=(await expect({method:'POST',body},200)).data;
-  assert.deepEqual((await expect({},200)).data,after);
-  assert.equal(after.digest,digestOf(after));
-  assert(after.revision>before.revision);
-  assert(after.usageRevision>before.usageRevision);
-  assert.equal(after.balance.dayRemainingSeconds,before.balance.dayRemainingSeconds+1800);
-  assert.equal(after.balance.usedRestSeconds,before.balance.usedRestSeconds);
-  await expect({method:'POST',body},409,'PLAN_PREVIEW_CHANGED');
   assert.deepEqual(await snapshot(),untouched);
+  const nextDate=new Date(Date.parse(today+'T00:00Z')+86400000).toISOString().slice(0,10);
+  const updated={...body,intent:{...body.intent,date:nextDate}};
+  const beforeSave=await snapshot();
+  const weekPath='/device/usage-plan-week/v1?contract=usage-plan-execution-v1';
+  const week=(await expect({path:weekPath},200)).data;
+  const usage=week.usage[today];
+  assert.equal(usage.restSeconds,190);
+  assert.deepEqual(usage.web,[{hour:1,restSeconds:90,compositeSeconds:0}]);
+  assert.equal(usage.application,null,'重叠的黑名单日并集不可按小时虚构');
+  assert.equal(usage.computerStudySeconds,0);
+  assert.deepEqual(week.usage[week.weekStart].application,[]);
+  const weekBody={expected:week.cursor,weekStart:week.weekStart,operations:[
+    {kind:'budget',date:nextDate,standard:150,link:false,pinned:[]},
+  ]};
+  const preview=(await expect({path:weekPath,method:'POST',body:weekBody},200)).data;
+  assert.equal(preview.canSave,true);
+  assert.equal(week.executionRevision,before.revision);
+  const afterLegacy=(await expect({method:'POST',body:updated},200)).data;
+  assert.deepEqual((await expect({},200)).data,afterLegacy);
+  assert.equal(afterLegacy.digest,digestOf(afterLegacy));
+  assert(afterLegacy.revision>before.revision);
+  assert(afterLegacy.usageRevision>before.usageRevision);
+  assert.equal(afterLegacy.days[4].restSeconds,before.days[4].restSeconds+1800);
+  assert.deepEqual(afterLegacy.balance,before.balance);
+  await expect({method:'POST',body:updated},409,'PLAN_PREVIEW_CHANGED');
+  await expect({path:weekPath,method:'PUT',body:{...weekBody,proof:preview.proof}},409,'PLAN_PREVIEW_CHANGED');
+  const latestWeek=(await expect({path:weekPath},200)).data;
+  const latestBody={...weekBody,expected:latestWeek.cursor,operations:[
+    {kind:'budget',date:nextDate,standard:160,link:false,pinned:[]},
+  ]};
+  const latestPreview=(await expect({path:weekPath,method:'POST',body:latestBody},200)).data;
+  const newWeek=(await expect({path:weekPath,method:'PUT',body:{...latestBody,proof:latestPreview.proof}},200)).data;
+  const after=(await expect({},200)).data;
+  assert.equal(newWeek.executionRevision,after.revision);
+  assert.equal(after.days[4].restSeconds,9600);
+  assert.equal((await fixture.read()).data.days[4].restSeconds,9600);
+  assert.deepEqual(await snapshot(),beforeSave);
   const saved=await planSnapshot();
   assert.notDeepEqual(saved,initialPlans);
 
   const newerToken='isolated-rotated-device-plan-token';
   const setToken=value=>gd.prepare('UPDATE devices SET device_token=? WHERE id=?').bind(value,before.bindingId).run();
-  const nextIntent={...body,expected:cursor(after),intent:{...body.intent,standardSeconds:9600}};
+  const nextIntent={...updated,expected:cursor(after),intent:{...updated.intent,standardSeconds:10200}};
   fixture.duringPublishedVerify(2,()=>setToken(newerToken));
   try {
     await expect({method:'POST',body:nextIntent},409,'PLAN_SCOPE_CHANGED');
     await expect({},401,'UNAUTHORIZED');
     assert.deepEqual(await planSnapshot(),saved);
   } finally {await setToken(browserToken);}
-  assert.deepEqual(await snapshot(),untouched);
+  assert.deepEqual(await snapshot(),beforeSave);
   assert.deepEqual((await expect({},200)).data,after);
   if(appPublish) {
     await appPublish(today,2,{rest:60,blocked:50,study:20,ordinary:100,special:90});
@@ -99,6 +130,13 @@ export async function checkFormalDeviceExecution(fixture,{appPublish,today}={}) 
       422,'PLAN_INTENT_BLOCKED');
     assert.deepEqual(await planSnapshot(),saved);
     assert.deepEqual(await snapshot(),beforeUnknown);
+    const unknown=(await expect({path:weekPath},200)).data;
+    assert.equal(unknown.usage[today],undefined);
+    await appPublish(today,3,{rest:60,unclassified:45,study:20,ordinary:125,special:90});
+    const published=(await expect({path:weekPath},200)).data.usage[today];
+    assert.deepEqual(published.application,[{hour:0,restSeconds:60,compositeSeconds:45}]);
+    assert.equal(published.restSeconds,150);
+    assert.equal(published.computerStudySeconds,20);
   }
   console.log(JSON.stringify({status:'passed',formalOrigin:origin,beforeDigest:before.digest,afterDigest:after.digest,
     balanceBefore:before.balance.dayRemainingSeconds,balanceAfter:after.balance.dayRemainingSeconds}));
@@ -106,5 +144,6 @@ export async function checkFormalDeviceExecution(fixture,{appPublish,today}={}) 
 }
 
 if(process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
-  await testPublishedEvidence({formalDeviceEndpoint:true,verifyBrowser:({fixture,appPublish,today})=>checkFormalDeviceExecution(fixture,{appPublish,today})});
+  await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{adjustableNextDay:true},
+    verifyBrowser:({fixture,appPublish,today})=>checkFormalDeviceExecution(fixture,{appPublish,today})});
 }

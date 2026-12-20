@@ -1,0 +1,90 @@
+#summary {
+  display:grid;
+  grid-template-columns: .9fr 1.55fr 1.25fr auto;
+  gap:0;
+  align-items:center;
+  padding:16px 22px;
+  font-variant-numeric:tabular-nums;
+}
+.overview-item {
+  display:flex;
+  align-items:baseline;
+  flex-wrap:wrap;
+  gap:4px 14px;
+  font-size:14px;
+  line-height:1.4;
+  color:#42625a;
+}
+.overview-item + .overview-item {
+  border-left:1px solid var(--line);
+  padding-inline:clamp(14px,2vw,34px);
+}
+.overview-item > span:first-child {width:100%;font-weight:600;color:#244940}
+.overview-item strong {font-weight:600;color:#123f35}
+.overview-item strong small {font-size:14px;font-weight:500;color:#47665f}
+.overview-item strong b,.overview-item:not(:nth-child(2)) strong {font-size:21px;line-height:1.2;font-weight:650}
+.overview-item:nth-child(2) b {margin-left:3px}
+.overview-item:first-child strong {color:#096e60}
+.overview-item > span:last-child {font-size:13px;white-space:nowrap}
+#summary button{font-size:14px;font-weight:600}
+.editing #summary{display:flex;justify-content:space-between;padding:12px 16px;gap:8px 14px}
+.editing-info {flex:1;min-width:0;display:grid;font-size:14px}
+.editing-info > strong {margin-bottom:2px}
+.editing-info summary {
+  cursor:pointer;display:flex;align-items:baseline;flex-wrap:wrap;gap:0 8px;
+  list-style:none;padding:3px 4px;border-radius:5px;width:fit-content;max-width:100%;
+}
+.editing-info summary::-webkit-details-marker {display:none}
+.editing-info summary::before {
+  content:"";align-self:center;width:6px;height:6px;margin:0 2px 0 0;
+  border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);
+}
+.editing-info details[open] summary::before {transform:rotate(45deg)}
+.editing-info summary:hover {background:#eef6f2}
+.editing-info summary:focus-visible {outline:2px solid #096e60;outline-offset:2px}
+.editing-info span,.editing-info p {font-size:13px;color:var(--muted)}
+.editing-info p {margin:1px 0 3px 20px;line-height:1.45}
+@media(max-width:1040px){
+  #summary {grid-template-columns: .85fr 1.15fr 1.1fr auto;padding:12px 14px}
+  .overview-item {flex-direction:column;gap:3px;font-size:13px}
+  .overview-item strong small,.overview-item > span:last-child{font-size:12px}
+  .overview-item strong b,.overview-item:not(:nth-child(2)) strong{font-size:19px}
+  #summary .primary {padding:9px 14px}
+}
+@media(max-width:700px){
+  #summary {grid-template-columns:1fr 1fr;padding:12px;gap:10px 0}
+  .overview-item:first-child {grid-column:1;grid-row:1;gap:1px}
+  #summary > button.primary {grid-column:2;grid-row:1;justify-self:end}
+  .overview-item:nth-child(2){border-left:0;padding:0}
+  .overview-item:nth-child(3){padding:0 0 0 10px}
+  .editing-info {flex:1 1 100%;font-size:13px}
+  .editing-info span,.editing-info p {font-size:12px}
+  .editing #summary{padding:10px 12px}
+  .editing #summary:has(details[open]){position:relative;top:auto}
+  .editing #summary button{font-size:13px}
+}
+@media(max-width:380px){
+  .overview-item > span:last-child{font-size:11px;white-space:normal}
+  .overview-item{font-size:12px}
+}
+.editing #summary {flex-wrap:wrap}
+.editing-info {flex:1 1 345px}
+.review-count {display:grid;gap:2px;max-width:250px;padding-left:18px;border-left:1px solid var(--line);font-size:14px}
+.review-count strong {color:var(--green)}
+.review-count small {font-size:12px}
+#review-alert {flex:1 1 100%;font-size:13px}
+#review-alert:not([hidden]) {display:flex;gap:4px 12px;align-items:center;justify-content:space-between;flex-wrap:wrap;color:#885005;background:#fff5db;padding:6px 10px;border-radius:6px}
+#summary #review-alert button {font-size:13px;padding:4px 8px;min-height:30px;border-color:#dfbe7e;color:#73450b}
+.editing #summary:has(details[open],#review-alert:not([hidden])) {position:relative;align-items:flex-start}
+@media(max-width:940px){
+ .review-count {max-width:180px;padding-left:10px}
+ .editing-info {flex-basis:285px}
+}
+@media(max-width:790px){
+ .editing-info {flex:1 1 100%}
+ .review-count {flex:1 1 115px;max-width:none;border:0;padding:0;font-size:13px}
+ .editing .actions {order:0;flex:0 1 auto;gap:4px}
+ .review-count small {font-size:11px}
+ #summary .actions button {padding:6px 8px;font-size:12px}
+}
+@media(max-height:590px){.editing #summary:has(details[open]){position:relative}}

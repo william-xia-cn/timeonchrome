@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>我的时间 · TimeOnChrome</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="usage.css">
+  <link rel="stylesheet" href="week.css">
+  <link rel="stylesheet" href="overview.css">
+  <link rel="stylesheet" href="today.css">
+  <link rel="stylesheet" href="tips.css">
+  <script src="model.js" defer></script>
+  <script src="budget.js" defer></script>
+  <script src="usage.js" defer></script>
+  <script src="week-panel.js" defer></script>
+  <script src="today.js" defer></script>
+  <script src="review.js" defer></script>
+  <script src="routine.js" defer></script>
+</head>
+<body>
+  <main class="wrap" id="my-time" tabindex="-1">
+    <section id="today-overview" aria-label="今日概览"></section>
+    <div id="heading"><h1>我的时间计划</h1></div>
+    <p id="plan-status" role="status">正在读取时间计划…</p>
+    <section id="summary" aria-label="本周计划与所选日调整范围" hidden></section>
+    <div id="content"></div>
+    <div id="notice" role="status" aria-live="polite"></div>
+  </main>
+</body>
+</html>

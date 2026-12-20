@@ -1,5 +1,13 @@
 # TASK_BOARD
 
+## 时间管理正式界面 · 本地候选 codex/time-management-ui-candidate-20261220
+
+- [x] 高风险管理层变更，以主线 49e30aa 为基线，复用 a9229d3、c43f016 的执行和计量证据。家长三个页签、孩子我的时间、整周预览与提交、Popup、申请用于学习和 A2 图标已接入正式源码。保留访问管理、使用分析及原入口。新建档案沿用 #354，旧档案首次保存前说明周表初始化影响。
+- [x] 云端隔离测试通过。plan-week-server-local、usage-plan-execution-local、usage-plan-device-https-local 覆盖模板库、移动与重移、同周联动、180 和 181 秒、缺证、并发、换绑、历史保护及批次失败回滚。双 Worker 隔离用量样本按网页 90 秒、去重应用 100 秒合计 190 秒。小时明细不一致时保留可信日值。Guardian 和 Runtime 相关 TypeScript 校验及 8 个单元测试入口通过。
+- [x] Windows 真 Chrome 专项 plan-parent-chrome-local、plan-child-ui 通过。家长保存与预览、下周模板、孩子跨日草稿、鼠标键盘操作及过去只读已核。桌面、窄屏、Popup 和图标目视为 PASS_WITH_MANUAL_EVIDENCE。定稿对照 Matched，未发现未处理的 Deviated、Missing、Extra。
+- [x] time-management-joint-local 使用独立 Chrome 159.0.8154.108 档案、unpacked 源码、隔离 Guardian/D1、模拟时间和独立 Windows RuntimeServiceCoordinator 探针。经 Popup 移动 12:25–12:55 到 14:00–14:30，同次调休息预算 180 到 185 分钟。一次 PUT，执行修订 20806 → 20807，家长接口、控件缓存与 Windows 读回一致。日余 10,940 秒，周余 75,440 秒，14:00 从禁止转允许。关闭入口后 Popup 回到原功能。模拟未归类网页和 YouTube 播放列表，核到本地申请记录，未送生产审批。
+- [x] 交付范围为本地源码，版本以本分支提交及 extension 树为准。未生成发行包，未走现装 Native Messaging 或受管升级。旧单项写入兼容限制见 DESIGN.md。未推送、部署、运行远端 CI、安装或改动生产档案、开关、绑定和历史原账。未安排 Mac 开发。
+
 ## 受管控件 1.7.76 · 同档案证明签发时间修复
 
 - V2 机器范围及网页证明统一允许时间领先至多 5 秒。原包 588 ms 拒绝已复现。控件两项专项、Windows 9 项、Mac Portable 43 项和三端 14 组同源样本通过。受管包限定从 1.7.75 仅更新两个脚本与版本号。原机采用、日周余额和撤回恢复单列待验。
