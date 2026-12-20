@@ -151,7 +151,7 @@ async function testAutomaticBindingLifecycle(policy, holdCloud = false) {
             schemaVersion: 2, keyId: 'a'.repeat(64), signature: 'A'.repeat(86), claims: {
               schemaVersion: 2, audience: 'timeonchrome:shared-web-machine-scope:v2',
               applicationSourceKey: 'e'.repeat(64), childScopeHash: 'f'.repeat(64), assignmentVersion: 1,
-              issuedAtMs: now, expiresAtMs: now + 300_000,
+              issuedAtMs: now + 588, expiresAtMs: now + 588 + 300_000,
             },
           } } : {}),
           ...(request.messageType === 'bindSharedWebSourceV2' ? { sharedWebIdentity: {
@@ -180,7 +180,7 @@ async function testAutomaticBindingLifecycle(policy, holdCloud = false) {
     setReader(reader) { registeredReader = reader; host.module.setApplicationIdentityBindingReader(reader); } };
   const prefix = `const fixture=globalThis.__automaticBindingFixture;
     const {canonicalSharedWebSync,validateSharedWebReusableProofV2}=fixture.reusableContract;
-    const {SHARED_WEB_IDENTITY_ERRORS}=fixture.native;
+    const {PROOF_CLOCK_DIAGNOSTIC_LIMIT_MS,SHARED_WEB_IDENTITY_ERRORS,sharedWebProofTimeFailure}=fixture.native;
     const {observeSharedAccessPolicyCapability,
       requestApplicationIdentityBindingNative,readApplicationIdentityBindingConnection,
       setApplicationIdentityBindingEnsurer}=fixture.host.module;
