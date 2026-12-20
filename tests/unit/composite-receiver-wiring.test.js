@@ -18,9 +18,12 @@ for(const value of [null,[],true,'true',{}, {enabled:1},{enabled:'true'},{enable
 }
 // Execute the actual dispatch function with unrelated routers refusing matches.
 const globals={URL,Response,USAGE_PLAN_DEVICE_ROUTE:'/device/usage-plan-execution/v1',PROFILE_STATS_ROUTE_RE:/^never$/,notificationSettingsRouter:{matches:()=>false},taskModuleRouter:{matches:()=>false},
+  USAGE_PLAN_WEEK_ROUTE:'/device/usage-plan-week/v1',handleUsagePlanWeek:async()=>new Response('week'),
   compositePageReviewsRouter:{matches:p=>p.includes('/composite-reviews/v1'),handle:async()=>new Response('denied',{status:401})}};
 const route=extract('workers/src/index.ts','routeRequest',globals);
 (async()=>{
+  const week=await route(new Request('https://example.test/device/usage-plan-week/v1?contract=usage-plan-execution-v1'),{});
+  assert.equal(await week.text(),'week');
   for(const path of ['/profiles/test/composite-reviews/v1','/device/composite-reviews/v1']) {
     assert.equal((await route(new Request('https://example.test'+path),{})).status,401);
   }

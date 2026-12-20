@@ -3,6 +3,7 @@
 let popupStatsContext = { config: {}, stats: {} };
 let lastPopupSnapshot = {};
 let activeSiteRequestSpecialOptions = [];
+const requestedScopes = new Set();
 const POPUP_CONFIG_KEY = 'guardian_config';
 const SITE_CLASSIFICATION_REQUESTS_KEY = 'site_classification_requests_v1';
 const QUOTA_DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -20,6 +21,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
     renderModeButtons(snapshot || {});
     renderRuntimeStatus(snapshot || {});
+    for (const item of snapshot?.config?.siteClassificationRequestsV1 ?? []) {
+      if (item.status === 'pending' && item.requestedClassification === 'study') requestedScopes.add(item.requestedNormalizedValue);
+    }
+    showStudyRequestEntry();
     hydrateSiteRequestInputFromSnapshot('snapshot_ready');
   });
 
@@ -46,7 +51,10 @@ function bindPopupEvents() {
       submitSiteClassificationRequest();
     }
   });
-  document.getElementById('site-request-input')?.addEventListener('input', updateSiteRequestPreview);
+  document.getElementById('site-request-input')?.addEventListener('input', () => {
+    resetSiteRequestStatus(document.getElementById('site-request-status'));
+    updateSiteRequestPreview();
+  });
 
   document.getElementById('settings-btn').addEventListener('click', () => {
     chrome.tabs.create({ url: chrome.runtime.getURL('admin/admin.html?view=stats') });
@@ -109,6 +117,34 @@ function getDefaultSiteRequest() {
   return { input: domain || '', sourceTabId: lastPopupSnapshot?.tabId ?? null, specialSiteTargets: lastPopupSnapshot?.specialSiteTargets || [] };
 }
 
+function studyScopes(defaults) {
+  const options = getYouTubeSpecialRequestOptions(defaults.input,defaults.specialSiteTargets);
+  return options.length ? options : currentSiteScopes(defaults.input);
+}
+function alreadyRequested(value) {
+  return requestedScopes.has(previewSiteClassificationTarget(value)?.normalizedValue);
+}
+function showStudyRequestEntry() {
+  const defaults = getDefaultSiteRequest();
+  const entry = document.getElementById('site-request-entry');
+  const button = document.getElementById('site-request-open-btn');
+  if (!entry || !button) return;
+  const options = studyScopes(defaults);
+  const host = extractDomain(defaults.input);
+  const classification = resolveDomainClassification(host,lastPopupSnapshot?.config,defaults.input);
+  const supported = options.length && (!classification || classification === 'pending_composite' ||
+    (isYouTubePreviewHost(host) && !['blocked','rejected'].includes(classification)));
+  entry.style.display = supported ? 'flex' : 'none';
+  const count = options.filter(option=>alreadyRequested(option.value)).length;
+  button.textContent = count ? '申请其他范围' : '申请用于学习';
+  button.hidden = count === options.length;
+  if (count) {
+    const status=document.getElementById('site-request-entry-status');
+    status.className='request-entry-status ok';
+    status.textContent='已申请，待家长确认';
+  }
+}
+
 async function openSiteRequestPanel() {
   const entry = document.getElementById('site-request-entry');
   const panel = document.getElementById('site-request-panel');
@@ -116,15 +152,18 @@ async function openSiteRequestPanel() {
   const status = document.getElementById('site-request-status');
   const openBtn = document.getElementById('site-request-open-btn');
   const defaults = getDefaultSiteRequest();
+  const scopes = studyScopes(defaults);
+  const preferred = scopes.find(item=>item.kind==='video' && !alreadyRequested(item.value)) ??
+    scopes.find(item=>!alreadyRequested(item.value));
   resetSiteRequestEntryStatus();
   if (defaults.input) {
-    const originalText = openBtn?.textContent || '申请归为学习网站';
+    const originalText = openBtn?.textContent || '申请用于学习';
     if (openBtn) {
       openBtn.disabled = true;
       openBtn.textContent = '检查中…';
     }
     try {
-      const validation = await validateSiteClassificationRequestInput(defaults.input, defaults.sourceTabId, defaults.specialSiteTargets || []);
+      const validation = await validateSiteClassificationRequestInput(preferred?.value || defaults.input, defaults.sourceTabId, defaults.specialSiteTargets || []);
       if (!validation?.ok) {
         renderSiteRequestEntryStatus(siteRequestErrorMessage(validation || {}));
         return;
@@ -142,9 +181,9 @@ async function openSiteRequestPanel() {
   setSiteRequestPanelMode(defaults.input || '', defaults.specialSiteTargets || []);
   if (entry) entry.style.display = 'none';
   if (panel) panel.style.display = 'block';
-  if (input && !input.value.trim()) {
-    const firstEnabledOption = activeSiteRequestSpecialOptions[getDefaultYouTubeSpecialRequestOptionIndex(activeSiteRequestSpecialOptions)] || activeSiteRequestSpecialOptions[0];
-    input.value = firstEnabledOption?.value || defaults.input || '';
+  if (input) {
+    input.value = preferred?.value || defaults.input || '';
+    input.readOnly = Boolean(preferred?.kind);
   }
   updateSiteRequestPreview();
   if (status) {
@@ -200,6 +239,7 @@ function closeSiteRequestPanel() {
   if (entry) entry.style.display = 'flex';
   if (panel) panel.style.display = 'none';
   activeSiteRequestSpecialOptions = [];
+  showStudyRequestEntry();
 }
 
 function setSiteRequestPanelMode(rawInput = '', specialSiteTargets = []) {
@@ -214,9 +254,9 @@ function setSiteRequestPanelMode(rawInput = '', specialSiteTargets = []) {
   if (options.length > 0) {
     const defaultIndex = getDefaultYouTubeSpecialRequestOptionIndex(options);
     panel?.setAttribute('data-special-site-request', 'youtube');
-    if (title) title.textContent = '申请 YouTube 学习对象';
+    if (title) title.textContent = '申请用于学习 · YouTube';
     if (primary) primary.textContent = 'YouTube 首页/推荐仍按受限娱乐；仅视频、播放列表、频道可单独申请。';
-    if (secondary) secondary.textContent = '家长批准前仍计入待归类时间；家长也可以改判为复合网站对象。';
+    if (secondary) secondary.textContent = '家长批准前仍按当前规则计时。';
     if (optionsEl) {
       optionsEl.className = 'request-special-options active';
       optionsEl.innerHTML = options.map((item, idx) => `<button type="button" class="${idx === defaultIndex ? 'active' : ''}" data-special-request-option="${idx}">${item.label}</button>`).join('');
@@ -228,18 +268,46 @@ function setSiteRequestPanelMode(rawInput = '', specialSiteTargets = []) {
     return;
   }
   panel?.removeAttribute('data-special-site-request');
-  if (title) title.textContent = '申请归为学习网站';
-  if (primary) primary.textContent = '未归类网站访问时会自动生成访问记录。这里用于主动申请归为学习网站；家长批准前仍按待归类时间计入。';
-  if (secondary) secondary.innerHTML = '你可以修改下方内容来调整申请范围。<br>example.com 表示整个网站；<br>learn.example.com 表示子域名；<br>https://example.com/course/1 表示这个具体链接。';
+  if (title) title.textContent = '申请用于学习';
+  if (primary) primary.textContent = '选择申请范围，家长批准前仍按当前规则计时。';
+  if (secondary) secondary.textContent = '请核对下方地址。申请整个站点会包含该域名下的其他页面。';
   if (optionsEl) {
     optionsEl.className = 'request-special-options';
     optionsEl.replaceChildren?.();
     optionsEl.textContent = '';
+    const choices = currentSiteScopes(rawInput);
+    if (choices.length) {
+      activeSiteRequestSpecialOptions = choices;
+      optionsEl.className = 'request-special-options active';
+      choices.forEach((option,index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = option.label;
+        button.dataset.specialRequestOption = String(index);
+        button.classList.toggle('active',index===0);
+        button.addEventListener('click', () => selectSpecialSiteRequestOption(index));
+        optionsEl.append(button);
+      });
+    }
   }
   if (summaryEl) {
     summaryEl.className = 'request-special-summary';
     summaryEl.textContent = '';
   }
+}
+
+function currentSiteScopes(raw) {
+  try {
+    const url = new URL(raw);
+    if (!['http:','https:'].includes(url.protocol) || url.username || url.password ||
+        isYouTubePreviewHost(url.hostname)) return [];
+    url.hash = '';
+    const scopes=[{label:'仅当前页面',value:url.href},{label:'当前站点',value:url.hostname}];
+    // 沿用已有 www 别名，不从多级子站猜测可注册主域。
+    if (url.hostname.startsWith('www.') && url.hostname.split('.').length===3)
+      scopes[1]={label:'整个主域',value:url.hostname.slice(4)};
+    return scopes;
+  } catch { return []; }
 }
 
 function getDefaultYouTubeSpecialRequestOptionIndex(options = []) {
@@ -262,6 +330,7 @@ function selectSpecialSiteRequestOption(index) {
   const option = activeSiteRequestSpecialOptions[index];
   const input = document.getElementById('site-request-input');
   if (!option || !input) return;
+  resetSiteRequestStatus(document.getElementById('site-request-status'));
   input.value = option.value;
   document.querySelectorAll('[data-special-request-option]').forEach((button) => {
     button.classList.toggle('active', Number(button.dataset.specialRequestOption) === index);
@@ -327,6 +396,20 @@ function updateSiteRequestPreview() {
   const input = document.getElementById('site-request-input');
   const value = input?.value?.trim() || '';
   renderSiteRequestPreview(previewSiteClassificationTarget(value));
+  const submit=document.getElementById('site-request-submit-btn');
+  if(submit) {
+    const pending=alreadyRequested(value);
+    submit.disabled=pending||!value;
+    submit.textContent=pending?'已申请，待家长确认':'提交申请';
+  }
+  document.querySelectorAll('[data-special-request-option]').forEach(button=>{
+    const choice=activeSiteRequestSpecialOptions[Number(button.dataset.specialRequestOption)];
+    if(!choice)return;
+    button.disabled=alreadyRequested(choice.value);
+    button.classList.toggle('active',choice.value===value);
+    button.textContent=choice.label+(button.disabled?'（已申请）':'');
+    if(choice.value===value)renderSpecialSiteRequestSummary(Number(button.dataset.specialRequestOption));
+  });
 }
 
 function previewSiteClassificationTarget(input) {
@@ -516,9 +599,15 @@ async function submitSiteClassificationRequest() {
   const inputEl = document.getElementById('site-request-input');
   const status = document.getElementById('site-request-status');
   const submitBtn = document.getElementById('site-request-submit-btn');
+  if (submitBtn?.disabled) return;
   const value = inputEl?.value?.trim() || '';
   const defaults = getDefaultSiteRequest();
   resetSiteRequestStatus(status);
+  if(activeSiteRequestSpecialOptions.some(option=>option.kind) &&
+    !activeSiteRequestSpecialOptions.some(option=>option.value===value)) {
+    renderSiteRequestStatus({kind:'err',title:'请选择当前视频、播放列表或频道'});
+    return;
+  }
   if (!value) {
     renderSiteRequestStatus({
       kind: 'err',
@@ -553,6 +642,8 @@ async function submitSiteClassificationRequest() {
       });
       return;
     }
+    const normalized=previewSiteClassificationTarget(value)?.normalizedValue;
+    if(normalized)requestedScopes.add(normalized);
     const targetText = result.target?.displayValue ||
       result.target?.normalizedValue ||
       result.request?.displayValue ||
@@ -583,7 +674,7 @@ async function submitSiteClassificationRequest() {
       body: siteRequestRuntimeErrorMessage(error),
     });
   } finally {
-    if (submitBtn) submitBtn.disabled = false;
+    if (submitBtn) updateSiteRequestPreview();
   }
 }
 

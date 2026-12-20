@@ -43,7 +43,7 @@ export async function createJointFixture(options={}) {
     name:'usage-plan-execution-local',modules:true,script:'export default {fetch(){return new Response("fixture")}}',
     compatibilityDate:'2026-05-29',d1Databases:{DB:'usage-plan-execution'},
   }]}));
-  let now=Date.parse(sampleClock), sequence=1, used=6600, compositeUsed=1800, priorWeekRestSeconds=0, incomplete=false, incompleteWeek=false, prior;
+  let now=Date.parse(sampleClock), sequence=1, used=6600, compositeUsed=1800, priorWeekRestSeconds=0, incomplete=false, incompleteWeek=false;
   try {
     const db=await mf.getD1Database('DB','usage-plan-execution-local');
     const env={DB:db,JWT_SECRET:secret,USAGE_PLAN_PREVIEW_ENABLED:'true',USAGE_PLAN_EXECUTION_ENABLED:'true',USAGE_PLAN_EXECUTION_TRANSPORT:'loopback',USAGE_PLAN_TARGET_PROFILE_ID:child,
@@ -128,12 +128,13 @@ export async function createJointFixture(options={}) {
     assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM usage_plan_weeks_v1').first('n'),2);
     const read=async()=>success();
     const adjust=async ()=>{
-      const expected=cursor(prior??await read());
-      const response=await success({method:'POST',body:{expected,intent:{
-        kind:'budget',date,category:'rest',standardSeconds:9000,link:false,
-      }}});
-      prior=response;
-      return response;
+      const before=await parentCall();
+      const body={expectedRevision:before.revision,operations:[
+        {type:'actual-budget',date,category:'rest',patch:{standard:150}},
+      ]};
+      const preview=await parentCall({method:'POST',body});
+      await parentCall({method:'PUT',body:{...body,proof:preview.proof}});
+      return read();
     };
     const consume=async ()=>{
       used=8400;

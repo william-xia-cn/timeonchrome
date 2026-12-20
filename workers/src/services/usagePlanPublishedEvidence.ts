@@ -83,12 +83,13 @@ async function publishSequence(env:PublishedEvidenceEnv,scope:Scope,cursor:Seque
   return sequence;
 }
 
-async function application(env:PublishedEvidenceEnv,scope:Scope,webActivated:boolean,basis?:string,limits?:Limits) {
+async function application(env:PublishedEvidenceEnv,scope:Scope,webActivated:boolean,basis?:string,limits?:Limits,display=false) {
   const {accountId,profileId:childId,weekStart:fromDate,through:toDate}=scope;
   const signal=limits?.signal??AbortSignal.timeout(5000);
   signal.throwIfAborted();
   const response=await env.RUNTIME_COMPUTER_USAGE?.fetch?.(new Request('https://runtime-capability/readUsagePlanApplication',{
     method:'POST',headers:{'content-type':'application/json',
+      ...(display?{'X-Usage-Plan-Display':'1'}:{}),
       ...(limits?{'X-Usage-Plan-Deadline-Ms':String(limits.deadline)}:{})},signal,
     body:JSON.stringify({accountId,childId,fromDate,toDate,webActivated,basis}),
   }));
@@ -102,7 +103,7 @@ async function application(env:PublishedEvidenceEnv,scope:Scope,webActivated:boo
 }
 
 /** 仅把已发布事实投影为计划占用证据。读路径不激活、不补记、不确认采用。 */
-export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,scope:Scope,now:number,forExecution=false,limits?:Limits) {
+export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,scope:Scope,now:number,forExecution=false,limits?:Limits,display=false) {
   limits?.signal.throwIfAborted();
   const web=await readWebBasis(env,scope,forExecution);
   const webActivated=web.state.activated!==null;
@@ -133,7 +134,7 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
       await Promise.all(web.heads.slice(offset,offset+6).map(publication));
   }
   const [app,effective]=await Promise.all([
-    application(env,scope,webActivated,undefined,limits),
+    application(env,scope,webActivated,undefined,limits,display),
     projectWeb(env,scope.profileId,scope.weekStart,scope.through,undefined,false,publication),
     prefetch(),
   ]);
@@ -184,7 +185,10 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
     const expected=combined.map(({kind,source,manifestId,revision,rawHash,factCount,projectionHash,evidenceCutoffMs})=>
       ({kind,source,manifestId,revision,rawHash,factCount,projectionHash,evidenceCutoffMs}));
     days.push({date,coverageComplete:!!appManifest&&heads.length>0&&!missingWeb&&manifests.length===heads.length,
-      emptyKinds:[],expected,manifests:combined});
+      emptyKinds:[],expected,manifests:combined,
+      ...(display?{applicationHours:(appDay as {displayHours?:unknown}|null)?.displayHours,
+        members:new Map(await Promise.all(heads.map(async head=>[head.manifest_id,
+          (await publication(head)).proof?.members] as const)))}:{})});
   }
 
   // Runtime 的最终 SELECT 落在两次相同的 Guardian 读视图之间。
@@ -198,5 +202,9 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
     ?await publishSequence(env,scope,web.cursor,
       await canonicalHash(['verified-bucket-exhaustion-v2',effectiveRevision,days.map(day=>[day.date,day.coverageComplete,day.expected])]),legacySequence+1)
     :legacySequence;
-  return {...scope,effectiveRevision,executionSequence,days};
+  return {...scope,effectiveRevision,executionSequence,days,writeGuard:{
+    week:scope.weekStart,through:scope.through,webRevision:web.state.revision,activated:web.state.activated,
+    heads:web.heads.map(({date,device_id,manifest_id,revision,raw_fact_hash,stats_hash})=>
+      [date,device_id,manifest_id,revision,raw_fact_hash,stats_hash]),
+  }};
 }

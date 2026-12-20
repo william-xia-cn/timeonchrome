@@ -224,6 +224,7 @@ export async function createMachinePlanFixture(options={}) {
         restWindows:[{start:'14:00',end:'20:00'}]}]))},storedSentinel:'unchanged'};
     const templates=initialTemplates(config,week);
     if(formal)templates.budgets[0].value.days[3].rest={min:90,standard:120,max:180,adjustable:true};
+    if(options.adjustableNextDay) templates.budgets[0].value.days[4].rest={min:90,standard:120,max:180,adjustable:true};
     await gd.batch([
       gd.prepare('INSERT INTO profiles VALUES(?,?,?,1)').bind(childId,accountId,JSON.stringify(config)),
       gd.prepare("INSERT INTO devices VALUES(?,?,?,'bound',1,17)").bind(deviceId,childId,browserToken),

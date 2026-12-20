@@ -59,23 +59,26 @@ try {
   assert.equal((await post(cursor(before),{kind:'budget',date:'2026-12-16',category:'rest',standardSeconds:9000,link:false})).data.code,
     'PAST_DATE');
   assert.equal((await post(cursor(before),{kind:'budget',date,category:'rest',standardSeconds:6599,link:false})).data.code,
-    'PLAN_INTENT_BLOCKED');
+    'PLAN_WEEK_ADJUSTMENT_REQUIRED');
   assert.equal((await post(cursor(before),{kind:'budget',date,category:'rest',standardSeconds:9000,link:false,usage:0})).data.code,
     'PLAN_INTENT_INVALID');
   assert.equal((await post(cursor(before),{kind:'actual-week',weekRest:12})).data.code,'PLAN_INTENT_INVALID');
   assert.equal((await post(cursor(before),{kind:'insert-routine',date,routine:{id:'child-slot',name:'child',icon:'clock',
-    color:'#444444',open:['composite'],start:600,end:630}})).data.code,'ROUTINE_LOCKED');
+    color:'#444444',open:['composite'],start:600,end:630}})).data.code,'PLAN_WEEK_ADJUSTMENT_REQUIRED');
 
   const intent={kind:'budget',date,category:'rest',standardSeconds:9000,link:false};
-  const outcomes=await Promise.all([post(cursor(before),intent),post(cursor(before),intent)]);
+  assert.equal((await post(cursor(before),intent)).data.blockers[0].code,'BUDGET_ALREADY_CONSUMED');
+  setUsage({used:180});
+  const editable=await joint.read();
+  const outcomes=await Promise.all([post(cursor(editable),intent),post(cursor(editable),intent)]);
   assert.deepEqual(outcomes.map(row=>row.status).sort(),[200,409]);
   const after=outcomes.find(row=>row.status===200).data;
   assertWire(after);
-  assert.equal(after.balance.dayRemainingSeconds,2400);
+  assert.equal(after.balance.dayRemainingSeconds,8820);
   assert.equal(after.days[3].restSeconds,9000);
   assert.equal(after.fallback[3].restSeconds,7200);
   assert.deepEqual(after,await joint.read());
-  assert.equal((await post(cursor(before),intent)).data.code,'PLAN_PREVIEW_CHANGED');
+  assert.equal((await post(cursor(editable),intent)).data.code,'PLAN_PREVIEW_CHANGED');
   assert.deepEqual((await post(cursor(after),intent)).data,after);
   assert.equal((await post({...cursor(after),revision:before.revision},intent)).data.code,'PLAN_PREVIEW_CHANGED');
   const later=await joint.consume();

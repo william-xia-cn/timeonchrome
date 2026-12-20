@@ -1,0 +1,55 @@
+/* 预算和例程各用一个展开入口，浏览时解释概念，编辑时同时核对本周变化。 */
+#summary .overview-help {display:block;min-width:0}
+.overview-help summary {display:grid;grid-template-columns:auto 1fr;align-items:baseline;gap:4px 12px;cursor:pointer;list-style:none}
+.overview-help summary::-webkit-details-marker {display:none}
+.overview-help summary>span:first-child {font-weight:600;color:#244940;order:-2}
+.overview-help summary>span:nth-child(3) {font-size:13px}
+.overview-help .guide-link {margin-right:auto;order:-1}
+.overview-help .guide-link,.editing-info .detail-badge {
+  font-size:12px;font-weight:500;color:var(--green);
+  display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+}
+.guide-link::after {content:"";width:5px;height:5px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(45deg)}
+[open] .guide-link::after {transform:translateY(1px) rotate(225deg)}
+.overview-help summary:hover .guide-link,.overview-help[open] .guide-link {color:#194fb5}
+.overview-help p {margin-top:8px;font-size:13px;line-height:1.65;color:#42625a}
+#summary:has(.overview-help[open]) {align-items:start}
+.editing-info > strong {margin:0 0 3px 2px}
+.editing-info summary {gap:2px 9px;align-items:center;padding:4px 5px}
+.editing-info details:has(.recap:not(:empty)) .detail-badge {background:#e9f0ff;color:#1d50ac;border-radius:5px;padding:1px 7px;font-weight:600}
+.editing-info details[open] summary {color:var(--green)}
+.info-body {margin:3px 0 7px 20px;padding:8px 12px;border-left:2px solid #a2d5c3;background:#f6faf8;border-radius:0 7px 7px 0}
+.info-body p {margin:2px 0;line-height:1.55}
+.info-body .concept {color:#224d43}
+.recap:not(:empty) {margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid var(--line);max-height:calc(var(--plan-viewport-height,100dvh) / 4);overflow:auto}
+.recap .change {align-items:baseline;gap:1px 12px;flex-wrap:wrap;font-size:13px}
+.recap .change b {font-weight:600;color:#21463e}
+.recap .change span.preview-chip {color:var(--ink)}
+.recap .budget-change {display:flex}
+.recap .budget-change span:empty {display:none}
+.recap .budget-change span:last-child {color:#1e50b9}
+.recap small {color:var(--muted)}
+.editing .actions [data-action=cancel] {border-color:transparent;color:#536c65}
+.editing .actions [data-action=cancel]:hover {color:#993c28;background:#fff2ee}
+@media(max-width:1070px){
+  .overview-help summary>span:nth-child(3),.overview-help summary>strong {grid-column:1/-1}
+  .overview-help summary {gap:3px 6px;grid-template-columns:auto 1fr}
+  .overview-help summary>span:nth-child(3) {font-size:12px}
+  .editing .actions button {padding:7px 8px;font-size:13px}
+}
+@media(max-width:790px){
+  .editing-info {flex:1 1 100%}
+  .info-body {padding:6px 9px;margin-left:8px}
+  .recap .change,.recap .change span {font-size:12px;gap:1px 6px}
+}
+@media(max-width:530px){
+  .editing #summary .actions {width:100%;justify-content:space-between}
+  .editing .review-count {display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;flex-basis:100%}
+  .overview-help summary>span:nth-child(3),.overview-help .guide-link {font-size:11px}
+  .overview-help summary {grid-template-columns:1fr auto}
+  .editing-info summary {gap:2px 6px}
+  .editing-info #edit-budget-range {order:2;flex-basis:100%;padding-left:15px}
+}
+@media(max-width:355px){
+  #summary .actions button {padding-inline:4px}
+}

@@ -11,8 +11,37 @@ const dayIndex = date => (new Date(dateMs(date)).getUTCDay() + 6) % 7;
 const has = (o, key) => Object.hasOwn(o, key);
 const passed = (date,time) => date < time.today ? END : date === time.today ? time.minute : 0;
 
-function recordTemplate(versions, start, value) {
-  return [...versions.filter(v => v.start !== start), { start, value }].sort((a,b) => a.start.localeCompare(b.start));
+function recordTemplate(versions, start, value, source) {
+  return [...versions.filter(v => v.start !== start), { start, value, ...source }].sort((a,b) => a.start.localeCompare(b.start));
+}
+
+const templateId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(value);
+const templateName = value => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 60;
+
+export function templateLibrary(templates, time) {
+  return templates.library ?? {
+    routine:[{id:'current',name:'当前例程',template:applies(templates.routines,time.today)}],
+    budget:[{id:'current',name:'当前预算',template:applies(templates.budgets,time.week)}],
+  };
+}
+
+function requestedTemplate(templates, operation, kind, time) {
+  if (operation.templateId === undefined && operation.templateName === undefined)
+    return {value:operation.template};
+  requirePlan(templateId(operation.templateId) &&
+    (operation.templateName === undefined || templateName(operation.templateName)), 'INVALID_TEMPLATE_SOURCE');
+  const entry=templateLibrary(templates,time)[kind].find(row=>row.id===operation.templateId);
+  requirePlan(entry && (operation.templateName === undefined || operation.templateName===entry.name), 'INVALID_TEMPLATE_SOURCE');
+  requirePlan(operation.template === undefined || same(
+    (kind==='routine'?routineTemplate:budgetTemplate)(operation.template),entry.template), 'INVALID_TEMPLATE_SOURCE');
+  return {value:entry.template,source:{templateId:entry.id,templateName:entry.name}};
+}
+
+export function dayRules(templates, day) {
+  const template=applies(templates.routines,day.date);
+  const i=dayIndex(day.date);
+  const {allow,maxAdded}=day.authorization ?? template.days[i];
+  return {allow,maxAdded,templateRoutines:dayFromTemplate(template,i),defaultRoutine:template.default};
 }
 
 function checkPermissions(day, start, end, open) {
@@ -38,9 +67,14 @@ function applyRoutineTemplate(day, before, next, time, notices) {
   const i = dayIndex(day.date);
   const oldRows = dayFromTemplate(before,i);
   const expected = dayFromTemplate(next,i);
-  const nextRules = next.days[i];
-  if (same(oldRows,expected) && same(before.days[i].allow,nextRules.allow) &&
-      before.days[i].maxAdded === nextRules.maxAdded) return;
+  const priorRules=day.authorization ?? before.days[i];
+  const explicit=day.authorization&&!day.authorization.inherited;
+  const nextRules=explicit?day.authorization:{
+    allow:coalesce([...clip(priorRules.allow,0,cutoff),...clip(next.days[i].allow,cutoff,END)]),
+    maxAdded:next.days[i].maxAdded,
+  };
+  if (same(oldRows,expected) && same(priorRules.allow,nextRules.allow) && priorRules.maxAdded===nextRules.maxAdded) return;
+  if (!explicit&&cutoff>0) day.authorization={...nextRules,inherited:true};
   const frozen = clip(day.routines,0,cutoff);
   let remaining = Math.max(0, nextRules.maxAdded - totalChild(frozen));
   const cuts = [...new Set([cutoff, END, ...[oldRows,expected,day.routines,nextRules.allow]
@@ -246,12 +280,22 @@ export function planOperation(initial, operation, time, usage, validateBudget = 
   let simulated = false;
   switch (operation.type) {
     case 'ensure': break;
+    case 'save-template': {
+      const {kind,id,name,template}=operation;
+      requirePlan(['routine','budget'].includes(kind) && templateId(id) && templateName(name),'INVALID_TEMPLATE_LIBRARY_ENTRY');
+      const library=templateLibrary(next.templates,time);
+      const value=(kind==='routine'?routineTemplate:budgetTemplate)(template);
+      requirePlan(library[kind].length<32 || library[kind].some(entry=>entry.id===id),'TEMPLATE_LIBRARY_FULL');
+      next.templates.library={...library,[kind]:[...library[kind].filter(entry=>entry.id!==id),{id,name,template:value}]};
+      break;
+    }
     case 'routine-template': {
-      const value = routineTemplate(operation.template);
+      const {value:input,source} = requestedTemplate(next.templates,operation,'routine',time);
+      const value = routineTemplate(input);
       const start = operation.start;
       dateMs(start);
       requirePlan(start >= time.today,'PAST_TEMPLATE_START');
-      next.templates.routines = recordTemplate(next.templates.routines,start,value);
+      next.templates.routines = recordTemplate(next.templates.routines,start,value,source);
       for (const week of Object.values(next.weeks)) for (const day of week.days) {
         const previous = applies(initial.templates.routines,day.date);
         const future = applies(next.templates.routines,day.date);
@@ -266,13 +310,56 @@ export function planOperation(initial, operation, time, usage, validateBudget = 
       requirePlan(Array.isArray(standardEdits) && standardEdits.length <= 14 &&
         standardEdits.every(key => typeof key === 'string' && /^[0-6]:(composite|rest)$/.test(key)), 'INVALID_BUDGET_EDITS');
       const explicit = new Set(standardEdits);
-      const value = prepareBudgetTemplate(applies(initial.templates.budgets,start),operation.template,explicit);
-      next.templates.budgets = recordTemplate(next.templates.budgets,start,value);
+      const {value:input,source} = requestedTemplate(next.templates,operation,'budget',time);
+      const value = source ? budgetTemplate(input) : prepareBudgetTemplate(applies(initial.templates.budgets,start),input,explicit);
+      if (source) for (const [i] of value.days.entries()) for (const type of TYPES) explicit.add(i+':'+type);
+      next.templates.budgets = recordTemplate(next.templates.budgets,start,value,source);
       for (const [key,week] of Object.entries(next.weeks)) {
         const previous = applies(initial.templates.budgets,key);
         const future = applies(next.templates.budgets,key);
         if (!same(previous,future)) applyBudgetTemplate(week,previous,future,time,notices,explicit);
       }
+      break;
+    }
+    case 'actual-routines': {
+      const day=dateDay(next,operation.date,time);
+      const cutoff=passed(day.date,time);
+      const previous=dayRules(next.templates,day);
+      const raw=operation.routines ?? day.routines;
+      requirePlan(Array.isArray(raw) && raw.length>0 && raw.length<=96,'INVALID_ACTUAL_ROUTINES');
+      let edge=0;
+      const parsed=raw.map(item=>{
+        requirePlan(item && item.start===edge && minute(item.end) && item.end>edge,'INVALID_ACTUAL_ROUTINES');
+        edge=item.end;
+        const existing=day.routines.find(row=>row.id===item.id&&row.start<=item.start&&row.end>=item.end&&
+          ['name','icon','color','open','adjustable'].every(key=>same(row[key],item[key])));
+        if (existing) return {...existing,start:item.start,end:item.end};
+        const {start,end,name,icon,color,open,adjustable}=item;
+        const id=templateId(item.id)?item.id:'actual-'+start;
+        const row=singleRoutine({id,start,end,name,icon,color,open,adjustable},'parent');
+        return /^[0-6]:[a-zA-Z0-9_-]{1,48}$/.test(item.id??'') ? {...row,id:item.id} : row;
+      });
+      requirePlan(edge===END,'INVALID_ACTUAL_ROUTINES');
+      const allow=operation.allow ?? previous.allow;
+      const maxAdded=operation.maxAdded ?? previous.maxAdded;
+      const normalized=routineTemplate({
+        default:previous.defaultRoutine,
+        days:Array.from({length:7},()=>({routines:[],allow,maxAdded})),
+      }).days[0];
+      const protectedPast=clip(previous.allow,0,cutoff);
+      const rules={allow:coalesce([...protectedPast,...clip(normalized.allow,cutoff,END)]),maxAdded:normalized.maxAdded};
+      const frozen=clip(day.routines,0,cutoff);
+      let capacity=Math.max(0,rules.maxAdded-totalChild(frozen));
+      const future=clip(parsed,cutoff,END).flatMap(row=>{
+        if(row.source!=='child') return [row];
+        const permitted=checkPermissions(rules,row.start,row.end,row.open);
+        const keep=permitted?Math.min(capacity,row.end-row.start):0;
+        capacity-=keep;
+        return [...(keep?[{...row,end:row.start+keep}]:[]),
+          ...clip(previous.templateRoutines,row.start+keep,row.end)];
+      });
+      day.routines=coalesce([...frozen,...future]);
+      day.authorization=rules;
       break;
     }
     case 'insert-routine':
@@ -290,14 +377,13 @@ export function planOperation(initial, operation, time, usage, validateBudget = 
         if (!simulated) requirePlan(clip(day.routines,start,end).every(item => item.source === 'template'),
           'OVERLAPPING_ACTUAL_ROUTINE',{date,start,end});
         if (simulated) {
-          const template = applies(next.templates.routines,date);
-          const rule = template.days[dayIndex(date)];
+          const rule = dayRules(next.templates,day);
           requirePlan(clip(day.routines,start,end).every(item => item.adjustable),'ROUTINE_LOCKED',{date,start,end});
           requirePlan(checkPermissions(rule,start,end,row.open),'ADDITION_NOT_AUTHORIZED',{date,start,end});
         }
         day.routines = replace(day.routines,start,end,[row]);
         if (simulated) {
-          const limit = applies(next.templates.routines,date).days[dayIndex(date)].maxAdded;
+          const limit = dayRules(next.templates,day).maxAdded;
           requirePlan(totalChild(day.routines) <= limit,'DAILY_ADDITION_LIMIT',{date,limit});
         }
       }
