@@ -1,7 +1,7 @@
 import { readPlanEvidence, reply, type PlanEnv } from '../routes/usagePlan';
 import { addDays, clock, PlanError, same } from './usagePlanCalendar.mjs';
 import { projectUsagePlanExecution } from './usagePlanExecution.mjs';
-import { usagePlanTargetProfile } from './usagePlanTarget';
+import { usagePlanExecutionProfiles } from './usagePlanTarget';
 
 type MachinePlanEnv=PlanEnv & {USAGE_PLAN_MACHINE_EXECUTION_ENABLED?:string};
 type Scope={schemaVersion:1;accountId:string;childId:string;machineId:string;localUserId:string;assignmentVersion:number;bindingId:string};
@@ -33,8 +33,8 @@ async function readSavedPlan(env:MachinePlanEnv,scope:Scope,week:string) {
 
 /** 仅由 Runtime 已授权的内部服务绑定调用。机器范围与浏览器设备范围分别签名。 */
 export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Record<string,unknown>,now=Date.now(),deadlineHeader:string|null=null,transport?:AbortSignal) {
-  const target=usagePlanTargetProfile(env);
-  if(env.USAGE_PLAN_MACHINE_EXECUTION_ENABLED!=='true'||!target)
+  const executionProfiles=usagePlanExecutionProfiles(env);
+  if(env.USAGE_PLAN_MACHINE_EXECUTION_ENABLED!=='true'||!executionProfiles.length)
     return reply({code:'USAGE_PLAN_EXECUTION_DISABLED'},404);
   if(!validScope(input)) return reply({code:'INVALID_SCOPE'},400);
   // 使用与 Runtime applicationSharedQuotaSourceKey 相同的字节派生。
@@ -53,7 +53,7 @@ export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Rec
     const initial=await readSavedPlan(env,input,time.week);
     if(!initial.profile) return reply({code:'USAGE_PLAN_SCOPE_CHANGED'},403);
     const profile=initial.profile;
-    if(profile.profile_id!==target) return reply({code:'USAGE_PLAN_EXECUTION_DISABLED'},404);
+    if(!executionProfiles.includes(profile.profile_id)) return reply({code:'USAGE_PLAN_EXECUTION_DISABLED'},404);
     const revision=profile.plan_revision;
     if(revision===null||!profile.templates||initial.weeks.length!==2||
       initial.weeks.some(row=>row.revision<1||row.revision>revision))

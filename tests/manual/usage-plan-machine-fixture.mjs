@@ -171,6 +171,13 @@ export async function createMachinePlanFixture(options={}) {
     d1Databases:{RUNTIME_DB:'runtime-machine-fixture'},bindings:{USAGE_PLAN_MACHINE_EXECUTION_ENABLED:enabled?'true':'false',
       ...(published&&enabled&&options.runtimeEvidenceEnabled!==false?{USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED:'true'}:{})},
     serviceBindings:{GUARDIAN_COMPUTER_USAGE:{name:guardianName,entrypoint:'ComputerUsageService'},...(measurement?{D1_TEST_HOOK:d1Hook}:{})}});
+  const executionLists=initializeViaParent?[
+    ['both',` ${childId} , ${alternateChildId} , ${childId} `],
+    ['remaining',alternateChildId],
+    ['empty',''],
+    ['invalid',childId+',invalid id'],
+    ['empty-item',childId+', ,'+alternateChildId],
+  ]:[];
   const formalGuardians=formal?[
     guardianWorker('guardian-execution-disabled',true,{USAGE_PLAN_EXECUTION_ENABLED:'false',USAGE_PLAN_MACHINE_EXECUTION_ENABLED:'false'}),
     guardianWorker('guardian-origin-mismatch',true,{GUARDIAN_PUBLIC_BASE_URL:'https://different.example'}),
@@ -182,6 +189,10 @@ export async function createMachinePlanFixture(options={}) {
       guardianWorker('guardian-split',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:[childId,alternateChildId,'uninitialized'].join(',')}),
       guardianWorker('guardian-split-invalid',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:childId+',invalid id'}),
       guardianWorker('guardian-split-empty',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:''}),
+      ...executionLists.map(([name,list])=>guardianWorker('guardian-execution-list-'+name,true,{
+        USAGE_PLAN_PREVIEW_PROFILE_IDS:[childId,alternateChildId,'uninitialized'].join(','),
+        USAGE_PLAN_EXECUTION_PROFILE_IDS:list,
+      })),
     ]:[]),
   ]:[];
   const formalRuntimes=formal?[
@@ -191,6 +202,7 @@ export async function createMachinePlanFixture(options={}) {
       runtimeWorker('runtime-guardian-target-other',true,'guardian-target-other'),
       runtimeWorker('runtime-guardian-execution-disabled',true,'guardian-execution-disabled'),
       runtimeWorker('runtime-guardian-split',true,'guardian-split'),
+      ...executionLists.map(([name])=>runtimeWorker('runtime-guardian-execution-list-'+name,true,'guardian-execution-list-'+name)),
     ]:[]),
   ]:[];
   const mf=new Miniflare(convertV4MiniflareOptions({cf:false,workers:[

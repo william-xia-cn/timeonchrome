@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { testPublishedEvidence } from './usage-plan-published-evidence-local.mjs';
+import { newProfileTimeDefaults } from '../../workers/src/services/newProfileTimeDefaults.mjs';
 
 const cursor=({childId,bindingId,policyVersion,revision,usageRevision,digest})=>
   ({childId,bindingId,policyVersion,revision,usageRevision,digest});
@@ -69,15 +70,20 @@ await testPublishedEvidence({formalDeviceEndpoint:true,initializeViaParent:true,
 
     const template=structuredClone(managed.budgetTemplate);
     template.days[3].rest={min:90,standard:120,max:180,adjustable:true};
+    template.days[4].rest={min:90,standard:120,max:180,adjustable:true};
     const grant={expectedRevision:managed.revision,operations:[{type:'budget-template',start:managed.weekStart,template}]};
     const preview=await expect(fixture.manage('POST',grant),200);
     assert.equal(preview.canSave,true);
     await expect(fixture.manage('PUT',{...grant,proof:preview.proof}),200);
     const initialPlan=await expect(read(),200);
-    const intent={expected:cursor(initialPlan),intent:{kind:'budget',date:today,category:'rest',standardSeconds:9000,link:false}};
+    const blocked={expected:cursor(initialPlan),intent:{kind:'budget',date:today,category:'rest',standardSeconds:9000,link:false}};
+    const blockedResult=await expect(read({method:'POST',body:blocked}),422,'PLAN_INTENT_BLOCKED');
+    assert.deepEqual(blockedResult.blockers,[{code:'BUDGET_ALREADY_CONSUMED',date:today}]);
+    const tomorrow=new Date(Date.parse(today)+86400000).toISOString().slice(0,10);
+    const intent={...blocked,intent:{...blocked.intent,date:tomorrow}};
     const saved=await expect(read({method:'POST',body:intent}),200);
     assert(saved.revision>initialPlan.revision);
-    assert.equal(saved.balance.dayRemainingSeconds,initialPlan.balance.dayRemainingSeconds+1800);
+    assert.deepEqual(saved.balance,initialPlan.balance);
     assert.deepEqual(await expect(read(),200),saved);
     const native=await expect(fixture.read(),200);
     assert.equal(native.revision,saved.revision);
@@ -137,13 +143,149 @@ await testPublishedEvidence({formalDeviceEndpoint:true,initializeViaParent:true,
     await expect(readOther({worker:'guardian-split'}),404,disabledBrowser);
     await expect(fixture.read({worker:'runtime-guardian-split'}),200);
     await expect(machineOther({worker:'runtime-guardian-split'}),404,disabledMachine);
+    assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(splitBefore));
+    const excludedBrowserToken='isolated-excluded-browser-plan-token';
+    const excludedMachineToken=fixture.otherMachineToken;
+    const excludedUser='excluded-local-user-000000000000000000';
+    await gd.prepare(`INSERT INTO devices (id,profile_id,device_token,status,monitoring_enabled,last_seen,created_at)
+      VALUES('excluded-browser','excluded',?,'bound',1,?,?)`).bind(excludedBrowserToken,now,now).run();
+    await rd.batch([
+      rd.prepare(`INSERT INTO runtime_machine_users_v2 (machine_id,local_user_id,display_name,first_seen_at_ms,last_seen_at_ms,session_active,policy_state)
+        VALUES('other-fixture',?,'fixture',?,?,0,'applied')`).bind(excludedUser,now-120000,now-120000),
+      rd.prepare(`INSERT INTO runtime_user_assignments_v2 VALUES('other-fixture',?,?,?,1,'override',?,?)`)
+        .bind(excludedUser,assignmentVersion,'excluded',now-120000,now-120000),
+    ]);
+    const guardianList=name=>'guardian-execution-list-'+name;
+    const runtimeList=name=>'runtime-guardian-execution-list-'+name;
+    const both=guardianList('both'), remaining=guardianList('remaining');
+    const nextWeek='2026-12-21';
+    const {templates:{routines:[{value:routine}]}}=newProfileTimeDefaults(nextWeek);
+    for(const profileId of [childId,alternateChildId]){
+      const parent=await expect(manageSplit(profileId),200);
+      const budget=structuredClone(parent.budgetTemplate);
+      budget.days[0].rest={min:90,standard:120,max:180,adjustable:true};
+      const intent={expectedRevision:parent.revision,
+        operations:[{type:'routine-template',start:nextWeek,template:routine},
+          {type:'budget-template',start:nextWeek,template:budget}]};
+      const draft=await expect(manageSplit(profileId,'POST',intent),200);
+      assert.equal(draft.canSave,true);
+      await expect(manageSplit(profileId,'PUT',{...intent,proof:draft.proof}),200);
+    }
+    const beforeLists=await snapshot();
+    const weekPath='/device/usage-plan-week/v1?contract=usage-plan-execution-v1&weekStart='+nextWeek;
+    const readWeek=(options={})=>read({worker:both,path:weekPath,...options});
+    const [firstPlan,secondPlan,firstMachine,secondMachine,firstWeek,secondWeek]=await Promise.all([
+      expect(read({worker:both}),200),
+      expect(readOther({worker:both}),200),
+      expect(fixture.read({worker:runtimeList('both')}),200),
+      expect(machineOther({worker:runtimeList('both')}),200),
+      expect(readWeek(),200),
+      expect(readWeek({credential:otherBrowserToken}),200),
+    ]);
+    assert.deepEqual([firstPlan.childId,firstMachine.childId,firstWeek.cursor.childId],Array(3).fill(childId));
+    assert.deepEqual([secondPlan.childId,secondMachine.childId,secondWeek.cursor.childId],Array(3).fill(alternateChildId));
+    assert.notEqual(firstWeek.cursor.bindingId,secondWeek.cursor.bindingId);
+    assert.deepEqual(firstMachine.balance,firstPlan.balance);
+    assert.deepEqual(secondMachine.balance,secondPlan.balance);
+
+    const budgetOperation=standard=>({kind:'budget',date:nextWeek,standard,link:false,pinned:[]});
+    const weekIntent=(current,operations)=>({expected:current.cursor,weekStart:nextWeek,operations});
+    const moveFreeTime=target=>({kind:'move',date:nextWeek,start:745,end:775,target});
+    const firstIntent=weekIntent(firstWeek,[moveFreeTime(810),budgetOperation(150)]);
+    const secondIntent=weekIntent(secondWeek,[moveFreeTime(855),budgetOperation(160)]);
+    const routineAt=(plan,minute)=>plan.days[0].routines.find(row=>row.start<=minute&&minute<row.end);
+    const assertMoved=(plan,target,otherTarget)=>{
+      assert.equal(routineAt(plan,745).open.includes('rest'),false);
+      const moved=routineAt(plan,target);
+      assert.deepEqual([moved.start,moved.end,moved.name,moved.source],[target,target+30,'自由时间','child']);
+      assert.equal(routineAt(plan,otherTarget).open.includes('rest'),false);
+    };
+    const [firstDraft,secondDraft]=await Promise.all([
+      expect(readWeek({method:'POST',body:firstIntent}),200),
+      expect(readWeek({credential:otherBrowserToken,method:'POST',body:secondIntent}),200),
+    ]);
+    assert.equal(firstDraft.canSave,true,JSON.stringify(firstDraft.blockers));
+    assert.equal(secondDraft.canSave,true,JSON.stringify(secondDraft.blockers));
+    assertMoved(firstDraft,810,855);
+    assertMoved(secondDraft,855,810);
+    const firstCommit={...firstIntent,proof:firstDraft.proof};
+    const secondCommit={...secondIntent,proof:secondDraft.proof};
+    await expect(readWeek({credential:otherBrowserToken,method:'POST',body:firstIntent}),409,'PLAN_PREVIEW_CHANGED');
+    await expect(readWeek({credential:otherBrowserToken,method:'PUT',body:firstCommit}),409,'PLAN_PREVIEW_CHANGED');
+    await expect(readWeek({method:'PUT',body:{...firstIntent,proof:secondDraft.proof}}),409,'PLAN_PREVIEW_CHANGED');
+    assert.deepEqual(await snapshot(),beforeLists);
+    const savedFirstWeek=await expect(readWeek({method:'PUT',body:firstCommit}),200);
+    assert.equal(savedFirstWeek.days[0].budgets.rest.standard,150);
+    assertMoved(savedFirstWeek,810,855);
+    assert.deepEqual(await expect(readWeek({credential:otherBrowserToken}),200),secondWeek);
+    const savedSecondWeek=await expect(readWeek({credential:otherBrowserToken,method:'PUT',body:secondCommit}),200);
+    assert.equal(savedSecondWeek.days[0].budgets.rest.standard,160);
+    assertMoved(savedSecondWeek,855,810);
+    const firstReadback=await expect(readWeek(),200);
+    assert.deepEqual(firstReadback.cursor,savedFirstWeek.cursor);
+    assert.deepEqual(firstReadback.days,savedFirstWeek.days);
+    const afterSaves=await snapshot();
+    assert.deepEqual(withoutPlans(afterSaves),withoutPlans(beforeLists));
+    const firstFollowUp=weekIntent(firstReadback,[budgetOperation(155)]);
+    const firstFollowUpDraft=await expect(readWeek({method:'POST',body:firstFollowUp}),200);
+    assert.equal(firstFollowUpDraft.canSave,true,JSON.stringify(firstFollowUpDraft.blockers));
+    const firstFollowUpCommit={...firstFollowUp,proof:firstFollowUpDraft.proof};
+
+    const denyWeek=async (worker,credential,body)=>{
+      await expect(readWeek({worker,credential}),404,disabledBrowser);
+      await expect(readWeek({worker,credential,method:'POST',body}),404,disabledBrowser);
+      await expect(readWeek({worker,credential,method:'PUT',body}),404,disabledBrowser);
+    };
+    await expect(read({worker:both,credential:excludedBrowserToken}),404,disabledBrowser);
+    await expect(read({worker:both,credential:excludedBrowserToken,method:'POST',body:otherIntent}),404,disabledBrowser);
+    const excludedPath=new URL(fixture.planPath,'http://localhost');
+    excludedPath.searchParams.set('localUserId',excludedUser);
+    await expect(fixture.read({worker:runtimeList('both'),credential:excludedMachineToken,path:excludedPath.pathname+excludedPath.search}),
+      404,disabledMachine);
+    await denyWeek(both,excludedBrowserToken,firstCommit);
+    for(const name of ['remaining','empty','invalid','empty-item']){
+      const worker=guardianList(name);
+      await expect(read({worker}),404,disabledBrowser);
+      await expect(read({worker,method:'POST',body:stale}),404,disabledBrowser);
+      await expect(fixture.read({worker:runtimeList(name)}),404,disabledMachine);
+      await denyWeek(worker,fixture.browserToken,firstFollowUpCommit);
+      if(name!=='remaining'){
+        await expect(readOther({worker}),404,disabledBrowser);
+        await expect(machineOther({worker:runtimeList(name)}),404,disabledMachine);
+        await denyWeek(worker,otherBrowserToken,secondCommit);
+      }
+    }
+    assert.equal((await expect(readOther({worker:remaining}),200)).childId,alternateChildId);
+    assert.equal((await expect(machineOther({worker:runtimeList('remaining')}),200)).childId,alternateChildId);
+    const secondReadback=await expect(readWeek({worker:remaining,credential:otherBrowserToken}),200);
+    assert.deepEqual(secondReadback.cursor,savedSecondWeek.cursor);
+    assert.deepEqual(secondReadback.days,savedSecondWeek.days);
+    assert.equal((await expect(manageSplit(childId,'GET',undefined,remaining),200)).persisted,true);
+    assert.equal((await expect(manageSplit(alternateChildId,'GET',undefined,remaining),200)).persisted,true);
+    assert.deepEqual(await snapshot(),afterSaves);
+    const retainedWeek=(options={})=>readWeek({worker:remaining,credential:otherBrowserToken,...options});
+    const secondFollowUp=weekIntent(secondReadback,[budgetOperation(165)]);
+    const secondFollowUpDraft=await expect(retainedWeek({method:'POST',body:secondFollowUp}),200);
+    assert.equal(secondFollowUpDraft.canSave,true,JSON.stringify(secondFollowUpDraft.blockers));
+    assert.deepEqual(await snapshot(),afterSaves);
+    const retainedSave=await expect(retainedWeek({method:'PUT',body:{...secondFollowUp,proof:secondFollowUpDraft.proof}}),200);
+    assert.equal(retainedSave.cursor.revision,secondReadback.cursor.revision+1);
+    assert.equal(retainedSave.days[0].budgets.rest.standard,165);
+    assertMoved(retainedSave,855,810);
+    const retainedReadback=await expect(retainedWeek(),200);
+    assert.deepEqual(retainedReadback.cursor,retainedSave.cursor);
+    assert.deepEqual(retainedReadback.days,retainedSave.days);
+    assert.deepEqual(await expect(readWeek(),200),firstReadback);
+    const afterRevocation=await snapshot();
+    assert.deepEqual(withoutPlans(afterRevocation),withoutPlans(afterSaves));
     const splitRollover=Date.parse('2026-12-28T00:02:00+08:00');
-    assert.equal(await fixture.prepareWeeks(splitRollover,'runtime-guardian-split'),3);
-    assert.equal(await fixture.prepareWeeks(splitRollover,'runtime-guardian-split'),0);
+    assert.equal(await fixture.prepareWeeks(splitRollover,runtimeList('remaining')),3);
+    assert.equal(await fixture.prepareWeeks(splitRollover,runtimeList('remaining')),0);
     const splitWeeks=await gd.prepare('SELECT profile_id FROM usage_plan_weeks_v1 WHERE week_start=? ORDER BY profile_id')
       .bind('2027-01-04').all();
     assert.deepEqual(splitWeeks.results,[{profile_id:childId},{profile_id:alternateChildId}]);
-    assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(splitBefore));
+    assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(afterRevocation));
+    console.log('PASS execution allowlist: two bound profiles; each moved a routine and changed a budget; revoked preview denied; retained profile still saves; independent preview and rollover; ledger unchanged');
     console.log('PASS split profile gates: two preview and rollover profiles, one browser and machine execution profile');
     console.log('PASS single target profile and rollover: two valid Guardian and machine bindings; parent init and save with execution off; denied GET/POST/PUT and machine read; missing/empty/changed target; plans, raw ledgers and ACK retained');
   }});

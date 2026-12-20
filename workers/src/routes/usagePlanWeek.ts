@@ -5,7 +5,7 @@ import { addDays, clock, monday, PlanError, requirePlan, same } from '../service
 import { dayRules } from '../services/usagePlan.mjs';
 import { budgetOverview, canonicalHash, validSeconds } from '../services/usagePlanEvidence.mjs';
 import { CONTRACT, projectUsagePlanExecution } from '../services/usagePlanExecution.mjs';
-import { usagePlanTargetProfile } from '../services/usagePlanTarget';
+import { usagePlanExecutionProfiles } from '../services/usagePlanTarget';
 import { adjustUsagePlanWeek } from '../services/usagePlanWeek.mjs';
 
 export const USAGE_PLAN_WEEK_ROUTE='/device/usage-plan-week/v1';
@@ -24,7 +24,7 @@ export async function handleUsagePlanWeek(request:Request,env:ExecutionEnv,now=D
     const identity=await verifyDeviceTokenFromRequest(request,env);
     if(!identity) return reply({code:'UNAUTHORIZED'},401);
     if(identity.unbound||!identity.deviceId) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
-    if(identity.profileId!==usagePlanTargetProfile(env)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
+    if(!usagePlanExecutionProfiles(env).includes(identity.profileId)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
     const binding:Binding={profileId:identity.profileId,deviceId:identity.deviceId,token:request.headers.get('Authorization')!.slice(7)};
     const time=clock(now), nextWeek=addDays(time.week,7);
     const body=request.method==='GET'?null:await readBody(request);

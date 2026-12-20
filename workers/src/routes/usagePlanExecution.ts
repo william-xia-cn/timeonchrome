@@ -3,7 +3,7 @@ import { readBody, readPlanEvidence, reply, type PlanEnv } from './usagePlan';
 import { clock, addDays, END, minuteAmount, PlanError, requirePlan, same } from '../services/usagePlanCalendar.mjs';
 import { adjustUsagePlanWeek } from '../services/usagePlanWeek.mjs';
 import { validSeconds } from '../services/usagePlanEvidence.mjs';
-import { usagePlanTargetProfile } from '../services/usagePlanTarget';
+import { usagePlanExecutionProfiles } from '../services/usagePlanTarget';
 import { CONTRACT, checkUsagePlanCursor, projectUsagePlanExecution } from '../services/usagePlanExecution.mjs';
 
 export const USAGE_PLAN_DEVICE_ROUTE = '/device/usage-plan-execution/v1';
@@ -122,7 +122,7 @@ export async function handleUsagePlanExecution(request:Request,env:ExecutionEnv,
     const identity=await verifyDeviceTokenFromRequest(request,env);
     if(!identity) return reply({code:'UNAUTHORIZED'},401);
     if(identity.unbound || !identity.deviceId) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
-    if(identity.profileId!==usagePlanTargetProfile(env)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
+    if(!usagePlanExecutionProfiles(env).includes(identity.profileId)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
     const binding={profileId:identity.profileId,deviceId:identity.deviceId,token:request.headers.get('Authorization')!.slice(7)};
     const time=clock(now);
     const initial=await readScope(env,binding,time.week);
