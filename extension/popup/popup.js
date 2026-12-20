@@ -11,25 +11,9 @@ const SITE_REQUEST_MESSAGE_OPTIONS = { attempts: 3, timeoutMs: 2500 };
 
 document.addEventListener('DOMContentLoaded', async () => {
   bindPopupEvents();
+  bindSuspectSegmentStatus();
 
-  const snapshotPromise = getPopupLocalSnapshotSafe();
-  snapshotPromise.then((snapshot) => {
-    lastPopupSnapshot = snapshot || {};
-    popupStatsContext = {
-      config: snapshot?.config || popupStatsContext.config || {},
-      stats: snapshot?.stats || popupStatsContext.stats || {},
-    };
-    renderModeButtons(snapshot || {});
-    renderRuntimeStatus(snapshot || {});
-    for (const item of snapshot?.config?.siteClassificationRequestsV1 ?? []) {
-      if (item.status === 'pending' && item.requestedClassification === 'study') requestedScopes.add(item.requestedNormalizedValue);
-    }
-    showStudyRequestEntry();
-    hydrateSiteRequestInputFromSnapshot('snapshot_ready');
-  });
-
-  init(snapshotPromise).catch((error) => renderPopupLoadError(error));
-  getSuspectSegmentSummarySafe().then(renderSuspectSegmentStatus);
+  init().catch((error) => renderPopupLoadError(error));
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === 'DEVICE_UNBOUND') {
@@ -750,16 +734,13 @@ async function getPopupFastStatusSafe() {
   }
 }
 
-async function getPopupLocalSnapshotSafe() {
+async function getPopupLocalSnapshotSafe(siteOnly = false) {
   const activeTabHint = await getPopupActiveTabHint();
-  const cachedStatePromise = getPopupCachedStateSafe();
+  let snapshot;
   try {
-    const snapshot = await sendMsg({ type: 'GET_POPUP_LOCAL_SNAPSHOT', activeTabHint }, { attempts: 1, timeoutMs: 900 }) || {};
-    const cachedState = await cachedStatePromise;
-    const cachedConfig = hasClassificationConfig(snapshot?.config) ? null : cachedState?.config;
-    return withActiveTabHintFallback(snapshot, activeTabHint, cachedConfig);
+    snapshot = await sendMsg({ type: 'GET_POPUP_LOCAL_SNAPSHOT', activeTabHint, siteOnly }, { attempts: 1, timeoutMs: siteOnly ? 900 : 5000 }) || {};
   } catch (_) {
-    const cachedState = await cachedStatePromise;
+    const cachedState = await getPopupCachedStateSafe();
     const cachedConfig = cachedState?.config || null;
     return withActiveTabHintFallback({
       mode: 'study',
@@ -771,6 +752,11 @@ async function getPopupLocalSnapshotSafe() {
       childName: cachedState?.childName || null,
     }, activeTabHint, cachedConfig);
   }
+  if (hasClassificationConfig(snapshot.config)) {
+    return withActiveTabHintFallback(snapshot, activeTabHint);
+  }
+  const cachedState = await getPopupCachedStateSafe();
+  return withActiveTabHintFallback(snapshot, activeTabHint, cachedState?.config);
 }
 
 async function getPopupActiveTabHint() {
@@ -956,23 +942,50 @@ async function setMode(mode) {
   }
 }
 
-async function init(snapshotPromise = getPopupLocalSnapshotSafe()) {
+async function init(snapshotPromise = getPopupLocalSnapshotSafe(true)) {
   const snapshot = await snapshotPromise;
   lastPopupSnapshot = snapshot || {};
-  hydrateSiteRequestInputFromSnapshot('init_snapshot');
   const config = snapshot?.config || {};
   const stats = snapshot?.stats || {};
   const runtimeStatus = snapshot || {};
   popupStatsContext = { config, stats };
+  renderModeButtons(runtimeStatus);
+  renderRuntimeStatus(runtimeStatus);
+  for (const item of config.siteClassificationRequestsV1 ?? []) {
+    if (item.status === 'pending' && item.requestedClassification === 'study') requestedScopes.add(item.requestedNormalizedValue);
+  }
+  showStudyRequestEntry();
+  hydrateSiteRequestInputFromSnapshot('init_snapshot');
 
   const childName = snapshot?.childName;
   const nameEl = document.getElementById('child-name-header');
   if (nameEl && childName) nameEl.textContent = childName + ' 的时间';
   renderCloudBindingNotice(snapshot?.cloudStatus || {});
 
+  // Read the original quota details once, only when their panel becomes visible.
+  // Its late reply must not overwrite a changed mode, site or application input.
+  const classic = document.getElementById('classic-controls');
+  async function loadDetails() {
+    if (classic && (classic.hidden || !classic.open)) return;
+    classic?.removeEventListener('toggle', loadDetails);
+    try {
+      const detail = await getPopupLocalSnapshotSafe();
+      if (!detail?.ok) throw new Error('用量暂不可用');
+      renderQuotaDetails(detail);
+    } catch {
+      const bars = document.getElementById('quota-bars');
+      if (bars) bars.textContent = '用量暂不可用';
+    }
+  }
+  classic?.addEventListener('toggle', loadDetails);
+  void loadDetails();
+  return { ok: true, runtimeStatus };
+}
+
+function renderQuotaDetails(snapshot) {
+  const { config = {}, stats = {} } = snapshot;
+  const runtimeStatus = snapshot;
   const modeUsage = resolveModeUsageWithLive(stats, config, runtimeStatus);
-  renderModeButtons(runtimeStatus || {});
-  renderRuntimeStatus(runtimeStatus || {});
   const {
     studySeconds,
     restSeconds,
@@ -1068,12 +1081,20 @@ async function init(snapshotPromise = getPopupLocalSnapshotSafe()) {
   return { ok: true, runtimeStatus };
 }
 
+function bindSuspectSegmentStatus() {
+  const classic = document.getElementById('classic-controls');
+  function loadWhenVisible() {
+    if (classic && (classic.hidden || !classic.open)) return;
+    classic?.removeEventListener('toggle', loadWhenVisible);
+    getSuspectSegmentSummarySafe().then(renderSuspectSegmentStatus);
+  }
+  classic?.addEventListener('toggle', loadWhenVisible);
+  loadWhenVisible();
+}
+
 async function getSuspectSegmentSummarySafe() {
   try {
-    return await Promise.race([
-      sendMsg({ type: 'GET_SUSPECT_SEGMENT_SUMMARY' }),
-      new Promise((resolve) => setTimeout(() => resolve({ ok: false, timeout: true }), 1500)),
-    ]);
+    return await sendMsg({ type: 'GET_SUSPECT_SEGMENT_SUMMARY' }, { attempts: 1, timeoutMs: 1500 });
   } catch (_) {
     return { ok: false };
   }
