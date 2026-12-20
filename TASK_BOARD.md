@@ -2,6 +2,8 @@
 
 ## 时间管理正式界面 · 本地候选 codex/time-management-ui-candidate-20261220
 
+- PR #356 以 1da4c79 集成到 #355 之后。仅补齐三项测试，本地复核均通过。周表路由与复合审核各自分发，切换后重新选择同一档案时拒绝过期结果，设备审计只排除两条计划路径（16/16）。产品文件保持原候选和 #355 内容，合并不触发生产部署。
+
 - [x] 高风险管理层变更，以主线 49e30aa 为基线，复用 a9229d3、c43f016 的执行和计量证据。家长三个页签、孩子我的时间、整周预览与提交、Popup、申请用于学习和 A2 图标已接入正式源码。保留访问管理、使用分析及原入口。新建档案沿用 #354，旧档案首次保存前说明周表初始化影响。
 - [x] 云端隔离测试通过。plan-week-server-local、usage-plan-execution-local、usage-plan-device-https-local 覆盖模板库、移动与重移、同周联动、180 和 181 秒、缺证、并发、换绑、历史保护及批次失败回滚。双 Worker 隔离用量样本按网页 90 秒、去重应用 100 秒合计 190 秒。小时明细不一致时保留可信日值。Guardian 和 Runtime 相关 TypeScript 校验及 8 个单元测试入口通过。
 - [x] Windows 真 Chrome 专项 plan-parent-chrome-local、plan-child-ui 通过。家长保存与预览、下周模板、孩子跨日草稿、鼠标键盘操作及过去只读已核。桌面、窄屏、Popup 和图标目视为 PASS_WITH_MANUAL_EVIDENCE。定稿对照 Matched，未发现未处理的 Deviated、Missing、Extra。

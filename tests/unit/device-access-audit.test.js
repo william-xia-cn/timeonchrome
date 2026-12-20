@@ -32,12 +32,16 @@ function run() {
   expectTrue('worker imports device access audit helpers', index.includes('recordDeviceAccessAudit') && index.includes('handleDeviceAccessAuditQuery'));
   expectTrue('worker exposes account query endpoint', index.includes('device-access-audit') && index.includes('handleDeviceAccessAuditQuery(request, env)'));
   const auditRequestRule = /^\s*const auditRequest = ([^;]+);/m.exec(index)?.[1].replace(/\s+/g, '');
-  expectTrue('worker centrally audits device routes except the usage plan execution route',
-    auditRequestRule === "path.startsWith('/device/')&&path!==USAGE_PLAN_DEVICE_ROUTE?request.clone():null"
+  expectTrue('worker centrally audits device routes except the two exact usage plan paths',
+    auditRequestRule === "path.startsWith('/device/')&&![USAGE_PLAN_DEVICE_ROUTE,USAGE_PLAN_WEEK_ROUTE].includes(path)?request.clone():null"
     && index.includes('ctx.waitUntil(')
     && index.includes('recordDeviceAccessAudit(auditRequest as unknown as Request, env, response.clone(), auditStartedAt)'));
 
   const usagePlan = read('workers/src/routes/usagePlanExecution.ts');
+  const weekPlan = read('workers/src/routes/usagePlanWeek.ts');
+  expectTrue('the weekly plan audit exception is confined to its exact device endpoint',
+    index.includes("import { handleUsagePlanWeek, USAGE_PLAN_WEEK_ROUTE } from './routes/usagePlanWeek';")
+    && weekPlan.replace(/\s+/g, '').includes("exportconstUSAGE_PLAN_WEEK_ROUTE='/device/usage-plan-week/v1';"));
   expectTrue('proof exchange stays in the central audit',
     index.includes("import { handleUsagePlanExecution, USAGE_PLAN_DEVICE_ROUTE } from './routes/usagePlanExecution';")
     && usagePlan.includes("export const USAGE_PLAN_DEVICE_ROUTE = '/device/usage-plan-execution/v1';"));
