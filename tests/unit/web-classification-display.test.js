@@ -12,7 +12,7 @@ function createFixture(){
     CREATE TABLE devices(id PRIMARY KEY,profile_id,device_name,status,monitoring_enabled,last_seen,device_token,created_at,last_recovered_at,unbound_at);
     INSERT INTO devices VALUES('a','p','fixture','bound',1,2000000000000,'synthetic',1,NULL,NULL);
     CREATE TABLE site_classification_requests_v1(id PRIMARY KEY,profile_id,client_request_id,status,decision,decided_at,decision_target_type,decision_normalized_value,requested_normalized_value,updated_at);
-    CREATE TABLE usage_segments_v1(id PRIMARY KEY,profile_id,device_id,date,timezone,day_start_ms,day_end_ms,start_ms,end_ms,duration_seconds,domain,channel,mode,source_state,settlement_reason,parent_segment_id,part_index,part_count,tab_id,window_id,description_json,managed_target_id,managed_target_type,managed_target_namespace,managed_target_value,managed_target_label_at_time,target_source_at_time,target_rule_id,target_match_level,target_classification_at_time,quota_bucket_at_time,created_at,uploaded_at,updated_at);`);
+    CREATE TABLE usage_segments_v1(id PRIMARY KEY,profile_id,device_id,date,timezone,day_start_ms,day_end_ms,start_ms,end_ms,duration_seconds,domain,channel,mode,source_state,settlement_reason,parent_segment_id,part_index,part_count,tab_id,window_id,description_json,managed_target_id,managed_target_type,managed_target_namespace,managed_target_value,managed_target_label_at_time,target_source_at_time,target_rule_id,target_match_level,target_classification_at_time,quota_bucket_at_time,created_at,uploaded_at INTEGER,updated_at);`);
   for(const file of ['023_device_accounts_v2','024_profile_accounts_v2','025_account_reconciliation_v2','026_profile_account_snapshots_v2',
     '027_device_account_capabilities_v2','029_usage_accounting_corrections_v1','031_profile_config_history_v1','034_effective_web_usage'])
     db.exec(fs.readFileSync(path.join(root,'workers/migrations/'+file+'.sql'),'utf8'));
@@ -46,7 +46,7 @@ function createFixture(){
         new Function('exports',ts.transpileModule(fs.readFileSync(full,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(values);
         return values;
       }
-      if(dep.endsWith('.js')||dep.endsWith('.json'))return require(full);
+      if(dep.endsWith('.js')||dep.endsWith('.mjs')||dep.endsWith('.json'))return require(full);
       return load(path.relative(src,full).replaceAll('\\','/'));
     },m,m.exports);
     return m.exports;
@@ -119,6 +119,56 @@ function consume(rows){
     return {seconds:target.rangeSeconds,breakdown:target.displayUsageBreakdown.range,...usageExplanationSummary(target,false)};
   `)(require('../../app-runtime-management/contracts/web-usage-buckets.cjs'),key=>key,rows);
 }
+async function latePublishedMembers(){
+  const originalNow=Date.now,committedAt=Date.parse('2026-12-16T00:00:22+08:00'),receivedAt=committedAt+96_000;
+  let now=committedAt;
+  Date.now=()=>now;
+  try{
+    const f=createFixture(),stamp=at('23:59:59');
+    const early=seg('early','18:01:00',10,'study','study','study');
+    const members=[seg('last-a','23:59:03',15,'restricted','rest'),seg('last-b','23:59:18',30,'composite','rest'),
+      seg('last-zero','23:59:49',0,'study','study','study')].map(s=>({...s,uploadedAt:receivedAt}));
+    const lastRevision=await packet([early,...members],215,stamp);
+    assert.equal(lastRevision.manifest.rawFactCount,4);
+    f.addSegments([early]);
+    const published=await f.publish(lastRevision);
+    assert.equal(published.committedAt,committedAt);
+    assert.equal(published.publishedRevision,215);
+    const accountHead=()=>f.db.prepare('SELECT * FROM device_account_heads_v2').get();
+    const head=accountHead();
+    const week=(await f.quota('2026-12-14','2026-12-20')).days;
+    assert.deepEqual(week.find(day=>day.date===date).bucketsSeconds,{study:10,composite:0,rest:45});
+    const missing={'unknown/study':10,'unknown/rest':45};
+    assert.deepEqual(usage((await f.display(date)).daily),missing);
+
+    now=receivedAt;
+    f.addSegments([members[0]]);
+    assert.deepEqual(usage((await f.display(date)).daily),missing);
+    const extra={...seg('after-cutoff','23:59:50',4,'restricted','rest'),createdAt:stamp+1,uploadedAt:receivedAt};
+    f.addSegments([...members.slice(1),extra]);
+    const changed=()=>f.db.prepare('SELECT total_changes() AS n').get().n;
+    const writes=changed();
+    const restored=await f.display(date);
+    const expected={'study/study':10,'restricted/rest':15,'composite/rest':30};
+    assert.deepEqual(usage(restored.daily),expected,'同一已发布修订在跨日原段到齐后恢复分类');
+    assert.deepEqual(usage(restored.hourly),expected);
+    assert.deepEqual(usage(restored.hourly.filter(row=>row.hour===23)),{'restricted/rest':15,'composite/rest':30});
+    assert.equal(restored.daily.reduce((n,row)=>n+row.segments_count,0),3);
+    assert.deepEqual(await f.display(date),restored);
+    assert.equal(changed(),writes);
+    assert.deepEqual(accountHead(),head);
+    assert.deepEqual((await f.quota('2026-12-14','2026-12-20')).days,week);
+
+    const updateUpload=f.db.prepare("UPDATE usage_segments_v1 SET uploaded_at=? WHERE id='last-zero'");
+    for(const bad of [null,0,receivedAt+1,receivedAt-0.5,'invalid']){
+      updateUpload.run(bad);
+      assert.deepEqual(usage((await f.display(date)).daily),missing);
+    }
+    updateUpload.run(receivedAt);
+    f.db.prepare("UPDATE usage_segments_v1 SET id='different-zero' WHERE id='last-zero'").run();
+    assert.deepEqual(usage((await f.display(date)).daily),missing);
+  }finally{Date.now=originalNow;}
+}
 async function main(){
   const f=createFixture();
   const raw=[seg('a','16:15:34',285,'study','study'),seg('b','16:21:00',272,'study','study','study'),
@@ -147,10 +197,10 @@ async function main(){
   assert.equal(rec.status,'mismatch');assert.equal(rec.total_seconds_delta,0);
   const dayRows=()=>f.db.prepare('SELECT manifest_hash,stats_hash,raw_fact_hash FROM device_account_manifests_v2').all();
   const original=dayRows();
-  // 哈希错误、同设备缺段、迟到未配对及额外事实都不能借小时标签猜分类。
+  // 哈希错误、同设备缺段、未来入库时间及额外事实都不能借小时标签猜分类。
   for(const sql of ["UPDATE usage_segments_v1 SET target_classification_at_time='blocked' WHERE id='c'",
     "UPDATE usage_segments_v1 SET device_id='b' WHERE id='c'",
-    "UPDATE usage_segments_v1 SET uploaded_at=2100000000000 WHERE id='a'",
+    `UPDATE usage_segments_v1 SET uploaded_at=${Date.now()+86_400_000} WHERE id='a'`,
     "UPDATE usage_segments_v1 SET created_at=1 WHERE id='later'",
     "UPDATE device_account_heads_v2 SET revision=70"]){
     f.db.exec('SAVEPOINT check_bad;'+sql);
@@ -194,13 +244,14 @@ async function main(){
   assert.equal((await h.quota(date)).days[0].bucketsSeconds.rest,60);
   const prepare=h.env.DB.prepare;
   h.env.DB.prepare=sql=>{
-    if(sql.includes('COUNT(s.uploaded_at)'))throw Error('isolated display read unavailable');
+    if(sql.includes('FROM device_account_heads_v2 h JOIN usage_segments_v1 s'))throw Error('isolated display read unavailable');
     return prepare(sql);
   };
   const unavailable=await h.display(date);
   assert.deepEqual(usage(unavailable.daily),{'restricted/rest':60});
   assert.deepEqual(usage(unavailable.hourly),{'restricted/rest':60});
   assert.equal((await h.quota(date)).days[0].bucketsSeconds.rest,60);
-  console.log('PASS P0-2 manifest → commit → published → display/console/quota, 557+1473, late +1776 once, overlap keys, correction and missing evidence');
+  await latePublishedMembers();
+  console.log('PASS P0-2 manifest → commit → published → display/console/quota, cross-midnight late members, unchanged revision/quotas, correction and missing evidence');
 }
 if(require.main===module)main().catch(e=>{console.error(e);process.exitCode=1;});
