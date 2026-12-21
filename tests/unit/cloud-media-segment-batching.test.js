@@ -29,11 +29,11 @@ function loadUpload(injected) {
     'createSegmentBatchId',
     'parseSegmentUploadAck',
     'applySegmentUploadAck',
-    'uploadMediaSegmentsV1',
+    'uploadMediaSegmentsForBinding',
   ].map((name) => extractFunctionSource(source, name)).join('\n');
   const names = Object.keys(injected);
   return new Function('__injected',
-    `const { ${names.join(', ')} } = __injected;\n${functions}\nreturn uploadMediaSegmentsV1;`)(injected);
+    `const { ${names.join(', ')} } = __injected;\n${functions}\nreturn uploadMediaSegmentsForBinding;`)(injected);
 }
 
 function check(label, condition, details = '') {
@@ -53,9 +53,8 @@ async function runScenario({ count = 250, failRequest = 0 } = {}) {
     MAX_MEDIA_SEGMENT_BATCHES_PER_SYNC: 4,
     CLOUD_CONFIG: { KEYS: { V1_LAST_MEDIA_SEGMENT_UPLOAD_AT: 'last_media_upload' } },
     getPendingMediaSegments: async () => ({ pendingCount: segments.length, segments }),
-    getMediaUploadBackoff: async () => ({ attempt: 0, nextRetryAt: 0, lastError: null }),
-    clearMediaUploadBackoff: async () => {},
-    recordMediaUploadBackoff: async (error) => backoff.push(error),
+    getRawUploadBackoff: async () => ({ attempt: 0, nextRetryAt: 0, lastError: null }),
+    updateRawUploadBackoff: async (_lane, _prior, { retryError }) => { if (retryError) backoff.push(retryError); },
     buildMediaSegmentsUploadPayload: async (ids) => ({ schemaVersion: 1, segments: ids.map((id) => ({ id })) }),
     cloudRequest: async (_method, _path, body, retries) => {
       requests.push({ ids: body.segments.map((item) => item.id), retries, batchId: body.batchId });
@@ -84,7 +83,7 @@ async function runScenario({ count = 250, failRequest = 0 } = {}) {
   check('only confirmed media ids are cleared', partial.uploaded.length === 1 && partial.uploaded[0].length === 100, JSON.stringify(partial.uploaded));
   check('failed media batch keeps short error metadata', partial.failed.length === 1 && partial.failed[0].error === 'request_timeout', JSON.stringify(partial.failed));
   check('media failure enters cross-sync backoff', partial.backoff[0] === 'request_timeout', JSON.stringify(partial.backoff));
-  check('media retry error is function-local in strict ESM execution', extractFunctionSource(source, 'uploadMediaSegmentsV1').includes('let retryError = null'));
+  check('media retry error is function-local in strict ESM execution', extractFunctionSource(source, 'uploadMediaSegmentsForBinding').includes('let retryError = null'));
   check('media materialization waits for segment confirmation', source.includes('mediaSegmentsConfirmed') && source.includes("reason: 'media_segments_pending'"));
 
   console.log('[Cloud Media Segment Batching] 10/10 passed');

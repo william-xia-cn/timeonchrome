@@ -12,6 +12,7 @@ function fixture(initial = {}) {
   let failCommit = false, bytesOverride = null, fetchHook = null, maintenanceCalls = 0;
   let rejectPostCommitProbe = false, bindingCommitted = false;
   let commitHook = null;
+  let clockOffset = 0;
   const area = data => ({
     async get(keys = null) {
       const names = keys === null ? Object.keys(data) : Array.isArray(keys) ? keys : [keys];
@@ -36,6 +37,7 @@ function fixture(initial = {}) {
   const context = vm.createContext({ chrome, console: { log() {}, warn() {}, error() {} },
     crypto: require('node:crypto').webcrypto, TextEncoder, TextDecoder, URL, URLSearchParams,
     AbortController, DOMException, setTimeout, clearTimeout, queueMicrotask, structuredClone, atob, btoa,
+    Date: class extends Date { static now() { return Date.now() + clockOffset; } },
     fetch: async (url, options) => {
       const request = { url, headers: options.headers, body: options.body ? JSON.parse(options.body) : null };
       requests.push(request);
@@ -43,6 +45,7 @@ function fixture(initial = {}) {
       let body = { success: true };
       if (url.endsWith('/device/usage-segments/v1')) body = {
         accepted: request.body.segments.map(segment => ({ id: segment.id, contentHash: segment.contentHash })), rejected: [] };
+      if (url.endsWith('/device/media-segments/v1')) body = { acceptedIds: request.body.segments.map(segment => segment.id) };
       return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
     } });
   const logs = new Proxy({}, { get: () => () => Promise.resolve() });
@@ -72,6 +75,7 @@ function fixture(initial = {}) {
   const budget = load('infra/storage-budget.js');
   budget.registerStoragePressureHandler(async () => { maintenanceCalls++; });
   return { values, requests, cloud, ledger, load, chrome, fetch: context.fetch,
+    advance(ms) { clockOffset += ms; },
     fail(value) { failCommit = value; }, pressure(value) { bytesOverride = value; }, hook(value) { fetchHook = value; },
     maintenance: () => maintenanceCalls,
     commitHook(hook) { commitHook = hook; },
@@ -87,6 +91,116 @@ function fixture(initial = {}) {
   };
 }
 const archived = f => Object.values(f.values.ledger_binding_archives_v1 || {});
+const rawRequests = f => f.requests.filter(request => /\/device\/(usage|media)-segments\/v1$/.test(request.url));
+const usageRetryKey = 'cloud_usage_upload_backoff_v1';
+const mediaRetryKey = 'cloud_media_upload_backoff_v1';
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+async function verifyRawRecovery() {
+  const f = fixture(); await f.bind(A); await f.settle(A);
+  const seed = Object.values(f.values.usage_segments_v1)[0];
+  const web = Array.from({ length: 215 }, (_, i) => ({ ...seed, id: 'web-' + i }));
+  const media = Array.from({ length: 153 }, (_, i) => ({ ...seed, id: 'media-' + i, mediaClass: 'foregroundAudio' }));
+  f.values.usage_segments_v1 = Object.fromEntries(web.map(row => [row.id, row]));
+  f.values.media_segments_v1 = Object.fromEntries(media.map(row => [row.id, row]));
+  f.values.segment_sync_outbox_v1 = { dirtySegmentIds: web.map(row => row.id) };
+  f.values.media_segment_sync_outbox_v1 = { pendingIds: media.map(row => row.id) };
+  const statsBackoff = { attempt: 4, nextRetryAt: Date.now() + 1_800_000, lastError: 'http_503' };
+  f.values[usageRetryKey] = { ...statsBackoff, segments: { attempt: 3 } };
+  f.values[mediaRetryKey] = { attempt: 3 };
+  f.hook(async request => {
+    if (/segments\/v1$/.test(request.url)) throw new TypeError('Failed to fetch');
+  });
+  assert.equal((await f.cloud.uploadUsageSegmentsV1({ enabled: true })).failed, 100);
+  assert.equal((await f.cloud.uploadMediaSegmentsV1({ enabled: true })).failed, 100);
+  assert.equal(f.values[usageRetryKey].segments.lastError, 'fetch_failed');
+  assert.equal(f.values[mediaRetryKey].lastError, 'fetch_failed');
+  assert.equal(f.values[usageRetryKey].segments.nextRetryAt - f.values[usageRetryKey].segments.failedAt, 1_800_000);
+  assert.equal((await f.cloud.uploadUsageSegmentsV1({ enabled: true })).reason, 'retry_backoff');
+  assert.equal((await f.cloud.uploadMediaSegmentsV1({ enabled: true })).reason, 'retry_backoff');
+  assert.equal(rawRequests(f).length, 2);
+
+  f.advance(65_000);
+  let started, release;
+  const entered = new Promise(resolve => { started = resolve; });
+  f.hook(async request => {
+    if (!request.url.endsWith('/device/usage-segments/v1')) return;
+    started();
+    await new Promise(resolve => { release = resolve; });
+    const [ok, wrong, rejected, ...rest] = request.body.segments;
+    return json({
+      accepted: [...[ok, ...rest].map(({ id, contentHash }) => ({ id, contentHash })),
+        { id: wrong.id, contentHash: '0'.repeat(64) }],
+      rejected: [{ id: rejected.id, code: 'invalid_segment' }],
+    });
+  });
+  const heartbeat = f.cloud.sendHeartbeat();
+  await entered;
+  assert.equal(f.values[usageRetryKey].segments.recoveryUsed, true, 'reservation is stored before fetch');
+  assert.equal((await f.cloud.uploadUsageSegmentsV1({ enabled: true })).reason, 'upload_in_progress');
+  release();
+  await heartbeat;
+  assert.deepEqual(rawRequests(f).map(row => row.body.segments.length), [100, 100, 100, 100]);
+  const [firstWeb, recoveryWeb] = rawRequests(f).filter(request => request.url.endsWith('/usage-segments/v1'));
+  assert.equal(JSON.stringify(firstWeb.body), JSON.stringify(recoveryWeb.body), 'web retries the same payload and batch key');
+  assert.equal(f.values.segment_sync_outbox_v1.dirtySegmentIds.length, 117);
+  assert.equal(f.values.segment_sync_outbox_v1.lastErrors['web-1'], 'upload_missing_content_ack');
+  assert.equal(f.values.segment_sync_outbox_v1.lastErrors['web-2'], 'invalid_segment');
+  assert.equal(f.values.media_segment_sync_outbox_v1.pendingIds.length, 53);
+  assert.deepEqual(Object.fromEntries(Object.keys(statsBackoff).map(key => [key, f.values[usageRetryKey][key]])), statsBackoff);
+
+  const restarted = fixture(f.values);
+  await restarted.cloud.sendHeartbeat();
+  assert.equal(rawRequests(restarted).length, 0, 'a further authenticated success after restart cannot repeat the shortcut');
+  f.hook(null);
+  const before = f.requests.length;
+  const sync = await f.cloud.syncUsageStatsByDateWatermarkV1({ enabled: true });
+  assert.equal(sync.reason, 'retry_backoff');
+  assert(f.requests.slice(before).some(request => request.url.includes('/device/accounts/v2/snapshot?')));
+  assert(f.requests.slice(before).every(request => !request.url.endsWith('/device/stats/v1')));
+  console.log('PASS: real heartbeat recovers one web/media batch independently, keeps strict content ACK and V2 download, and resists repeat/concurrent triggers');
+
+  for (const status of [429, 503, 422]) {
+    const rejected = fixture(); await rejected.bind(A); await rejected.settle(A);
+    rejected.hook(async request => request.url.endsWith('/device/usage-segments/v1')
+      ? json({ error: 'synthetic failure' }, status) : undefined);
+    assert.equal((await rejected.cloud.uploadUsageSegmentsV1({ enabled: true })).failed, 1);
+    rejected.advance(10_000);
+    rejected.hook(null);
+    await rejected.cloud.sendHeartbeat();
+    assert.equal(rawRequests(rejected).length, 1, `HTTP ${status} cannot trigger early retry`);
+    const pending = rejected.values.segment_sync_outbox_v1.dirtySegmentIds;
+    assert.equal(pending.length, 1);
+  }
+  console.log('PASS: HTTP 429/503/non-network errors cannot be bypassed by an authenticated heartbeat');
+
+  const scoped = fixture(); await scoped.bind(A); await scoped.settle(A);
+  scoped.values[usageRetryKey] = { ...statsBackoff, segments: { attempt: 3 } };
+  scoped.hook(async request => {
+    if (request.url.endsWith('/device/usage-segments/v1')) throw new TypeError('Failed to fetch');
+  });
+  await scoped.cloud.uploadUsageSegmentsV1({ enabled: true });
+  scoped.hook(null);
+  scoped.advance(65_000);
+  await scoped.cloud.cloudRequest('POST', '/device/client-logs/v1', { logs: [] }, 1);
+  assert((await scoped.bind(B)).success);
+  await scoped.settle(B);
+  scoped.values[usageRetryKey] = copy(archived(scoped)[0].values[usageRetryKey]);
+  const b = await scoped.cloud.uploadUsageSegmentsV1({ enabled: true, recoveryOnly: true });
+  assert.equal(b.reason, 'retry_backoff', 'A proof cannot unlock a pending batch in B');
+  assert.equal(rawRequests(scoped).length, 1);
+  const legacy = { ...statsBackoff, lastError: 'fetch_failed' };
+  scoped.values[usageRetryKey] = legacy;
+  await scoped.cloud.sendHeartbeat();
+  assert.equal(rawRequests(scoped).length, 1, 'upgraded client retains an unscoped legacy deadline');
+  scoped.values[usageRetryKey] = { ...statsBackoff, segments: { attempt: 0 } };
+  const separate = await scoped.cloud.syncUsageStatsByDateWatermarkV1({ enabled: true });
+  assert.equal(separate.segments.uploaded, 1, 'stats block does not block ordinary raw uploads');
+  assert.equal(separate.reason, 'retry_backoff', 'raw success does not clear stats block');
+  assert.equal(scoped.values[usageRetryKey].nextRetryAt, statsBackoff.nextRetryAt);
+  console.log('PASS: old binding proof and legacy combined deadline stay guarded while new raw and stats schedules are independent');
+}
+
 async function run() {
   const f = fixture();
   assert((await f.bind(A)).success);
@@ -209,7 +323,9 @@ async function run() {
   retry.hook(async () => new Response('{"error":"synthetic"}', { status: 503 }));
   assert((await retry.cloud.uploadUsageSegmentsV1({ enabled: true })).failed > 0);
   retry.hook(null);
-  assert.equal((await retry.cloud.uploadUsageSegmentsV1({ enabled: true })).failed, 0);
+  assert.equal((await retry.cloud.uploadUsageSegmentsV1({ enabled: true })).reason, 'retry_backoff');
+  retry.advance(60_001);
+  assert.equal((await retry.cloud.uploadUsageSegmentsV1({ enabled: true })).uploaded, 1);
   assert.deepEqual(Object.keys(retry.values.usage_segments_v1), ids);
   assert.equal(retry.values.segment_sync_outbox_v1.dirtySegmentIds.length, 0);
   console.log('PASS: same-scope retry keeps fact IDs; committed binding is not reported as rolled back');
@@ -302,5 +418,6 @@ async function run() {
     { id: 'fixture-extension', url: 'https://fixture.invalid' });
   assert.equal(denied.success, false); assert.equal(page.values.cloud_profile_id, B.profile_id);
   console.log('PASS: real doBind -> CLOUD_BIND router -> background; remote failure and untrusted sender retain old binding');
+  await verifyRawRecovery();
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

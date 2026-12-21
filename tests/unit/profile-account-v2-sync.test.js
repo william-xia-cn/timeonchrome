@@ -24,7 +24,12 @@ function extractFunctionSource(code, name) {
 function loadFunction(name, injected) {
   const source = fs.readFileSync(path.join(__dirname, '..', '..', 'extension', 'infra', 'cloud-sync.js'), 'utf8');
   const fn = extractFunctionSource(source, name);
-  return new Function('__injected', `const { ${Object.keys(injected).join(', ')} } = __injected;\n${fn}\nreturn ${name};`)(injected);
+  const dependencies = {
+    runExclusiveSegmentUpload: async (_lane, task) => task(),
+    makeUsageDateSyncResult: () => ({ uploaded: 0, failed: 0, errors: [], skipped: false }),
+    ...injected,
+  };
+  return new Function('__injected', `const { ${Object.keys(dependencies).join(', ')} } = __injected;\n${fn}\nreturn ${name};`)(dependencies);
 }
 
 let passed = 0;
@@ -98,6 +103,7 @@ function check(label, condition, detail = '') {
     '../../extension/infra/cloud-sync.js'), 'utf8'), 'syncUsageUploadsByDateWatermarkV1');
   check('upload scheduler no longer owns snapshot download', !uploadCode.includes('syncProfileAccountV2ShadowSnapshot'));
   const actualBackoffUploads = loadFunction('syncUsageUploadsByDateWatermarkV1', {
+    uploadUsageSegmentsForBinding: async () => ({ skipped: true, errors: [], uploaded: 0, pendingCount: 0, failed: 0 }),
     getUsageUploadBackoff: async () => ({ nextRetryAt: Date.now() + 60000, lastError: 'synthetic_retry' }),
     makeUsageDateSyncResult: () => ({ failed: 0, errors: [], skipped: false }),
   });

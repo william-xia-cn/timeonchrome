@@ -19,7 +19,7 @@ import { closeCurrentSession, initSession, getSession as getTimingSession } from
 import { recover } from './runtime/recovery.js';
 import { recoverMediaSessionsOnLifecycle } from './runtime/media-session.js';
 import { getCappedElapsedMs } from './runtime/time-boundary.js';
-import { drainUsageSettlementJournal, reconcileUsageLedger } from './core/usage-segments.js';
+import { drainUsageSettlementJournal, reconcileUsageLedger, subscribePersistedUsageSegments } from './core/usage-segments.js';
 import { getConfig, saveConfig, resetDailyLockedDomains, cleanOldStats, cleanOldSessions, DEFAULT_CONFIG, CONFIG_KEY, VISIT_SESSIONS_KEY, MIN_SESSION_DURATION, SESSION_KEY, LAST_RESET_DATE_KEY, SITE_CLASSIFICATION_REQUESTS_KEY, getDateKey, formatDate, extractDomain, getStatsRange, clearTemporaryCompositeDomainByTab, clearTemporaryCompositeDomainByTabDomainMismatch } from './infra/storage.js';
 import { runV1StorageMaintenance } from './infra/storage-maintenance.js';
 import { budgetedLocalSet, registerStoragePressureHandler } from './infra/storage-budget.js';
@@ -63,8 +63,17 @@ import { readQuotaReadModelV2 } from './core/quota-read-model-v2.js';
 import { createSharedAccessPolicyIdentityV2 } from './core/shared-contracts/1.58.0/shared-access.js';
 import { readSharedAccessPolicyV2Lkg } from './infra/shared-access-policy-reader.js';
 import { pollSharedAccessIntegration, initSharedAccessIntegration } from './product/shared-access-integration.js';
-import { registerSharedSyncDiagnosticsReader } from './infra/shared-sync-diagnostics.js';
-registerSharedSyncDiagnosticsReader();
+import { registerSharedSyncDiagnosticsReader, createWindowsCoverageReader } from './infra/shared-sync-diagnostics.js';
+registerSharedSyncDiagnosticsReader({
+  readCoverage: /Windows/i.test(globalThis.navigator?.userAgent || '') ? createWindowsCoverageReader({
+    subscribe: subscribePersistedUsageSegments,
+    context: () => {
+      const { profileId, deviceId, apiBase, deviceToken, v1SyncEnabled } = getSyncState();
+      return { profileId, deviceId, apiBase, bound: !!deviceToken, sync: v1SyncEnabled,
+        ready: localGuardianBootstrapState === 'ready', monitoring: isMonitoringEnabled() };
+    },
+  }) : null,
+});
 
 async function evaluateRestUsageReminder(options) {
   if (!isSharedAccessRuntimeEnabled() && readForcedUsePolicy(await getConfig()).enabled) {

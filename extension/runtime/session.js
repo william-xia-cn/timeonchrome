@@ -364,9 +364,14 @@ async function resolveManagedTargetForOpen(domain, options = {}, mode = null) {
   const snapshotFields = typeof managedTargets !== 'undefined' && typeof managedTargets.managedTargetSnapshotFields === 'function'
     ? managedTargets.managedTargetSnapshotFields
     : ((attribution, inputMode) => managedTargetFieldsFrom({ targetMatchLevel: attribution?.fallback ? 'domain_fallback' : null }, inputMode));
-  const attribution = source && resolveAttribution
-    ? resolveAttribution(config, requests, source)
+  let attribution = source && resolveAttribution
+    ? resolveAttribution(config, requests, source, {
+        includeBrowserInternalUsage: options.includeBrowserInternalUsage,
+      })
     : fallbackAttribution(domain || '');
+  if (attribution?.fallback && attribution.domain?.endsWith('.chrome-local') && attribution.domain !== domain) {
+    attribution = resolveAttribution(config, requests, domain || '');
+  }
   return snapshotFields(attribution, mode);
 }
 
@@ -788,9 +793,10 @@ export async function transitionStateAt(newState, newDomain, timestamp = Date.no
       isDuplicateForegroundOpen(session, newState, newDomain, reason, options);
     let replacement = null;
     let targetCarryMs = 0;
-    if (duplicate && options.url && now >= session.startTime && hasManagedTargetSnapshot(session)) {
+    if (duplicate && options.url && now >= session.startTime) {
       const candidate = await resolveManagedTargetForOpen(newDomain, { ...options, compareOnly: true }, cachedEffectiveMode);
-      if (changedTarget(session, candidate)) {
+      const internalPage = candidate?.targetClassificationAtTime === 'other' && !candidate.managedTargetId;
+      if ((hasManagedTargetSnapshot(session) || internalPage) && changedTarget(session, candidate)) {
         replacement = candidate;
         targetCarryMs = splitRemainder(session, now);
       }
@@ -1291,7 +1297,10 @@ export async function settleCurrentSessionSegment(timingSession, closeTimeMs, re
       ? options.bindingScope : await resolveSettlementIdentity(effectiveSession, reason);
     const managedTargetFields = hasManagedTargetSnapshot(effectiveSession)
       ? frozenFields(effectiveSession, mode)
-      : await resolveManagedTargetForOpen(effectiveSession.domain || null, options, mode);
+      // 关闭事件可能携带下一页的 URL，不能作为旧段免扣费的证据。
+      : await resolveManagedTargetForOpen(effectiveSession.domain || null, {
+          ...options, includeBrowserInternalUsage: false,
+        }, mode);
 
     const settlementInput = {
       startMs,

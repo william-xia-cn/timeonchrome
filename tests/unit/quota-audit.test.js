@@ -21,6 +21,21 @@ const api = load('extension/core/quota-audit.js', 'validateQuotaAuditRequest,bui
   assert.equal(diff.days[0].localRawRest - diff.days[0].cloudRawRest, 19009);
   assert.equal(diff.pendingIds.length, 694);
   assert.equal(diff.days[0].aggregateDelta, 0);
+  const internal = { ...segment, targetClassificationAtTime: 'other', quotaBucketAtTime: 'other' };
+  const other = await api.verifyQuotaAuditPackets(await api.buildQuotaAuditSnapshot({
+    usage_segments_v1: { s1: internal },
+    daily_usage_stats_v1: { [date]: { targets: { internal: { activeByQuotaBucket: { other: 19009 } } } } },
+  }, request, now, 'snapshot-other'));
+  const cloud = api.projectAuditSegment(internal);
+  assert.deepEqual(other.rows[0].slice(7,10), ['rest', 'other', 'other']);
+  assert.equal(other.manifest.days[0].other, 19009);
+  assert.equal(other.manifest.days[0].unknown, 0);
+  assert.equal(api.compareQuotaAudit(other, [cloud]).days[0].unionRawRest, 0);
+  other.rows[0][8] = other.rows[0][9] = 'unknown';
+  assert.equal(api.compareQuotaAudit(other, [cloud]).conflicts.length, 1);
+  delete other.manifest.days[0].other;
+  assert.equal(api.compareQuotaAudit(other, [cloud]).conflicts.length, 0);
+  assert.equal(cloud[9], 'other');
   assert.equal((await api.verifyQuotaAuditPackets(packets.filter((_, i) => i !== 1))).complete, false);
   const corrupt = structuredClone(packets); corrupt[1].rows[0][5]++;
   assert.equal((await api.verifyQuotaAuditPackets(corrupt)).reason, 'checksum_mismatch');
