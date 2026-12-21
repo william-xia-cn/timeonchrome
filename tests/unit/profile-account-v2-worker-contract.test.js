@@ -50,11 +50,16 @@ function check(label, condition) { if (!condition) throw new Error(label); passe
     publicSyncEntry.includes('return runBindingScopedUpload(() => syncUsageStatsForBinding(options));'));
   const syncEntry = cloudSync.slice(cloudSync.indexOf('async function syncUsageStatsForBinding('),
     cloudSync.indexOf('async function syncUsageUploadsByDateWatermarkV1('));
+  const snapshotRead = 'const snapshot = await syncProfileAccountV2ShadowSnapshot({ enabled });';
+  const beforeSnapshot = syncEntry.slice(0, syncEntry.indexOf(snapshotRead));
+  const guardedUpload = /\btry\s*\{\s*result\s*=\s*await\s+runExclusiveSegmentUpload\(\s*'usage',\s*\(\)\s*=>\s*syncUsageUploadsByDateWatermarkV1\(\{ enabled \}\),\s*makeUsageDateSyncResult\s*\);\s*\}\s*catch\s*\(error\)\s*\{/;
+  const uploadMatch = guardedUpload.exec(beforeSnapshot);
   check('confirmed snapshot reading remains independent of upload failure',
-    syncEntry.includes('result = await syncUsageUploadsByDateWatermarkV1({ enabled });')
-    && syncEntry.indexOf('} catch (error) {') > syncEntry.indexOf('await syncUsageUploadsByDateWatermarkV1')
-    && syncEntry.indexOf('const snapshot = await syncProfileAccountV2ShadowSnapshot({ enabled });') > syncEntry.indexOf('} catch (error) {')
-    && !/\breturn\b|\bif\s*\(/.test(syncEntry.slice(0, syncEntry.indexOf('const snapshot ='))));
+    syncEntry.includes(snapshotRead)
+    && uploadMatch
+    && /\r?\n  \}[ \t]*\r?\n(?:[ \t]*\/\/[^\r\n]*\r?\n)*\s*$/.test(
+      beforeSnapshot.slice(uploadMatch.index + uploadMatch[0].length))
+    && !/\breturn\b|\bif\s*\(/.test(beforeSnapshot));
   const stats = read('workers', 'src', 'routes', 'stats.ts');
   check('V1 stats route remains isolated from V2 profile heads', !stats.includes('profile_account_day_heads_v2') && !stats.includes('device_account_heads_v2'));
 
