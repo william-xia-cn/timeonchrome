@@ -51,15 +51,16 @@ export async function webDisplayClassification(env:Env,account:DeviceAccountMani
     rawFactCount>budget.left||!manifestId||!rawFactHash||!statsHash)return pending();
   budget.left-=rawFactCount;
   try{
-    // 先核实仍为同一发布指针，并限制本次读取的事实数量。迟到的新事实不能补入旧清单。
-    const guard=await env.DB.prepare(`SELECT COUNT(*) AS n,COUNT(s.uploaded_at) AS received,MAX(s.uploaded_at) AS last
+    // 原段可以在发布后到齐。先核实仍为同一发布指针及入库时间，再核销清单成员。
+    const guard=await env.DB.prepare(`SELECT COUNT(*) AS n,
+        COUNT(CASE WHEN typeof(s.uploaded_at)='integer' AND s.uploaded_at BETWEEN 1 AND ? THEN 1 END) AS received
       FROM device_account_heads_v2 h JOIN usage_segments_v1 s ON s.profile_id=h.profile_id
         AND s.device_id=h.device_id AND s.date=h.date AND s.created_at<=h.generated_at
       WHERE h.profile_id=? AND h.device_id=? AND h.date=? AND h.manifest_id=? AND h.revision=?
         AND h.generated_at=? AND h.committed_at=? AND h.raw_fact_hash=? AND h.stats_hash=?`)
-      .bind(profileId,deviceId,date,manifestId,revision,generatedAt,committedAt,rawFactHash,statsHash)
-      .first<{n:number;received:number;last:number}>();
-    if(!guard||guard.n!==rawFactCount||guard.received!==rawFactCount||guard.last>committedAt)return pending();
+      .bind(Date.now(),profileId,deviceId,date,manifestId,revision,generatedAt,committedAt,rawFactHash,statsHash)
+      .first<{n:number;received:number}>();
+    if(!guard||guard.n!==rawFactCount||guard.received!==rawFactCount)return pending();
     const raw=await readRawSegments(env,profileId,deviceId,date,generatedAt);
     if(raw.length!==rawFactCount||new Set(raw.map(s=>s.id)).size!==rawFactCount)return pending();
     const facts=await Promise.all(raw.map(async s=>({id:s.id,contentHash:await hashUsageSegmentContent(s)})));
