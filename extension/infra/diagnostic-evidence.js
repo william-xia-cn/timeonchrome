@@ -61,7 +61,7 @@ export function buildSyncHealth(data) {
   return { readStatus: data ? 'ok' : 'unknown', queues,
     confirmedThrough: validAuditDate(data?.usage_stats_history_synced_through_date_v1) ? data.usage_stats_history_synced_through_date_v1 : null,
     confirmationMeaning: 'historical_date_watermark_not_proof_all_current_ids_uploaded',
-    usageRetryAt: numeric(data?.cloud_usage_upload_backoff_v1?.nextRetryAt),
+    usageRetryAt: numeric((data?.cloud_usage_upload_backoff_v1?.segments || data?.cloud_usage_upload_backoff_v1)?.nextRetryAt),
     mediaRetryAt: numeric(data?.cloud_media_upload_backoff_v1?.nextRetryAt),
   };
 }

@@ -46,6 +46,18 @@ export function renderSharedSyncDiagnostics(container, model, failure = null, pa
   const c = model.connection || {};
   row('运行版本', text(model.version));
   row('当前连接', c.connectedCurrent === true ? '已连接' : c.connectedCurrent === false ? '未连接' : '未知');
+  const coverage = model.browserCoverage;
+  if (coverage) {
+    const label = { enabled: '计时已启用', paused: '计时已暂停', unbound: '未绑定',
+      starting: '后台尚未就绪', unverified: '当前账本归属待核' }[coverage.status] || '状态读取失败';
+    row('Windows 网页覆盖', `当前 Chrome 档案 · ${label}。其他窗口使用的档案需单独核对。`);
+    if (['enabled', 'paused'].includes(coverage.status)) {
+      row('最近前台网页段结束', coverage.lastActiveEndMs ? time(coverage.lastActiveEndMs) : '本次后台运行期间尚未观察到');
+      const pending = coverage.pending == null ? '队列未知' : `队列待传 ${coverage.pending} 条`;
+      const retry = coverage.sync === false ? ' · 原段同步未启用' : coverage.retryMs ? ` · 预计重试 ${time(coverage.retryMs)}` : '';
+      row('网页原段上传', `${pending}${retry} · 最近批次响应 ${time(coverage.lastResponseMs)}`);
+    }
+  }
   row('历史连接成功时间', time(c.lastSuccessAtMsHistorical));
   row('历史连接错误码', text(c.lastErrorCodeHistorical));
   const rejection = c.responseRejection;

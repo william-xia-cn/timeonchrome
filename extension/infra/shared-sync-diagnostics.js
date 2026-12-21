@@ -316,7 +316,49 @@ export function buildSharedSyncDiagnostics(stored = {}, native = {}, live = {}, 
   };
 }
 
-export function registerSharedSyncDiagnosticsReader({ runtime = chrome.runtime, storage = chrome.storage.local,
+// Evidence is local to this worker and Chrome profile. Do not load the ledger or trigger a sync.
+export function createWindowsCoverageReader({ subscribe, context }) {
+  const matches = (a, b) => !!a?.profileId && !!a.deviceId && !!a.apiBase
+    && a.profileId === b?.profileId && a.deviceId === b.deviceId && a.apiBase === b.apiBase;
+  let latest = null;
+  subscribe(segments => {
+    const scope = context();
+    if (!scope.bound || !matches(latest, scope)) latest = null;
+    if (!scope.bound) return;
+    for (const s of segments) {
+      if (s.channel === 'active' && integer(s.durationSeconds) > 0
+        && s.profileId === scope.profileId && s.deviceId === scope.deviceId
+        && integer(s.endMs) > (latest?.endMs || 0) && s.endMs <= Date.now()) {
+        latest = { profileId: scope.profileId, deviceId: scope.deviceId, apiBase: scope.apiBase, endMs: s.endMs };
+      }
+    }
+  });
+  return async storage => {
+    const before = context();
+    if (!before.ready || !before.bound) {
+      latest = null;
+      return { status: before.ready ? 'unbound' : 'starting' };
+    }
+    const data = await storage.get(['cloud_profile_id', 'cloud_device_id', 'ledger_binding_scope_v1',
+      'segment_sync_outbox_v1', 'cloud_v1_last_segment_upload_at', 'cloud_usage_upload_backoff_v1']);
+    const current = context();
+    if (!current.ready || !current.bound || !matches(before, current) || !matches(current, data.ledger_binding_scope_v1)
+      || current.profileId !== data.cloud_profile_id || current.deviceId !== data.cloud_device_id) {
+      latest = null;
+      return { status: 'unverified' };
+    }
+    const queue = data.segment_sync_outbox_v1?.dirtySegmentIds;
+    const backoff = data.cloud_usage_upload_backoff_v1;
+    const retry = integer((backoff?.segments || backoff)?.nextRetryAt);
+    return { status: current.monitoring ? 'enabled' : 'paused', sync: boolean(current.sync),
+      lastActiveEndMs: matches(latest, current) ? latest.endMs : null,
+      pending: Array.isArray(queue) ? queue.length : null,
+      lastResponseMs: integer(data.cloud_v1_last_segment_upload_at) || null,
+      retryMs: Array.isArray(queue) && queue.length && retry > Date.now() ? retry : null };
+  };
+}
+
+export function registerSharedSyncDiagnosticsReader({ runtime = chrome.runtime, storage = chrome.storage.local, readCoverage = null,
   native = readNativeHostDiagnosticState,
   permissions = typeof chrome === 'undefined' ? null : chrome.permissions, observeV2 = readSharedV2Observation,
   readUsagePlanRefresh = readNativeUsagePlanRefreshDiagnostic, readUsagePlanStatus = readNativeUsagePlanStatusDiagnostic,
@@ -349,14 +391,18 @@ export function registerSharedSyncDiagnosticsReader({ runtime = chrome.runtime, 
       const planStatus = extended ? null : await Promise.resolve().then(readUsagePlanStatus).catch(() => null);
       const browserPlan = await Promise.resolve().then(readBrowserUsagePlanStatus).catch(() => null);
       const samePlanContext = !!before && before === await readScopeHash();
+      const coverage = readCoverage
+        ? await Promise.resolve().then(() => readCoverage(storage)).catch(() => ({ status: 'unavailable' })) : null;
       const latestNative = native();
       const sameConnection = nativeState.connected === true && latestNative.connected === true
         && integer(nativeState.connectionGeneration) !== null
         && nativeState.connectionGeneration === latestNative.connectionGeneration;
       failure = 'diagnostics_projection_failed';
-      respond({ ok: true, diagnostics: buildSharedSyncDiagnostics(stored, nativeState, {},
+      const diagnostics = buildSharedSyncDiagnostics(stored, nativeState, {},
         Date.now(), runtime.getManifest().version, v2, sameConnection ? planRefresh : null,
-        sameConnection ? planStatus : null, sameConnection && samePlanContext ? planDetails : null, browserPlan) });
+        sameConnection ? planStatus : null, sameConnection && samePlanContext ? planDetails : null, browserPlan);
+      if (coverage) diagnostics.browserCoverage = coverage;
+      respond({ ok: true, diagnostics });
       } catch (_) { respond({ ok: false, errorCode: failure }); }
     })();
     return true;

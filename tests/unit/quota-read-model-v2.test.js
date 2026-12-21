@@ -30,6 +30,32 @@ function check(label, condition) {
 
 const quota = loadModule();
 
+function rebuiltProjection(buckets) {
+  return quota.buildLocalQuotaProjectionV2({
+    '2026-12-21': { compactedByChannel: { active: 9 }, compactedActiveByQuotaBucket: { rest: 9 } },
+    '2026-12-22': {
+      domains: { 'retained.example': { activeSeconds: 106 } },
+      targets: { retained: { activeByQuotaBucket: { rest: 63, other: 43 } } },
+      compactedByChannel: { active: 44, pip: 10, backgroundMedia: 90 },
+      compactedOnlineByMode: { rest: 54 },
+      compactedActiveByQuotaBucket: buckets,
+    },
+  }, { date: '2026-12-22', weekStart: '2026-12-21', weekEnd: '2026-12-27' });
+}
+const rebuilt = rebuiltProjection({ rest: 31, other: 13 });
+check('retained and compacted active seconds count once', rebuilt.today.onlineSeconds === 150 &&
+  rebuilt.today.byQuotaBucket.rest === 94 && rebuilt.today.byQuotaBucket.other === 56 &&
+  rebuilt.weekRestSeconds === 103 && rebuilt.complete);
+check('compacted seconds never acquire an invented domain', Object.values(rebuilt.today.byDomain).join() === '106');
+const partial = rebuiltProjection({ other: 13 });
+check('mixed old compacted facts leave the missing portion unallocated', !partial.complete &&
+  partial.today.onlineSeconds === 150 && partial.today.unallocatedSeconds === 31 && partial.today.byQuotaBucket.other === 56);
+for (const buckets of [undefined, { rest: 45 }, { rest: -1 }, { rest: 3.5 }, { invalid: 44 }]) {
+  const incomplete = rebuiltProjection(buckets);
+  check('missing or inconsistent compacted buckets cannot inflate Rest', !incomplete.complete &&
+    incomplete.today.unallocatedSeconds === 44 && incomplete.today.byQuotaBucket.rest === 63);
+}
+
 const local = quota.buildLocalQuotaProjectionV2({
   '2026-09-11': {
     domains: {

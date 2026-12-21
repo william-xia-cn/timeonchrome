@@ -825,10 +825,25 @@ function applySegmentToDomainRowStats(domainStats, segment) {
   if (!domainStats.rows[rowKey]) {
     domainStats.rows[rowKey] = { channel, mode, durationSeconds: 0, segmentsCount: 0 };
   }
-  domainStats.rows[rowKey].durationSeconds =
-    Number(domainStats.rows[rowKey].durationSeconds || 0) + Number(segment.durationSeconds || 0);
-  domainStats.rows[rowKey].segmentsCount = Number(domainStats.rows[rowKey].segmentsCount || 0) + 1;
+  const row = domainStats.rows[rowKey];
+  updateStatsRowBounds(row, segment);
+  row.durationSeconds = Number(row.durationSeconds || 0) + Number(segment.durationSeconds || 0);
+  row.segmentsCount = Number(row.segmentsCount || 0) + 1;
   domainStats.segmentsCount = Number(domainStats.segmentsCount || 0) + 1;
+}
+
+function updateStatsRowBounds(row, segment) {
+  if (!(Number(segment.durationSeconds) > 0)) return;
+  const alreadyHasUsage = Number(row.durationSeconds) > 0;
+  // A new segment cannot establish the boundary of an older positive row.
+  if (Number.isFinite(segment.startMs)) {
+    if (!alreadyHasUsage) row.firstSeenAt = segment.startMs;
+    else if (Number.isFinite(row.firstSeenAt)) row.firstSeenAt = Math.min(row.firstSeenAt, segment.startMs);
+  }
+  if (Number.isFinite(segment.endMs)) {
+    if (!alreadyHasUsage) row.lastSeenAt = segment.endMs;
+    else if (Number.isFinite(row.lastSeenAt)) row.lastSeenAt = Math.max(row.lastSeenAt, segment.endMs);
+  }
 }
 
 /**
@@ -852,9 +867,7 @@ export async function getHourlyUsageStats(hourKey = null) {
  * 从 segments 重建每日聚合（用于对账/迁移）。
  */
 export async function rebuildDailyUsageStats(date, options = {}) {
-  const segments = await getUsageSegmentsByDate(date);
-  const compactedData = await chrome.storage.local.get(USAGE_COMPACTED_FACTS_KEY);
-  const compactedFacts = compactedFactsForDate(compactedData[USAGE_COMPACTED_FACTS_KEY], date);
+  const { segments, compactedFacts } = await readDateRebuildInputs(date);
   const {
     excludeSuspect = false,
     forceWriteEmpty = false,
@@ -920,10 +933,8 @@ export async function rebuildHourlyUsageStats(dateOrHourKey, options = {}) {
   const target = String(dateOrHourKey || '');
   const isHourKey = /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(target);
   const date = isHourKey ? target.slice(0, 10) : target;
-  const segments = await getUsageSegmentsByDate(date);
-  const compactedData = await chrome.storage.local.get(USAGE_COMPACTED_FACTS_KEY);
-  const compactedFacts = compactedFactsForDate(compactedData[USAGE_COMPACTED_FACTS_KEY], date)
-    .filter((fact) => fact.hourKey && (!isHourKey || fact.hourKey === target));
+  const { segments, compactedFacts: dateCompactedFacts } = await readDateRebuildInputs(date);
+  const compactedFacts = dateCompactedFacts.filter((fact) => fact.hourKey && (!isHourKey || fact.hourKey === target));
   const {
     excludeSuspect = false,
     forceWriteEmpty = false,
@@ -1328,8 +1339,10 @@ function applySegmentToTargetStats(targets, segment, nowMs = Date.now()) {
       segmentsCount: 0,
     };
   }
-  ts.rows[rowKey].durationSeconds = Number(ts.rows[rowKey].durationSeconds || 0) + seconds;
-  ts.rows[rowKey].segmentsCount = Number(ts.rows[rowKey].segmentsCount || 0) + 1;
+  const row = ts.rows[rowKey];
+  updateStatsRowBounds(row, segment);
+  row.durationSeconds = Number(row.durationSeconds || 0) + seconds;
+  row.segmentsCount = Number(row.segmentsCount || 0) + 1;
 
   if (segment.channel === 'active') {
     ts.activeSeconds += seconds;
@@ -2325,8 +2338,31 @@ function makeCompactedFactsStore(value) {
   return store;
 }
 
+const COMPACTED_QUOTA_BUCKETS = ['study', 'composite', 'rest', 'other', 'locked', 'paused', 'unknown'];
+const COMPACTED_QUOTA_STATS_FIELDS = {
+  active: 'compactedActiveByQuotaBucket',
+  pip: 'compactedPipByQuotaBucket',
+  backgroundMedia: 'compactedBackgroundMediaByQuotaBucket',
+};
+
+function compactedQuotaBucketSeconds(fact) {
+  const entries = [];
+  let total = 0;
+  for (const bucket of COMPACTED_QUOTA_BUCKETS) {
+    const seconds = fact.quotaBucketSeconds?.[bucket];
+    if (!Number.isFinite(seconds) || seconds <= 0) continue;
+    entries.push([bucket, seconds]);
+    total += seconds;
+  }
+  return total <= Number(fact.seconds || 0) ? entries : [];
+}
+
 function mergeCompactedBucket(target, source) {
   target.seconds = Math.max(0, Number(target.seconds || 0)) + Math.max(0, Number(source.seconds || 0));
+  for (const [bucket, seconds] of compactedQuotaBucketSeconds(source)) {
+    target.quotaBucketSeconds ??= {};
+    incrementBucket(target.quotaBucketSeconds, bucket, seconds);
+  }
   target.segmentCount = Math.max(0, Number(target.segmentCount || 0)) + Math.max(1, Number(source.segmentCount || 1));
   const earliest = Number(source.earliestAt || source.startMs || 0);
   const latest = Number(source.latestAt || source.endMs || 0);
@@ -2352,6 +2388,7 @@ function addSegmentToCompactedFacts(store, segment) {
     };
     store.hourly[key] = mergeCompactedBucket(bucket, {
       seconds: slice.durationSeconds,
+      quotaBucketSeconds: { [slice.quotaBucketAtTime]: slice.durationSeconds },
       segmentCount: 1,
       earliestAt: slice.startMs,
       latestAt: slice.endMs,
@@ -2404,6 +2441,17 @@ function compactedFactsForDate(store, date) {
   return values;
 }
 
+async function readDateRebuildInputs(date) {
+  // 压缩同时移除原段并写入其汇总，重建须读取同一存储快照。
+  const data = await chrome.storage.local.get([USAGE_SEGMENTS_KEY, SEGMENT_INDEX_KEY, USAGE_COMPACTED_FACTS_KEY]);
+  const byId = data[USAGE_SEGMENTS_KEY] || {};
+  const ids = data[SEGMENT_INDEX_KEY]?.[date] || [];
+  return {
+    segments: ids.map(id => byId[id]).filter(Boolean),
+    compactedFacts: compactedFactsForDate(data[USAGE_COMPACTED_FACTS_KEY], date),
+  };
+}
+
 function applyCompactedFactToStats(stats, fact) {
   const seconds = Math.max(0, Number(fact?.seconds || 0));
   if (!stats || seconds <= 0) return;
@@ -2417,6 +2465,13 @@ function applyCompactedFactToStats(stats, fact) {
   stats.compactedByChannel[channel] = (stats.compactedByChannel[channel] || 0) + seconds;
   if (channel === 'active' || channel === 'pip') {
     stats.compactedOnlineByMode[mode] = (stats.compactedOnlineByMode[mode] || 0) + seconds;
+  }
+  const quotaField = COMPACTED_QUOTA_STATS_FIELDS[channel];
+  if (quotaField) {
+    for (const [bucket, bucketSeconds] of compactedQuotaBucketSeconds(fact)) {
+      stats[quotaField] ??= {};
+      incrementBucket(stats[quotaField], bucket, bucketSeconds);
+    }
   }
   stats.compactedFactsCount = Math.max(0, Number(stats.compactedFactsCount || 0)) + Math.max(1, Number(fact.segmentCount || 1));
   const earliest = Number(fact.earliestAt || 0);

@@ -133,7 +133,8 @@ function syncFixture(parts = {}) {
   const empty = () => ({ uploaded: 0, failed: 0, skipped: true, results: [] });
   const deps = {
     getUsageUploadBackoff: async () => ({}),
-    uploadUsageSegmentsV1: async () => ({ uploaded: 0, failed: 0, pendingCount: 0, errors: [], dryRun: false }),
+    uploadUsageSegmentsForBinding: async () => ({ uploaded: 0, failed: 0, pendingCount: 0, errors: [], dryRun: false }),
+    runExclusiveSegmentUpload: async (_lane, task) => task(),
     uploadTodayUsageStatsSnapshotV1: async () => load('makeUsageDateSyncResult', {}, ['makeUploadPartResult'])(),
     uploadHistoricalUsageStatsByWatermarkV1: async () => load('makeUsageDateSyncResult', {}, ['makeUploadPartResult'])(),
     retryPendingDeviceAccountsV2Shadow: async () => empty(),
