@@ -14,6 +14,8 @@ const dependencies = resolve(process.env.USAGE_PLAN_DEPS || 'node_modules');
 const workerDependencies = resolve(process.env.USAGE_PLAN_WORKER_DEPS || 'app-runtime-management/backend/node_modules');
 const { build } = require(resolve(workerDependencies, 'esbuild'));
 const saveOnly = process.argv.includes('--save-only');
+const dailyPreviewOnly = process.argv.includes('--daily-preview-only');
+const budgetLinkageOnly = process.argv.includes('--budget-linkage-only');
 const secret = 'local-parent-time-management-fixture';
 const scratch = await mkdtemp(resolve(tmpdir(), 'parent-time-management-'));
 const out = resolve(process.env.PLAN_PARENT_OUTPUT || 'output/playwright/parent-time-management');
@@ -221,6 +223,7 @@ try {
   let delay = false;
   let release;
   let intercepted;
+  let holdDailyPreview;
   await context.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -237,6 +240,12 @@ try {
       delay = false;
       intercepted();
       await new Promise(resolve => { release = resolve; });
+    }
+    if (holdDailyPreview && request.method() === 'POST' && url.pathname === path) {
+      const hold = holdDailyPreview;
+      holdDailyPreview = null;
+      hold.arrived();
+      await hold.release;
     }
     await route.fulfill({ status: response.status, headers: { 'content-type': 'application/json',
       'access-control-allow-origin': origin }, body: await response.text() }).catch(error => {
@@ -298,6 +307,265 @@ try {
   assert.equal(before(), initialWeekCount, 'GET must not create or replace plan storage');
   assert.equal(logs.filter(item => item.path.startsWith(path) && item.method !== 'GET').length, 0);
 
+  const budgetWorkbench = kind => page.locator('.tm-budget-workbench[data-budget-scope="' + kind + '"]');
+  const disableBudgetLinkage = async kind => {
+    await budgetWorkbench(kind).locator('.tm-link-toggle').uncheck();
+  };
+  if (budgetLinkageOnly) {
+    const budgetPanel = page.locator('#time-panel-budget');
+    const actual = budgetWorkbench('actual');
+    const template = budgetWorkbench('template');
+    const toggle = bench => bench.locator('.tm-link-toggle');
+    const weekInput = bench => bench.locator('.tm-week-budget').getByLabel('整周休息预算（分钟）');
+    const cell = (bench, index) => bench.locator('.tm-budget-cell[data-day="' + index + '"]');
+    const values = bench => bench.locator('.tm-budget-cell input[type=range]').evaluateAll(inputs =>
+      inputs.map(input => Number(input.value)));
+    const sum = numbers => numbers.reduce((total, value) => total + value, 0);
+    const planWrites = method => logs.filter(item => item.path.startsWith(path) && item.method === method);
+    const guardedSave = async bench => {
+      const beforePosts = planWrites('POST').length;
+      const beforePuts = planWrites('PUT').length;
+      await bench.locator('.tm-week-budget').getByRole('button', { name: '预览保存', exact: true }).click();
+      await confirm.waitFor();
+      assert.equal(planWrites('POST').length, beforePosts + 1);
+      assert.equal(planWrites('PUT').length, beforePuts, 'preview must not save the draft');
+      await save();
+      assert.equal(planWrites('PUT').length, beforePuts + 1, 'the complete draft is written once');
+      assert.equal(planWrites('PUT').at(-1).status, 200);
+      return planWrites('PUT').at(-1).body.operations;
+    };
+
+    await page.getByRole('tab', { name: '时间预算管理' }).click();
+    await budgetPanel.getByRole('button', { name: '上一周' }).click();
+    await budgetPanel.getByText(historicalWeek.weekStart + ' 至', { exact: false }).waitFor();
+    const historicalCard = budgetPanel.locator('.tm-card').filter({
+      has: page.getByRole('heading', { name: '实际周预算', exact: true }),
+    });
+    assert.equal(await historicalCard.locator('.tm-week-budget,.tm-link-toggle,.tm-pin,input[type=range],.tm-minus,.tm-plus').count(), 0);
+    assert.equal(await historicalCard.getByRole('button', { name: '编辑', exact: true }).count(), 0);
+    await budgetPanel.getByRole('button', { name: '本周', exact: true }).click();
+    await budgetPanel.getByText(first.weekStart + ' 至', { exact: false }).waitFor();
+    const elapsed = first.week.days.filter(day => day.date < first.today);
+    await weekInput(actual).fill(String(Math.round(first.week.weekRest * 0.9)));
+    for (const [index] of elapsed.entries()) {
+      assert.equal(await cell(actual, index).locator('button,input').count(), 0);
+      assert.match(await cell(actual, index).innerText(), /历史只读/);
+    }
+    assert.equal(await actual.locator('.tm-budget-cell.tm-connected').count(), 7 - elapsed.length);
+    await actual.locator('.tm-week-budget').getByRole('button', { name: '取消', exact: true }).click();
+    await budgetPanel.getByRole('button', { name: '下一周' }).click();
+    const originalWeek = first.weeks[1];
+    await budgetPanel.getByText(originalWeek.weekStart + ' 至', { exact: false }).waitFor();
+    assert.equal(await toggle(actual).isChecked(), true);
+
+    const originalActual = await values(actual);
+    assert.deepEqual(originalActual, originalWeek.days.map(day => day.budgets.rest.standard));
+    assert.ok(await actual.locator('.tm-scroll').evaluate(el => el.scrollWidth <= el.clientWidth),
+      'desktop must show all seven dates together');
+    const writesBeforeDrag = planWrites('PUT').length + planWrites('POST').length;
+    const slider = cell(actual, 1).locator('input[type=range]');
+    await slider.scrollIntoViewIfNeeded();
+    const rect = await slider.boundingBox();
+    await page.mouse.move(rect.x + rect.width * .75, rect.y + rect.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(rect.x + rect.width * .60, rect.y + rect.height / 2, { steps: 6 });
+    await page.mouse.up();
+    const dragged = await values(actual);
+    assert.ok(dragged[1] < originalActual[1]);
+    assert.equal(sum(dragged), sum(originalActual));
+    await actual.locator('.tm-week-budget').getByRole('button', { name: '取消', exact: true }).click();
+    assert.deepEqual(await values(actual), originalActual);
+    assert.equal(planWrites('PUT').length + planWrites('POST').length, writesBeforeDrag);
+    await cell(actual, 5).locator('.tm-pin').click();
+    const updatedWeek = Math.round(originalWeek.weekRest * 0.9);
+    await weekInput(actual).fill(String(updatedWeek));
+    const scaled = await values(actual);
+    assert.deepEqual(scaled, originalWeek.days.map(({ budgets }, i) => i === 5 ? budgets.rest.standard :
+      Math.min(budgets.rest.max ?? 1440, Math.max(budgets.rest.min, Math.round(budgets.rest.standard * updatedWeek / originalWeek.weekRest)))));
+    assert.ok(scaled.some((value, i) => value !== originalActual[i]), 'at least one unpinned day visibly scales');
+
+    await cell(actual, 1).locator('.tm-plus').click();
+    const moved = await values(actual);
+    assert.equal(moved[0], scaled[0], 'earlier dates do not receive reverse adjustments');
+    assert.equal(moved[1], scaled[1] + 5);
+    assert.equal(moved[5], scaled[5], 'the fixed day does not participate');
+    assert.ok(moved.slice(2).some((number, i) => number < scaled[i + 2]));
+    assert.equal(sum(moved), sum(scaled), 'raising one day takes the same amount from subsequent dates');
+    assert.equal(Number(await weekInput(actual).inputValue()), updatedWeek);
+    await page.screenshot({ path: resolve(out, 'budget-linkage-connected.png'), fullPage: true });
+    await cell(actual, 5).locator('.tm-minus').click();
+    const manuallyFixed = await values(actual);
+    assert.deepEqual(manuallyFixed, moved.map((value, i) => i === 5 ? value - 5 : value));
+    await disableBudgetLinkage('actual');
+    await cell(actual, 2).locator('.tm-plus').click();
+    const finalActual = await values(actual);
+    assert.deepEqual(finalActual, manuallyFixed.map((value, i) => i === 2 ? value + 5 : value));
+
+    await page.screenshot({ path: resolve(out, 'budget-linkage-desktop.png'), fullPage: true });
+    await page.setViewportSize({ width: 390, height: 850 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true,
+      'only the budget workbench may scroll horizontally');
+    await actual.evaluate(el => window.scrollBy(0, el.getBoundingClientRect().top - 75));
+    await page.screenshot({ path: resolve(out, 'budget-linkage-mobile.png') });
+    const actualOps = await guardedSave(actual);
+    assert.equal(actualOps.filter(op => op.type === 'actual-week').length, 1);
+    assert.equal(actualOps.filter(op => op.type === 'actual-budget').length,
+      finalActual.filter((value, i) => value !== originalActual[i]).length);
+    const afterActual = await read();
+    assert.equal(afterActual.weeks[1].weekRest, updatedWeek);
+    assert.deepEqual(afterActual.weeks[1].days.map(day => day.budgets.rest.standard), finalActual);
+    assert.deepEqual(afterActual.weeks[1].days.map(day => day.budgets.rest.adjustable),
+      originalWeek.days.map(day => day.budgets.rest.adjustable));
+    assert.deepEqual(afterActual.week, first.week);
+    assert.deepEqual(afterActual.templates, first.templates);
+    await page.reload();
+    await openPlan();
+    await page.getByRole('tab', { name: '时间预算管理' }).click();
+    await budgetPanel.getByRole('button', { name: '下一周' }).click();
+    await budgetPanel.getByText(originalWeek.weekStart + ' 至', { exact: false }).waitFor();
+    assert.deepEqual(await values(actual), finalActual);
+    assert.equal(Number(await weekInput(actual).inputValue()), updatedWeek);
+
+    await page.setViewportSize({ width: 1380, height: 960 });
+    await budgetPanel.getByText('预算模板', { exact: true }).click();
+    assert.equal(await toggle(template).isChecked(), true);
+    const originalTemplate = afterActual.templates.library.budget[0];
+    const templateStandards = await values(template);
+    await cell(template, 5).locator('.tm-pin').click();
+    const templateWeek = Math.round(originalTemplate.template.weekRest * 0.9);
+    await weekInput(template).fill(String(templateWeek));
+    const templateScaled = await values(template);
+    assert.equal(templateScaled[5], templateStandards[5]);
+    assert.ok(templateScaled.some((value, i) => value !== templateStandards[i]));
+    await page.screenshot({ path: resolve(out, 'budget-linkage-template.png'), fullPage: true });
+    const templatePosts = planWrites('POST').length;
+    const templatePuts = planWrites('PUT').length;
+    await cell(template, 1).getByRole('button', { name: '编辑', exact: true }).click();
+    await editor.getByLabel('标准预算（分钟）').fill(String(templateScaled[1] + 5));
+    await preview();
+    assert.equal(planWrites('POST').length, templatePosts + 1);
+    assert.equal(planWrites('PUT').length, templatePuts);
+    await save();
+    assert.equal(planWrites('PUT').length, templatePuts + 1);
+    assert.deepEqual(planWrites('PUT').at(-1).body.operations.map(op => [op.type, op.kind]),
+      [['save-template', 'budget']]);
+    const afterTemplate = await read();
+    const templateSaved = afterTemplate.templates.library.budget.find(entry => entry.id === originalTemplate.id);
+    assert.equal(templateSaved.template.weekRest, templateWeek);
+    assert.equal(templateSaved.template.days[1].rest.standard, templateScaled[1] + 5);
+    assert.equal(templateSaved.template.days[5].rest.standard, templateScaled[5]);
+    assert.deepEqual(afterTemplate.weeks, afterActual.weeks, 'saving a template never applies it to actual weeks');
+    await page.reload();
+    await openPlan();
+    await page.getByRole('tab', { name: '时间预算管理' }).click();
+    await budgetPanel.getByText('预算模板', { exact: true }).click();
+    assert.deepEqual(await values(template), templateSaved.template.days.map(day => day.rest.standard));
+    assert.equal(Number(await weekInput(template).inputValue()), templateWeek);
+    assert.deepEqual(errors, []);
+    console.log('PASS actual and template budget linkage: scale, pins, reverse adjustment, one save, readback, desktop and mobile');
+  } else if (dailyPreviewOnly) {
+    await page.setViewportSize({ width: 390, height: 680 });
+    const openActualDay = async () => {
+      await page.getByRole('tab', { name: '时间预算管理' }).click();
+      const actual = page.locator('.tm-card').filter({
+        has: page.getByRole('heading', { name: '实际周预算', exact: true }),
+      });
+      await disableBudgetLinkage('actual');
+      await actual.getByRole('button', { name: '编辑', exact: true }).first().click();
+      await editor.getByRole('heading', { name: new RegExp(first.today) }).waitFor();
+    };
+    await openActualDay();
+    const standard = editor.getByLabel('标准预算（分钟）');
+    const previewButton = editor.getByRole('button', { name: '预览变更' });
+    const messages = editor.getByRole('alert');
+    const previewCalls = () => logs.filter(item => item.path.startsWith(path) && item.method === 'POST');
+    const countBefore = previewCalls().length;
+    await standard.fill('1441');
+    await previewButton.click();
+    assert.equal(await standard.evaluate(input => input.validity.rangeOverflow), true);
+    assert.equal(previewCalls().length, countBefore);
+    assert.equal(await confirm.isVisible(), false);
+    assert.match(await messages.textContent(), /0–1440 分钟/);
+    assert.equal(await standard.inputValue(), '1441');
+    await page.screenshot({ path: resolve(out, 'daily-range.png') });
+
+    const startHeldPreview = async () => {
+      let arrived, release;
+      const arrival = new Promise(resolve => { arrived = resolve; });
+      holdDailyPreview = { arrived, release: new Promise(resolve => { release = resolve; }) };
+      await previewButton.click();
+      await arrival;
+      return release;
+    };
+    await standard.fill('189');
+    let finishPreview = await startHeldPreview();
+    await standard.fill('189.0');
+    finishPreview();
+    await editor.getByRole('button', { name: '正在预览…' }).waitFor({ state: 'hidden' });
+    assert.equal(await confirm.isVisible(), true, 'formatting alone preserves the preview response');
+    await standard.fill('189.00');
+    assert.equal(await confirm.isVisible(), true, 'formatting alone also preserves a completed preview');
+    await standard.fill('188');
+    finishPreview = await startHeldPreview();
+    await standard.fill('187');
+    finishPreview();
+    await editor.getByRole('button', { name: '正在预览…' }).waitFor({ state: 'hidden' });
+    assert.equal(await confirm.isVisible(), false, 'a stale response must not restore confirmation');
+    assert.equal(await messages.textContent(), '预算已修改，请重新预览后确认。');
+    assert.equal(await standard.inputValue(), '187');
+    await standard.fill('');
+    await standard.pressSequentially('187');
+    assert.equal(await messages.textContent(), '预算已修改，请重新预览后确认。',
+      'the re-preview instruction survives subsequent keystrokes after the old request completes');
+    assert.equal(logs.filter(item => item.path.startsWith(path) && item.method === 'PUT').length, 0);
+    await page.screenshot({ path: resolve(out, 'daily-repreview.png') });
+    const max = editor.getByLabel('调整上限（分钟）');
+    const previousMax = await max.inputValue();
+    await max.fill('186');
+    await previewButton.click();
+    await editor.getByRole('button', { name: '正在预览…' }).waitFor({ state: 'hidden' });
+    assert.equal(previewCalls().at(-1).status, 422);
+    assert.equal(await messages.textContent(), '请检查下限、标准预算和上限。');
+    await max.fill(previousMax);
+
+    await standard.fill('190');
+    await preview();
+    assert.equal(previewCalls().length, countBefore + 4);
+    assert.equal(previewCalls().at(-1).status, 200);
+    assert.equal(previewCalls().at(-1).body.operations[0].date, first.today);
+    assert.equal(previewCalls().at(-1).body.operations[0].category, 'rest');
+    assert.equal(previewCalls().at(-1).body.operations[0].type, 'actual-budget');
+    assert.equal(previewCalls().at(-1).body.operations[0].patch.standard, 190);
+    await page.screenshot({ path: resolve(out, 'daily-confirm.png') });
+    await save();
+    const after = await read();
+    assert.equal(after.week.days.find(day => day.date === first.today).budgets.rest.standard, 190);
+    assert.deepEqual(after.week.days.filter(day => day.date !== first.today),
+      first.week.days.filter(day => day.date !== first.today));
+    assert.deepEqual(after.templates, first.templates);
+    await page.reload();
+    await openPlan();
+    await openActualDay();
+    assert.equal(await standard.inputValue(), '190');
+    await standard.fill('170');
+    await preview();
+    await editor.getByText(first.today + ' 日余额 · 160 分钟 → 140 分钟', { exact: true }).waitFor();
+    await editor.getByText(first.weekStart + ' 当周余额 · 1230 分钟 → 1230 分钟', { exact: true }).waitFor();
+    await page.screenshot({ path: resolve(out, 'daily-decrease-confirm.png') });
+    await save();
+    const decreased = await read();
+    assert.equal(decreased.week.days.find(day => day.date === first.today).budgets.rest.standard, 170);
+    assert.equal(decreased.week.weekRest, after.week.weekRest);
+    assert.equal(decreased.occupancy.days[first.today].dailyRemainingSeconds, 140 * 60);
+    assert.equal(decreased.occupancy.weekRemainingSeconds, after.occupancy.weekRemainingSeconds);
+    assert.deepEqual(decreased.templates, after.templates);
+    await page.reload();
+    await openPlan();
+    await openActualDay();
+    assert.equal(await standard.inputValue(), '170');
+    assert.deepEqual(errors, []);
+    console.log('PASS actual daily preview, confirm, Guardian readback and page reload');
+  } else {
   const routine = page.locator('#time-panel-routine');
   await routine.locator('.tm-summary-label').getByText('当前例程模板', { exact: true }).click();
   await page.screenshot({ path: resolve(out, 'routine-desktop.png'), fullPage: true });
@@ -375,6 +643,7 @@ try {
   const actualBudget = budget.locator('.tm-card').filter({ has: page.getByRole('heading', { name: '实际周预算', exact: true }) });
   const weekBudget = actualBudget.locator('.tm-week-budget');
   const previewWeekBudget = async value => {
+    await disableBudgetLinkage('actual');
     await weekBudget.getByLabel('整周休息预算（分钟）').fill(value);
     assert.equal(await editor.isVisible(), false, 'actual amount input stays inline');
     await weekBudget.getByRole('button', { name: '预览保存' }).click();
@@ -393,6 +662,7 @@ try {
   await confirm.click();
   await editor.getByRole('alert').getByText(/修订已变化/).waitFor();
   await editor.getByRole('button', { name: '取消' }).click();
+  page.once('dialog', dialog => dialog.accept());
   await budget.getByRole('button', { name: '本周' }).click();
   await status.getByText(/计划修订/).waitFor();
   await drag(budget.locator('.tm-period-bar'), 1);
@@ -408,12 +678,14 @@ try {
   await budgetToolbar.getByText('并发预算', { exact: true }).waitFor();
   await budgetToolbar.getByText('未生效', { exact: true }).waitFor();
   const templateBudget = budget.locator('.tm-card').first().locator('.tm-week-budget');
+  await disableBudgetLinkage('template');
   await templateBudget.getByLabel('整周休息预算（分钟）').fill('1430');
   await templateBudget.getByRole('button', { name: '预览保存' }).click();
   await confirm.waitFor();
   await save();
   assert.equal((await read()).templates.library.budget.find(entry => entry.id === 'competing').template.weekRest, 1430);
   assert.equal((await read()).weeks[1].weekRest, 1300, 'inline template budget save does not replace effective plan');
+  await disableBudgetLinkage('template');
   await budget.locator('.tm-card').first().getByRole('button', { name: '编辑', exact: true }).first().click();
   await editor.getByLabel('标准预算（分钟）').fill('195');
   await preview();
@@ -430,6 +702,7 @@ try {
   assert.equal(appliedBudget.days[0].budgets.rest.standard, 195);
   await budget.getByRole('button', { name: '本周', exact: true }).click();
   await budget.getByText(first.weekStart + ' 至', { exact: false }).waitFor();
+  await disableBudgetLinkage('actual');
   await actualBudget.getByRole('button', { name: '编辑', exact: true }).first().click();
   await editor.getByRole('heading', { name: new RegExp(first.today) }).waitFor();
   await editor.getByLabel('标准预算（分钟）').fill('190');
@@ -530,6 +803,7 @@ try {
   assert.equal(sqlite.prepare('SELECT count(*) n FROM usage_plan_weeks_v1 WHERE profile_id=?').get(legacy).n, 2);
   assert.deepEqual(errors, []);
   console.log('PASS actual Guardian / real Chrome: read, save/apply library, preserved effective plan, day permission, stale proof, budget, isolated config, legacy access, mobile, profile swap');
+  }
   }
 } finally {
   await browser?.close();

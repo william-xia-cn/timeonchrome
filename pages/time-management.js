@@ -160,6 +160,8 @@
     }
   }
   function chooseTab(index, focus = false) {
+    if (tab === 1 && index === tab) return;
+    if (tab === 1 && !leaveBudgetDraft()) return;
     tab = index;
     tabs.forEach((item, i) => {
       item.setAttribute('aria-selected', String(i === index));
@@ -213,7 +215,7 @@
   }
   function shiftWeek(delta) {
     const target = offset(week, delta * 7);
-    if (target <= offset(model.weekStart, 7)) void load(target);
+    if (target <= offset(model.weekStart, 7) && leaveBudgetDraft()) void load(target);
   }
   function periodHeader(title, source) {
     const header = node('header', undefined, 'tm-period-bar');
@@ -233,7 +235,7 @@
     next.disabled = week >= offset(model.weekStart, 7);
     const previous = button('‹', () => shiftWeek(-1));
     previous.setAttribute('aria-label', '上一周');
-    nav.append(previous, button('本周', () => load(model.weekStart)), next);
+    nav.append(previous, button('本周', () => { if (leaveBudgetDraft()) void load(model.weekStart); }), next);
     return nav;
   }
   function editable(date) {
@@ -270,7 +272,11 @@
     detail.append(summary);
     if (item) {
       const bar = node('div', undefined, 'tm-toolbar');
-      const browseTo = delta => { browse[kind] = (index + delta + list.length) % list.length; render(); };
+      const browseTo = delta => {
+        if (list.length < 2 || !leaveBudgetDraft()) return;
+        browse[kind] = (index + delta + list.length) % list.length;
+        render();
+      };
       const previous = button('‹', () => browseTo(-1));
       previous.setAttribute('aria-label', '上一个模板');
       const next = button('›', () => browseTo(1));
@@ -326,7 +332,8 @@
       ]);
   }
 
-  function openEditor(title, body, makeOperations, controls = [], autoPreview = false) {
+  function openEditor(title, body, makeOperations, controls = [], { autoPreview = false, actualDailyBudget = false, budgetOwner } = {}) {
+    if (!canEditBudget(budgetOwner)) return;
     const captured = scope;
     const base = model;
     const selected = week;
@@ -346,6 +353,8 @@
     const preview = node('button', '预览变更', 'btn-save');
     preview.type = 'submit';
     let pending;
+    let previewedOperations;
+    let draftNeedsPreview = false;
     let revision = 0;
     let previewing = false;
     let writing = false;
@@ -399,6 +408,7 @@
     function clear() {
       revision++;
       pending = undefined;
+      previewedOperations = undefined;
       preview.textContent = '预览变更';
       preview.className = 'btn-save';
       preview.disabled = writing || previewing;
@@ -407,7 +417,27 @@
       message.textContent = '';
       confirmation.textContent = '';
     }
-    form.addEventListener('input', clear);
+    form.addEventListener('input', () => {
+      if (!actualDailyBudget) {
+        clear();
+        return;
+      }
+      if (previewedOperations !== undefined && !form.matches(':invalid')) {
+        try {
+          if (JSON.stringify(makeOperations(new FormData(form))) === previewedOperations) return;
+        } catch { /* 输入未完成时也必须作废上次预览，提交时再显示校验结果。 */ }
+      }
+      draftNeedsPreview ||= previewing || Boolean(pending);
+      clear();
+      if (draftNeedsPreview) message.textContent = '预算已修改，请重新预览后确认。';
+    });
+    if (actualDailyBudget) form.addEventListener('invalid', event => {
+      const field = event.target;
+      const label = field.labels?.[0]?.textContent || '预算';
+      message.textContent = (field.validity.rangeOverflow || field.validity.rangeUnderflow)
+        ? label + '请输入 ' + field.min + '–' + field.max + ' 分钟。'
+        : label + '请输入有效的分钟数。';
+    }, true);
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (!live(captured) || writing || previewing || pending) return;
@@ -416,12 +446,14 @@
         return;
       }
       clear();
+      draftNeedsPreview = false;
       const request = revision;
       previewing = true;
       preview.disabled = true;
       preview.textContent = '正在预览…';
       try {
         const payload = { expectedRevision: base.revision, operations: makeOperations(new FormData(form)) };
+        if (actualDailyBudget) previewedOperations = JSON.stringify(payload.operations);
         const response = await api(planPath(captured, queryWeek), 'POST', payload);
         if (!live(captured) || request !== revision || !editor.open || !editor.contains(form)) return;
         if (model !== base) {
@@ -449,7 +481,10 @@
       } finally {
         previewing = false;
         preview.disabled = writing || Boolean(pending);
-        if (!pending) preview.textContent = '预览变更';
+        if (!pending) {
+          previewedOperations = undefined;
+          preview.textContent = '预览变更';
+        }
         if (request === revision && editor.open && editor.contains(form)) {
           content.scrollTop = content.scrollHeight;
         }
@@ -498,6 +533,18 @@
     const balances = [];
     for (const operation of operations) if (operation.type === 'save-template') {
       changes.append(node('li', '保存模板库 · ' + operation.name));
+      if (operation.kind === 'budget') {
+        const old = library('budget').find(item => item.id === operation.id)?.template;
+        if (old) {
+          if (old.weekRest !== operation.template.weekRest) changes.append(node('li',
+            '整周休息预算 · ' + minutes(old.weekRest) + ' → ' + minutes(operation.template.weekRest)));
+          operation.template.days.forEach((day, index) => {
+            const prior = old.days[index].rest;
+            if (JSON.stringify(prior) !== JSON.stringify(day.rest))
+              changes.append(node('li', budgetDifference(weekdays[index], prior, day.rest)));
+          });
+        }
+      }
     } else if (operation.type.endsWith('-template')) {
       changes.append(node('li', operation.start + ' 起应用 · ' + operation.templateName));
     }
@@ -520,9 +567,8 @@
         }
         for (const key of Object.keys(categories)) {
           const old = prior.budgets[key], newBand = day.budgets[key];
-          if (JSON.stringify(old) !== JSON.stringify(newBand)) changes.append(node('li', day.date + ' ' + categories[key] + ' · ' +
-            Object.keys(budgetFields).map(key => minutes(old[key])).join(' / ') + ' → ' +
-            Object.keys(budgetFields).map(key => minutes(newBand[key])).join(' / ')));
+          if (JSON.stringify(old) !== JSON.stringify(newBand))
+            changes.append(node('li', budgetDifference(day.date + ' ' + categories[key], old, newBand)));
         }
         if (['routines', 'allow', 'maxAdded'].some(key => JSON.stringify(prior[key]) !== JSON.stringify(day[key]))) {
           changes.append(node('li', day.date + ' · ' + day.routines.map(row => clock(row.start) + '–' + clock(row.end) + ' ' + row.name).join('、')));
@@ -873,44 +919,256 @@
     return { ...Object.fromEntries(Object.keys(budgetFields).map(key => [key, readAmount(data, key)])),
       adjustable: data.has('adjustable') };
   }
-  function editBudgetDay(category, index, item) {
-    const day = model.week.days[index];
-    const band = item ? item.template.days[index][category] : day.budgets[category];
-    openEditor((item ? '编辑预算模板' : '编辑实际预算') + ' · ' + (item ? '' : day.date + ' ') +
-      weekdays[index] + ' · ' + categories[category],
-      budgetInputs(band), data => {
-        const next = readBand(data);
-        if (!item) return [{ type: 'actual-budget', date: day.date, category, patch: next }];
-        const template = copy(item.template);
-        template.days[index][category] = next;
-        return [templateWrite('budget', item, template)];
-      });
+  function budgetDifference(label, before, after) {
+    const changes = Object.entries(budgetFields).filter(([key]) => before[key] !== after[key])
+      .map(([key, title]) => title + ' ' + minutes(before[key]) + ' → ' + minutes(after[key]));
+    if (before.adjustable !== after.adjustable) changes.push(after.adjustable ? '允许孩子调整' : '不允许孩子调整');
+    return [label, ...changes].join(' · ');
   }
-  function inlineWeekBudget(value, item) {
+
+  function dirtyBudget() {
+    return page.querySelector('#time-panel-budget:not([hidden]) .tm-budget-workbench[data-dirty="true"]');
+  }
+  function leaveBudgetDraft() {
+    return !dirtyBudget() || window.confirm('当前预算尚未保存，放弃修改并切换？');
+  }
+  function canEditBudget(owner) {
+    const draft = dirtyBudget();
+    if (!draft || draft === owner) return true;
+    const details = draft.closest('details');
+    if (details) details.open = true;
+    draft.querySelector('.tm-link-status').textContent = '请先保存或取消这份预算草稿，再编辑其他计划。';
+    draft.scrollIntoView({ block: 'nearest' });
+    return false;
+  }
+
+  const budgetLimit = value => Number.isInteger(value) ? String(value) : minutes(value);
+  function budgetWorkbench(item, metrics) {
+    const root = node('div', undefined, 'tm-budget-workbench');
+    root.dataset.budgetScope = item ? 'template' : 'actual';
+    const original = item ? item.template : model.week;
+    const days = original.days;
+    const bands = days.map(day => item ? day.rest : day.budgets.rest);
+    const initial = bands.map((band, i) => {
+      const usage = item ? null : model.occupancy?.days?.[days[i].date];
+      return {
+        value: band.standard, min: band.min, max: band.max, editable: !!item || editable(days[i].date),
+        used: item || days[i].date > model.today ? 0 : usage?.status === 'confirmed' ? usage.restSeconds / 60 : null,
+        pinned: false,
+      };
+    });
+    const dayLabel = i => (item ? '' : shortDate(days[i].date) + ' ') + weekdays[i];
     const form = node('form', undefined, 'tm-metric tm-week-budget');
-    const control = amount('weekRest', value, 10080);
-    const submit = node('button', '预览保存');
-    const reset = node('button', '取消');
-    reset.type = 'reset';
-    const sync = () => { submit.hidden = reset.hidden = readAmount(new FormData(form), 'weekRest') === value; };
-    form.append(field('整周休息预算（分钟）', control), submit, reset);
-    form.addEventListener('input', sync);
-    form.addEventListener('reset', () => { submit.hidden = reset.hidden = true; });
+    const control = amount('weekRest', original.weekRest, 10080);
+    const submit = node('button', '预览保存', 'btn-save');
+    const cancel = button('取消', reset);
+    form.append(field('整周休息预算（分钟）', control), submit, cancel);
+    const total = metric('每日标准合计', '');
+    metrics.prepend(form, total);
+    const toolbar = node('div', undefined, 'tm-link-tools');
+    const link = input('link', 'checkbox', true);
+    link.className = 'tm-link-toggle';
+    const toggle = node('label');
+    toggle.append(link, '预算联动');
+    const message = node('span', undefined, 'tm-link-status');
+    message.setAttribute('role', 'status');
+    toolbar.append(toggle, node('span', '图钉固定 · 跳过联动，仍可手动调整'), message);
+    const details = node('details', undefined, 'tm-budget-review');
+    const title = node('summary');
+    const list = node('ul');
+    details.append(title, list);
+    let rows = initial, cap = original.weekRest, weekBase, reason = '';
+    const cells = days.map((_, i) => budgetCell(i));
+    const grid = budgetTable('rest', item, cells.map(cell => cell.element));
+    root.append(metrics, toolbar, grid, details);
+
+    // 同一次输入始终从修改前的快照缩放，避免键入中间值反复碰到上下限。
+    control.addEventListener('input', () => {
+      if (!canEditBudget(root)) { control.value = cap ?? ''; return; }
+      if (!control.validity.valid) { message.textContent = '周预算请输入 0–10080 分钟。'; return; }
+      weekBase ??= { rows, cap };
+      cap = readAmount(new FormData(form), 'weekRest');
+      const result = ParentBudgetLinkage.scale(weekBase.rows, weekBase.cap, cap, link.checked);
+      rows = result.rows;
+      paint(-1, result.participants, result.reason);
+    });
+    link.addEventListener('change', () => {
+      weekBase = null;
+      paint(-1, [], link.checked ? '已开启联动' : '后续操作只改选中的预算');
+    });
     form.addEventListener('submit', event => {
       event.preventDefault();
-      const selected = week;
-      const next = readAmount(new FormData(form), 'weekRest');
-      if (next === value) return;
-      const operation = item ? templateWrite('budget', item, { ...item.template, weekRest: next }) :
-        { type: 'actual-week', weekStart: selected, weekRest: next };
-      const summary = node('p', '整周休息预算 · ' + minutes(value) + ' → ' + minutes(next));
-      openEditor(item ? '预览模板周预算变更' : '预览实际周预算变更 · ' + selected,
-        summary, () => [operation], [], true);
+      const ops = operations(rows);
+      if (!ops.length) return;
+      const summary = node('div');
+      summary.append(node('p', '整周休息预算 · ' + minutes(original.weekRest) + ' → ' + minutes(cap)));
+      if (reason) summary.append(node('p', reason, 'tm-muted'));
+      openEditor(item ? '预览模板预算变更 · ' + item.name : '预览实际周预算变更 · ' + week,
+        summary, () => ops, [], { autoPreview: true, budgetOwner: root });
     });
-    sync();
-    return form;
+
+    function reset() {
+      rows = initial;
+      cap = original.weekRest;
+      weekBase = null;
+      control.value = cap ?? '';
+      paint();
+    }
+    function operations(proposed, editIndex, editBand) {
+      const ops = [];
+      const template = item && copy(original);
+      if (cap !== original.weekRest) {
+        if (template) template.weekRest = cap;
+        else ops.push({ type: 'actual-week', weekStart: week, weekRest: cap });
+      }
+      let changed = cap !== original.weekRest;
+      proposed.forEach((row, i) => {
+        if (!row.editable) return;
+        const next = i === editIndex ? { ...editBand, standard: row.value } : { standard: row.value };
+        if (!Object.keys(next).some(k => next[k] !== bands[i][k])) return;
+        changed = true;
+        if (template) Object.assign(template.days[i].rest, next);
+        else ops.push({ type: 'actual-budget', date: days[i].date, category: 'rest', patch: next });
+      });
+      return template && changed ? [templateWrite('budget', item, template)] : ops;
+    }
+    function editDay(i) {
+      if (!control.reportValidity()) return;
+      const body = budgetInputs({ ...bands[i], standard: rows[i].value });
+      const note = node('small');
+      const linked = link.checked && !rows[i].pinned && i < 6;
+      const hint = (linked ? '联动后续未固定日期' : '只调整当天') +
+        (root.dataset.dirty === 'true' ? ' · 包含本表未保存的调整' : '');
+      note.textContent = hint;
+      body.append(note);
+      openEditor((item ? '编辑预算模板' : '编辑实际预算') + ' · ' + (item ? '' : days[i].date + ' ') +
+        weekdays[i] + ' · 休息', body, data => {
+          const next = readBand(data);
+          const source = rows.slice();
+          source[i] = { ...rows[i], min: next.min, max: next.max };
+          const high = next.max ?? Infinity, value = next.standard ?? Infinity;
+          // 直接填写的无效范围交由 Guardian 校验，不能替家长改成另一个有效数。
+          const valid = (next.min ?? Infinity) <= value && value <= high;
+          const result = valid ? ParentBudgetLinkage.adjust(source, i, next.standard, linked) :
+            { rows: source, reason: '' };
+          if (!valid) source[i].value = next.standard;
+          note.textContent = [hint, result.reason].filter(Boolean).join(' · ');
+          if (result.rows[i].value !== next.standard) {
+            throw new Error((result.reason || '可调时间不足') + '。请修改数值或关闭联动后重试。');
+          }
+          const ops = operations(result.rows, i, next);
+          if (!ops.length) throw new Error('当前预算没有变化。');
+          return ops;
+        }, [], { actualDailyBudget: true, budgetOwner: root });
+    }
+    function adjust(i, value, base) {
+      if (!canEditBudget(root) || !control.reportValidity()) { cells[i].show(rows[i]); return; }
+      weekBase = null;
+      const result = ParentBudgetLinkage.adjust(base, i, value, link.checked);
+      rows = result.rows;
+      paint(i, result.participants, result.reason);
+    }
+    function budgetCell(i) {
+      const element = node('div', undefined, 'tm-budget-cell');
+      element.dataset.day = i;
+      const row = initial[i];
+      if (!row.editable) {
+        element.append(node('strong', minutes(row.value)), node('small', '历史只读'));
+        return { element, show() {} };
+      }
+      const bounds = node('div', undefined, 'tm-bounds');
+      const pin = button('', () => {
+        weekBase = null;
+        rows = rows.map((r, j) => j === i ? { ...r, pinned: !r.pinned } : r);
+        paint(-1, [], dayLabel(i) + (rows[i].pinned ? '已固定，跳过自动联动' : '已取消固定'));
+      }, 'tm-pin');
+      pin.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h10l-2 3v5l4 4H5l4-4V6zM12 15v7"/></svg>';
+      bounds.append(pin, node('span', '上限 ' + budgetLimit(row.max)));
+      const bar = node('div', undefined, 'tm-meter');
+      const number = node('strong');
+      const slider = input('standard', 'range', row.value, { min: 0, max: row.max ?? 1440, step: 'any' });
+      slider.setAttribute('aria-label', dayLabel(i) + '休息预算（分钟）');
+      let base;
+      slider.addEventListener('pointerdown', () => { base = rows; });
+      slider.addEventListener('input', () => adjust(i, Math.round(slider.valueAsNumber), base || rows));
+      for (const event of ['change', 'pointercancel', 'pointerup', 'blur']) slider.addEventListener(event, () => { base = null; });
+      slider.addEventListener('keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+        event.preventDefault();
+        adjust(i, rows[i].value + (['ArrowLeft','ArrowDown'].includes(event.key) ? -1 : 1), rows);
+      });
+      bar.append(number, slider);
+      const stepper = node('div', undefined, 'tm-stepper');
+      const delta = node('span');
+      const step = sign => {
+        const btn = button(sign > 0 ? '+' : '−', () => adjust(i, rows[i].value + sign * 5, rows),
+          sign > 0 ? 'tm-plus' : 'tm-minus');
+        btn.setAttribute('aria-label', dayLabel(i) + (sign > 0 ? '增加' : '减少') + '5分钟');
+        return btn;
+      };
+      const minus = step(-1), plus = step(1);
+      stepper.append(minus, delta, plus);
+      element.append(bounds, bar, stepper, node('span', undefined, 'tm-wire'), button('编辑', () => editDay(i)));
+      function show(next) {
+        pin.setAttribute('aria-pressed', String(next.pinned));
+        pin.title = (next.pinned ? '取消固定' : '固定') + dayLabel(i) + '的预算';
+        pin.setAttribute('aria-label', pin.title);
+        const value = next.value;
+        const finite = value !== null;
+        slider.disabled = !finite || next.max === 0;
+        if (finite) slider.value = value;
+        slider.setAttribute('aria-valuetext', minutes(value));
+        minus.disabled = !finite || value <= Math.max(next.min, next.used ?? 0);
+        plus.disabled = !finite || value >= (next.max ?? 1440);
+        number.textContent = Number.isInteger(value) ? value : minutes(value);
+        const diff = Math.round((value - row.value) * 60);
+        delta.textContent = !diff ? '±0' : (diff > 0 ? '+' : '−') +
+          (diff % 60 ? seconds(Math.abs(diff)) : Math.abs(diff) / 60);
+        bar.style.setProperty('--level', (finite ? 100 * value / Math.max(1, row.max ?? 1440) : 0) + '%');
+      }
+      return { element, show };
+    }
+
+    function paint(active = -1, participants = [], warning = '') {
+      reason = warning;
+      const changed = rows.flatMap((r, i) => r.value !== initial[i].value ? [i] : []);
+      const dirty = changed.length > 0 || cap !== original.weekRest;
+      root.dataset.dirty = String(dirty);
+      submit.hidden = cancel.hidden = details.hidden = !dirty;
+      const nodes = participants.length && active >= 0 ? [active, ...participants] : participants;
+      const first = Math.min(...nodes), last = Math.max(...nodes);
+      cells.forEach(({ element, show }, i) => {
+        show(rows[i]);
+        element.classList.toggle('tm-selected', active === i);
+        element.classList.toggle('tm-connected', nodes.includes(i));
+        element.classList.toggle('tm-wire-left', i > first && i <= last);
+        element.classList.toggle('tm-wire-right', i >= first && i < last);
+      });
+      const sum = rows.some(row => row.value === null) ? null : rows.reduce((s,r) => s + r.value, 0);
+      total.querySelector('strong').textContent = minutes(sum);
+      const text = participants.length ? (active < 0 ? '整周' : weekdays[active]) + ' 联动 ' +
+        participants.map(i => weekdays[i]).join('、') : '';
+      message.textContent = [text, warning].filter(Boolean).join(' · ') ||
+        (link.checked ? '拖动横条或点 ±5 分钟，日预算只向后联动' : '只调整选中的预算');
+      list.replaceChildren();
+      const compare = (label, old, value) => list.append(node('li', label + ' · ' + minutes(old) + ' → ' + minutes(value)));
+      if (cap !== original.weekRest) compare('整周', original.weekRest, cap);
+      for (const i of changed) compare(dayLabel(i), initial[i].value, rows[i].value);
+      title.textContent = ['查看调整明细', cap !== original.weekRest && '周预算',
+        changed.length && '日预算 ' + changed.length + ' 天', item ? '仅保存模板' : '余额在预览后更新']
+        .filter(Boolean).join(' · ');
+    }
+    reset();
+    return root;
   }
-  function budgetTable(category, item) {
+  function editCompositeDay(index) {
+    const day = model.week.days[index];
+    openEditor('编辑实际预算 · ' + day.date + ' ' + weekdays[index] + ' · 复合',
+      budgetInputs(day.budgets.composite), data => [
+        { type: 'actual-budget', date: day.date, category: 'composite', patch: readBand(data) },
+      ], [], { actualDailyBudget: true });
+  }
+  function budgetTable(category, item, cells) {
     const actual = !item;
     const evidence = model.occupancy;
     const planDays = actual ? model.week.days : item.template.days;
@@ -923,8 +1181,11 @@
       return label;
     })];
     const bands = planDays.map(day => actual ? day.budgets[category] : day[category]);
-    const rows = Object.entries(budgetFields).map(([key, label]) => [label, ...bands.map(band => minutes(band[key]))]);
-    rows.push(['自主调整', ...bands.map(band => band.adjustable ? '允许' : '固定')]);
+    const rows = cells ? [
+      ['标准预算（分钟）', ...cells],
+      ['预算调整范围', ...bands.map(band => budgetLimit(band.min) + ' – ' + budgetLimit(band.max))],
+    ] : Object.entries(budgetFields).map(([key, label]) => [label, ...bands.map(band => minutes(band[key]))]);
+    rows.push(['孩子自主调整', ...bands.map(band => band.adjustable ? '允许' : '不允许')]);
     if (actual) {
       const items = planDays.map(day => evidence?.days?.[day.date]);
       const count = (view, key) => view?.status === 'future' ? '未开始' : seconds(view?.[key]);
@@ -935,9 +1196,9 @@
         ['当日预算剩余', ...items.map((view, i) => bands[i].standard === null ? '不限' : count(view, 'dailyRemainingSeconds'))]);
       else rows.push(['复合已用', ...items.map(view => count(view, 'actualCompositeSeconds'))]);
     }
-    rows.push(['操作', ...planDays.map((day, i) => !actual || editable(day.date)
-      ? button('编辑', () => editBudgetDay(category, i, item)) : '历史只读')]);
-    return table(headers, rows, 'tm-budget-table');
+    if (category === 'composite') rows.push(['操作', ...planDays.map((day, i) => editable(day.date)
+      ? button('编辑', () => editCompositeDay(i)) : '历史只读')]);
+    return table(headers, rows, 'tm-budget-table' + (cells ? ' tm-link-table' : ''));
   }
   function metric(label, value) {
     const result = node('div', undefined, 'tm-metric');
@@ -946,22 +1207,13 @@
   }
   function renderBudgets(panel) {
     panel.append(node('h3', '预算管理-休息时间'), node('p', '设置休息的日预算和周预算。特别说明，当复合时间不够时会自动借用休息时间的预算。', 'tm-muted tm-budget-intro'));
-    panel.append(templateCard('budget', item => {
-      const view = node('div');
-      const summary = node('div', undefined, 'tm-metrics');
-      const values = item.template.days.map(day => day.rest.standard);
-      const sum = values.includes(null) ? null : values.reduce((total, value) => total + value, 0);
-      summary.append(inlineWeekBudget(item.template.weekRest, item), metric('每日标准合计', minutes(sum)));
-      view.append(summary, budgetTable('rest', item));
-      return view;
-    }));
+    panel.append(templateCard('budget', item => budgetWorkbench(item, node('div', undefined, 'tm-metrics'))));
     const section = node('section', undefined, 'card tm-card');
     const evidence = model.occupancy;
     const weekSource = versionList('budget').findLast(version => version.start <= week);
     section.append(periodHeader('实际周预算', weekSource?.templateName || '当前预算'));
     const stats = node('div', undefined, 'tm-metrics');
-    stats.append(week < model.weekStart ? metric('整周休息预算', minutes(model.week.weekRest)) : inlineWeekBudget(model.week.weekRest),
-      metric('已确认周占用', seconds(evidence?.weekUsedSeconds)),
+    stats.append(metric('已确认周占用', seconds(evidence?.weekUsedSeconds)),
       metric('周余额', model.week.weekRest === null ? '不限' : seconds(evidence?.weekRemainingSeconds)));
     if (week === model.weekStart) {
       const today = model.week.days.find(day => day.date === model.today);
@@ -969,7 +1221,12 @@
         today?.budgets?.rest?.standard === null && model.week.weekRest === null;
       stats.append(metric('今天还能用', unlimited ? '不限' : seconds(evidence?.todayAvailableSeconds)));
     }
-    section.append(stats, budgetTable('rest'));
+    if (week < model.weekStart) {
+      stats.prepend(metric('整周休息预算', minutes(model.week.weekRest)));
+      section.append(stats, budgetTable('rest'));
+    } else {
+      section.append(budgetWorkbench(null, stats));
+    }
     panel.append(section);
     const composite = node('details');
     composite.append(node('summary', '复合时间预算'), node('p', '按实际周设置复合预算。', 'tm-muted'), budgetTable('composite'));

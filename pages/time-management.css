@@ -74,6 +74,51 @@ button.tm-tile:hover { filter: saturate(1.7) brightness(.98); }
 .tm-metric { padding: 6px 10px; display: grid; gap: 3px; background: #eef7f2; border: 1px solid #d6e8de; border-radius: 7px; }
 .tm-week-budget { display: flex; gap: 6px; align-items: end; flex-wrap: wrap; background: #edf3ff; border-color: #a7bbdf; }
 .time-management .tm-week-budget .tm-field input { width: 100px; }
+#page-time-management:has(#time-tab-budget[aria-selected="true"]) { max-width: 1180px; }
+.tm-budget-workbench { min-width: 0; font-variant-numeric: tabular-nums; }
+.tm-budget-workbench .tm-link-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+  background: #eff5ff; color: #345677; border-radius: 8px 8px 0 0; padding: 9px 12px; font-size: 12px; }
+.tm-link-tools label { display: flex; align-items: center; gap: 6px; color: #173f88; font-weight: 600; cursor: pointer; }
+.tm-link-toggle { accent-color: #245bdb; width: 16px; height: 16px; }
+.tm-link-status { margin-inline-start: auto; font-weight: 500; color: #214a97; }
+.tm-budget-workbench .tm-scroll { border-radius: 0 0 8px 8px; }
+.tm-budget-workbench .tm-link-table { min-width: 832px; }
+.tm-link-table td:has(.tm-budget-cell) { padding: 0; }
+.tm-budget-cell { display: grid; align-content: center; justify-items: stretch; gap: 5px; padding: 6px 0 8px; }
+.tm-budget-cell.tm-selected { background: #eef5ff; box-shadow: inset 0 3px #245bdb; }
+.tm-budget-cell .tm-bounds, .tm-budget-cell .tm-stepper { display: flex; align-items: center; justify-content: space-between;
+  margin: 0 6px; color: #486760; line-height: 1.2; }
+.time-management .tm-card .tm-budget-cell .tm-stepper button { font-size: 16px; width: 27px; height: 26px; padding: 0; }
+.tm-stepper span { font-weight: 600; font-size: 12px; color: #2158b4; }
+.time-management .tm-card .tm-budget-cell button.tm-pin { padding: 3px; display: grid; place-items: center;
+  background: transparent; border-color: transparent; color: #51756e; }
+.tm-pin svg { transform: rotate(30deg); }
+.time-management .tm-card .tm-budget-cell button.tm-pin[aria-pressed=true] { background: #255bd6; color: white; }
+.tm-pin[aria-pressed=true] svg { transform: none; }
+.tm-budget-cell > button { justify-self: center; }
+.tm-budget-cell .tm-meter { margin: 0 6px; position: relative; display: grid; place-items: center; min-height: 28px;
+  color: #104a43; border-radius: 6px; background: linear-gradient(to right,#a5ead9 var(--level),#eaf3ef var(--level)); }
+.tm-meter strong { font-size: 14px; }
+.tm-meter input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; touch-action: pan-y; }
+.tm-meter:focus-within { outline: 2px solid #245bdb; outline-offset: 1px; }
+.tm-wire { display: grid; position: relative; place-items: center; height: 10px; }
+.tm-wire::before { content: ''; position: absolute; left: 50%; right: 50%; height: 2px; background: #4779de; }
+.tm-wire-left .tm-wire::before { left: -1px; }
+.tm-wire-right .tm-wire::before { right: -1px; }
+.tm-connected .tm-wire::after { content: ''; position: relative; width: 8px; height: 8px; background: white;
+  border-radius: 50%; border: 2px solid #245bdb; }
+.tm-selected.tm-connected .tm-wire::after { background: #245bdb; width: 10px; height: 10px; }
+.tm-budget-review { margin-top: 10px; font-size: 13px; }
+.tm-budget-review summary { color: #214a97; font-weight: 600; }
+.tm-budget-review ul { margin: 8px 0 4px 22px; }
+.tm-budget-workbench[data-dirty=true] .tm-week-budget { border-color: #5284dc; }
+.tm-budget-workbench .tm-week-budget .btn-save { padding: 8px 12px; border-radius: 7px; background: #245bdb; }
+@media (pointer: coarse) {
+  .time-management .tm-card .tm-budget-cell .tm-stepper button,
+  .time-management .tm-card .tm-budget-cell button.tm-pin { width: 36px; height: 36px; }
+  .tm-budget-workbench .tm-link-table { min-width: 1024px; }
+  .tm-budget-cell .tm-meter { min-height: 36px; }
+}
 .tm-fields { margin: 10px 0; }
 .tm-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .tm-field input:not([type=checkbox]) { max-width: 100%; width: 132px; padding: 6px; border: 1px solid #bdd8ca; border-radius: 6px; font: inherit; }
