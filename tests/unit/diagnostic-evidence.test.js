@@ -80,15 +80,19 @@ const audit = load('extension/core/quota-audit.js', 'summarizeAuditDays,validAud
     budgetedSessionSet: async items => { await session.set(items); return { ok: true }; },
   });
   assert.equal(diagnostics.buildSyncHealth(null).queues[0].pending, null);
+  assert.equal(diagnostics.buildSyncHealth({cloud_usage_upload_backoff_v1:{nextRetryAt:47}}).usageRetryAt, 47);
+  assert.equal(diagnostics.buildSyncHealth({cloud_usage_upload_backoff_v1:{nextRetryAt:47,segments:{nextRetryAt:0}}}).usageRetryAt, 0);
   assert.equal(diagnostics.buildSyncHealth({ usage_segments_v1: { broken: null } }).queues[0].pending, null);
   assert.equal(audit.summarizeAuditDays({ '2026-09-10': { targets: { legacy: { activeSeconds: 100 } } } }, '2026-09-10', '2026-09-10')[0].rest, null);
   assert.equal(diagnostics.buildSyncHealth({ segment_sync_outbox_v1: { dirtySegmentIds: ['s'] }, usage_segments_v1: { s: { date: '2026-09-10' } } }).queues[0].oldestDate, '2026-09-10');
   local.data.daily_usage_stats_v1 = { '2026-09-10': { targets: { secret: { activeByQuotaBucket: { rest: 100 } } } } };
   diagnostics.rememberQuotaEvaluation({ usage: { restSeconds: 5006, weekRestSeconds: 50699, domains: ['private.example'] }, localState: { restLocked: true }, newState: { restLocked: true }, calendar: { date: '2026-09-10', weekStart: '2026-09-07' }, cloudFact: { usage: { weekRestSeconds: 31690 }, computedAt: now } });
-  await diagnostics.recordQuotaDenial({ auditId: 'access-1', reason: 'weekly_rest_locked', config: { version: 1, quotaState: { restLocked: true } } });
+  // Like mode-effects, pass this decision's own evidence. Never reuse the previous evaluation.
+  await diagnostics.recordQuotaDenial({ auditId: 'access-1', reason: 'weekly_rest_locked', config: { version: 1, quotaState: { restLocked: true } },
+    decisionUsage: { weekRestSeconds: 31690 }, evaluation: { usage: { weekRestSeconds: 50699 }, bucketReadStatus: 'ok' } });
   const denial = emitted.at(-1);
   assert.equal(denial.details.auditId, 'access-1');
-  assert.equal(denial.details.localUsage.weekRestSeconds - denial.details.cloudUsage.weekRestSeconds, 19009);
+  assert.equal(denial.details.evaluatedUsage.weekRestSeconds - denial.details.decisionUsage.weekRestSeconds, 19009);
   assert(!JSON.stringify(denial).includes('private.example'));
   assert.equal(logs.sanitizeClientLogForUpload({ ...denial, id: 'denial', timestamp: now }).details.days[3].rest, 100);
   assert.equal((await diagnostics.recordSyncHealth()).state, 'backlog');

@@ -197,7 +197,7 @@ async function runScenario(failRequestNumber = 0) {
   const source = fs.readFileSync(path.join(__dirname, '..', '..', 'extension', 'infra', 'cloud-sync.js'), 'utf8');
   check('usage sync persists cross-run backoff', source.includes("USAGE_UPLOAD_BACKOFF: 'cloud_usage_upload_backoff_v1'") && source.includes('USAGE_UPLOAD_BACKOFF_STEPS_MS'));
   check('history repair uses shared batched path', source.includes('fullSegmentRepair: true') && source.includes('MAX_USAGE_SEGMENTS_PER_BATCH'));
-  check('pending usage scan runs independently before date scheduling', source.includes('const pendingSegments = await uploadUsageSegmentsV1({ enabled })'));
+  check('pending usage scan runs independently before date scheduling', source.includes('const pendingSegments = await uploadUsageSegmentsForBinding({ enabled })'));
   console.log('[Cloud Usage Batching] 19/19 passed');
 })().catch((error) => {
   console.error(error);

@@ -74,12 +74,26 @@ function normalizeCount(value) {
   return Number.isFinite(Number(value)) ? Math.max(0, Math.trunc(Number(value))) : 0;
 }
 
-function domainRows(kind, periodKey, entries) {
+function addBounds(values, row, entry, missingBounds) {
+  const firstMissing = !Number.isFinite(row.firstSeenAt);
+  const lastMissing = !Number.isFinite(row.lastSeenAt);
+  const result = {
+    ...values,
+    firstSeenAt: firstMissing ? finiteOrNull(entry.firstSeenAt) : row.firstSeenAt,
+    lastSeenAt: lastMissing ? finiteOrNull(entry.lastSeenAt) : row.lastSeenAt,
+  };
+  if (missingBounds && (firstMissing || lastMissing)) {
+    missingBounds.set(result, { firstMissing, lastMissing });
+  }
+  return result;
+}
+
+function domainRows(kind, periodKey, entries, missingBounds) {
   const rows = [];
   for (const entry of Array.isArray(entries) ? entries : []) {
     if (!entry?.domain) continue;
     for (const row of positiveRows(entry, expandModeRows)) {
-      rows.push({
+      rows.push(addBounds({
         kind,
         periodKey,
         domain: String(entry.domain),
@@ -87,20 +101,18 @@ function domainRows(kind, periodKey, entries) {
         mode: row.mode || 'unknown',
         durationSeconds: normalizeCount(row.durationSeconds),
         segmentsCount: normalizeCount(row.segmentsCount),
-        firstSeenAt: finiteOrNull(entry.firstSeenAt),
-        lastSeenAt: finiteOrNull(entry.lastSeenAt),
-      });
+      }, row, entry, missingBounds));
     }
   }
   return rows.filter((row) => row.durationSeconds > 0);
 }
 
-function targetRows(kind, periodKey, entries) {
+function targetRows(kind, periodKey, entries, missingBounds) {
   const rows = [];
   for (const entry of Array.isArray(entries) ? entries : []) {
     if (!entry?.targetKey) continue;
     for (const row of positiveRows(entry, expandTargetRows)) {
-      rows.push({
+      rows.push(addBounds({
         kind,
         periodKey,
         targetKey: String(entry.targetKey),
@@ -120,26 +132,28 @@ function targetRows(kind, periodKey, entries) {
         quotaBucket: row.quotaBucket || row.mode || 'unknown',
         durationSeconds: normalizeCount(row.durationSeconds),
         segmentsCount: normalizeCount(row.segmentsCount),
-        firstSeenAt: finiteOrNull(entry.firstSeenAt),
-        lastSeenAt: finiteOrNull(entry.lastSeenAt),
-      });
+      }, row, entry, missingBounds));
     }
   }
   return rows.filter((row) => row.durationSeconds > 0);
 }
 
-export function buildDeviceAccountRows(snapshot) {
+function sortDeviceAccountRows(rows) {
+  return rows.sort((left, right) => canonicalDeviceAccountJson(left).localeCompare(canonicalDeviceAccountJson(right)));
+}
+
+export function buildDeviceAccountRows(snapshot, missingBounds = null) {
   const rows = [
-    ...domainRows('daily_domain', snapshot.date, snapshot.dailyPayload?.domains),
-    ...targetRows('daily_target', snapshot.date, snapshot.targetPayload?.targets),
+    ...domainRows('daily_domain', snapshot.date, snapshot.dailyPayload?.domains, missingBounds),
+    ...targetRows('daily_target', snapshot.date, snapshot.targetPayload?.targets, missingBounds),
   ];
   for (const payload of snapshot.hourlyPayloads || []) {
-    rows.push(...domainRows('hourly_domain', payload.hourKey, payload.domains));
+    rows.push(...domainRows('hourly_domain', payload.hourKey, payload.domains, missingBounds));
   }
   for (const payload of snapshot.hourlyTargetPayloads || []) {
-    rows.push(...targetRows('hourly_target', payload.hourKey, payload.targets));
+    rows.push(...targetRows('hourly_target', payload.hourKey, payload.targets, missingBounds));
   }
-  return rows.sort((left, right) => canonicalDeviceAccountJson(left).localeCompare(canonicalDeviceAccountJson(right)));
+  return sortDeviceAccountRows(rows);
 }
 
 export function validateDeviceAccountRows(rows, date, { requireConservation = true } = {}) {
@@ -197,8 +211,35 @@ export function validateDeviceAccountRows(rows, date, { requireConservation = tr
     : { ok: false, code: 'DEVICE_ACCOUNT_NOT_CONSERVED', totals };
 }
 
-export async function buildDeviceAccountSnapshot(snapshot) {
-  const rows = buildDeviceAccountRows(snapshot);
+async function restoreLegacyRowBounds(snapshot, rows, missingBounds, rebuildFrozenPayloads) {
+  if (!missingBounds?.size || !snapshot.rawIndexComplete || snapshot.compactedFactCount !== 0) return;
+  const rebuilt = await rebuildFrozenPayloads(snapshot);
+  if (!rebuilt) return;
+  if (snapshot.priorRawFactCount > 0) {
+    const previousFacts = snapshot.segmentPayloads.slice(0, snapshot.priorRawFactCount)
+      .map(({ id, contentHash }) => ({ id, contentHash }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    if (await hashDeviceAccountValue(previousFacts) !== snapshot.priorRawFactHash) return;
+  }
+
+  // Confirm every cached row still matches the frozen facts, including counts and classification.
+  const rowWithoutBounds = ({ firstSeenAt, lastSeenAt, ...rest }) => canonicalDeviceAccountJson(rest);
+  const rebuiltRows = buildDeviceAccountRows({ ...snapshot, ...rebuilt });
+  const rebuiltByRow = new Map(rebuiltRows.map(row => [rowWithoutBounds(row), row]));
+  if (rows.length !== rebuiltRows.length || rows.some(row => !rebuiltByRow.has(rowWithoutBounds(row)))) return;
+  for (const row of rows) {
+    const missing = missingBounds.get(row);
+    if (!missing) continue;
+    const rebuiltRow = rebuiltByRow.get(rowWithoutBounds(row));
+    if (missing.firstMissing) row.firstSeenAt = rebuiltRow.firstSeenAt;
+    if (missing.lastMissing) row.lastSeenAt = rebuiltRow.lastSeenAt;
+  }
+  sortDeviceAccountRows(rows);
+}
+
+export async function buildDeviceAccountSnapshot(snapshot, rebuildFrozenPayloads = null) {
+  const missingBounds = rebuildFrozenPayloads ? new Map() : null;
+  const rows = buildDeviceAccountRows(snapshot, missingBounds);
   const validation = validateDeviceAccountRows(rows, snapshot.date);
   if (!validation.ok) {
     const error = new Error(validation.code);
@@ -206,6 +247,7 @@ export async function buildDeviceAccountSnapshot(snapshot) {
     error.validation = validation;
     throw error;
   }
+  await restoreLegacyRowBounds(snapshot, rows, missingBounds, rebuildFrozenPayloads);
   const rawFacts = (snapshot.segmentPayloads || [])
     .filter((segment) => segment?.id && segment?.contentHash)
     .map((segment) => ({ id: segment.id, contentHash: segment.contentHash }))
@@ -266,8 +308,8 @@ async function buildManifest(account, revision, generatedAt) {
   return { ...base, manifestHash: await hashDeviceAccountValue(base) };
 }
 
-export async function prepareDeviceAccountV2Upload(snapshot) {
-  let account = await buildDeviceAccountSnapshot(snapshot);
+export async function prepareDeviceAccountV2Upload(snapshot, rebuildFrozenPayloads = null) {
+  let account = await buildDeviceAccountSnapshot(snapshot, rebuildFrozenPayloads);
   return runStorageMutation(async (storage) => {
     const data = await storage.get([DEVICE_ACCOUNT_V2_STATE_KEY, 'device_account_v2_evidence_loss_v1', 'ledger_binding_scope_v1']);
     if (snapshot.repairBindingScope && !sameLedgerBinding(snapshot.repairBindingScope, data.ledger_binding_scope_v1)) {

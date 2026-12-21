@@ -43,11 +43,23 @@ function projectionFromDayStats(dayStats) {
       allocatedSeconds += seconds(value);
     }
   }
-  const compactedActive = seconds(dayStats?.compactedByChannel?.active);
-  if (compactedActive > 0 && projection.onlineSeconds < compactedActive) {
-    projection.onlineSeconds += compactedActive - projection.onlineSeconds;
-  }
   projection.unallocatedSeconds = Math.max(0, projection.onlineSeconds - allocatedSeconds);
+  // 重建时域名明细只来自尚存原段。压缩部分独立守恒，不能拿模式或其他明细填缺口。
+  const compactedActive = seconds(dayStats?.compactedByChannel?.active);
+  if (compactedActive > 0) {
+    projection.onlineSeconds += compactedActive;
+    const entries = Object.entries(dayStats.compactedActiveByQuotaBucket || {});
+    const valid = entries.every(([key, value]) =>
+      ['study', 'composite', 'rest', 'other', 'locked', 'paused', 'unknown'].includes(key) &&
+      Number.isSafeInteger(value) && value >= 0);
+    const sum = valid ? entries.reduce((total, [, value]) => total + value, 0) : 0;
+    if (valid && sum <= compactedActive) {
+      for (const [key, value] of entries) add(projection.byQuotaBucket, key, value);
+      projection.unallocatedSeconds += compactedActive - sum;
+    } else {
+      projection.unallocatedSeconds += compactedActive;
+    }
+  }
   projection.complete = projection.unallocatedSeconds === 0;
   return projection;
 }

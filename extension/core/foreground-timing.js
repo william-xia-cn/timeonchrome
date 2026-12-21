@@ -95,7 +95,7 @@ function domainFromCandidateTab(tab, context = {}, source = 'candidate') {
   if (isExemptBrowserPage(tab.url)) return { ok: false, reason: 'exempt_browser_page' };
   const domain = extractDomain(tab.url || '');
   if (!domain) return { ok: false, reason: 'special_page', error: tab.url || null };
-  return { ok: true, domain, reason: source, tabId: tab.id, windowId: tab.windowId ?? null };
+  return { ok: true, domain, url: tab.url, reason: source, tabId: tab.id, windowId: tab.windowId ?? null };
 }
 
 async function resolveActiveUnknownDomain(context = {}) {
@@ -527,6 +527,7 @@ async function applyForegroundSnapshot(currentContext, signal, scheduleBadgeUpda
     reason: currentContext?.domain ? 'event_domain' : 'context_domain',
     error: currentContext?.error || null,
   };
+  let resolvedUrl = null;
   if (
     state === 'ACTIVE' &&
     domain === UNKNOWN_FOREGROUND_DOMAIN &&
@@ -542,6 +543,7 @@ async function applyForegroundSnapshot(currentContext, signal, scheduleBadgeUpda
     }
     if (resolved.ok) {
       domain = resolved.domain;
+      if (domain.endsWith('.chrome-local')) resolvedUrl = resolved.url;
       domainResolution = { reason: `pre_open_recheck:${resolved.reason}`, error: null };
     } else {
       domainResolution = { reason: resolved.reason || 'pre_open_recheck_failed', error: resolved.error || null };
@@ -592,7 +594,7 @@ async function applyForegroundSnapshot(currentContext, signal, scheduleBadgeUpda
     tabId: currentContext?.tabId ?? null,
     windowId: currentContext?.windowId ?? null,
     url: currentContext?.foregroundMediaActive && !currentContext?.isFocused
-      ? null : currentContext?.url || signal.url || null,
+      ? null : resolvedUrl || currentContext?.url || signal.url || null,
     incognito: currentContext?.incognito === true || signal.incognito === true,
     domainResolutionReason: domainResolution.reason,
     domainResolutionError: domainResolution.error,

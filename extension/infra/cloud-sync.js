@@ -118,6 +118,7 @@ const ledgerBinding = createLedgerBindingIsolation({
     }
     const result = await commit();
     recordBindingCutover();
+    rawUploadConnectivity = null;
     return result;
   })), { bindingTransition: true }),
 });
@@ -189,6 +190,9 @@ const MAX_USAGE_SEGMENTS_PER_BATCH = 100;
 const MAX_MEDIA_SEGMENTS_PER_BATCH = 100;
 const MAX_MEDIA_SEGMENT_BATCHES_PER_SYNC = 4;
 const USAGE_UPLOAD_BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+const EMPTY_UPLOAD_BACKOFF = { attempt: 0, nextRetryAt: 0, lastError: null };
+const activeSegmentUploads = new Set();
+let rawUploadConnectivity = null;
 const DEVICE_IDENTITY_LINK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 let cloudIncidentWriteQueue = Promise.resolve();
 
@@ -825,7 +829,8 @@ async function markCloudConnectionAttempt(endpoint) {
   });
 }
 
-async function markCloudConnectionSuccess(endpoint, status = 200) {
+async function markCloudConnectionSuccess(endpoint, status = 200, requestBinding = null) {
+  noteRawUploadConnectivity(endpoint, requestBinding);
   await updateCloudConnectionState({
     lastSuccessAt: Date.now(),
     lastEndpoint: endpoint,
@@ -836,6 +841,17 @@ async function markCloudConnectionSuccess(endpoint, status = 200) {
     profileId: syncState.profileId || null,
     hasDeviceToken: !!syncState.deviceToken,
   });
+}
+
+function isCurrentUploadBinding(binding) {
+  return binding?.token === syncState.deviceToken && binding?.deviceId === syncState.deviceId
+    && binding?.profileId === syncState.profileId && binding?.apiBase === getCloudApiBase();
+}
+
+function noteRawUploadConnectivity(path, binding) {
+  // An upload's own transport success, possibly with a missing ACK, cannot unlock raw retries.
+  if (path === '/device/usage-segments/v1' || path === '/device/media-segments/v1') return;
+  if (isCurrentUploadBinding(binding)) rawUploadConnectivity = { ...binding, at: Date.now() };
 }
 
 async function markCloudConnectionFailure(endpoint, error) {
@@ -861,6 +877,7 @@ function isDeviceUnboundPayload(payload) {
 }
 
 async function clearCloudBindingState(reason = 'device_unbound') {
+  rawUploadConnectivity = null;
   syncState.deviceToken = null;
   syncState.deviceId = null;
   syncState.profileId = null;
@@ -1064,6 +1081,7 @@ export async function hydrateCloudSyncStateFromStorage() {
   syncState.deviceToken = storage[CLOUD_CONFIG.KEYS.DEVICE_TOKEN] || null;
   syncState.deviceId = storage[CLOUD_CONFIG.KEYS.DEVICE_ID] || null;
   syncState.profileId = storage[CLOUD_CONFIG.KEYS.PROFILE_ID] || null;
+  if (!isCurrentUploadBinding(rawUploadConnectivity)) rawUploadConnectivity = null;
   syncState.lastConfigVersion = storage[CLOUD_CONFIG.KEYS.CONFIG_VERSION] || 0;
   syncState.lastProfileConfigVersion = storage[CLOUD_CONFIG.KEYS.PROFILE_CONFIG_VERSION] || 0;
   syncState.lastSystemAccessVersion = storage[CLOUD_CONFIG.KEYS.SYSTEM_ACCESS_VERSION] || 0;
@@ -1360,7 +1378,7 @@ async function cloudRequest(method, path, body = null, retries = 3, signal = nul
             await clearCloudBindingState('cloud_response_unbound');
             throw makeDeviceUnboundError(payload?.error || 'Device unbound');
           }
-          await markCloudConnectionSuccess(path, resp.status);
+          await markCloudConnectionSuccess(path, resp.status, captured);
           try {
             if (Array.isArray(body?.segments) && typeof safeUploadFailureEvidence === 'function') {
               const ack = parseSegmentUploadAck(payload, body.segments.map(s => s.id));
@@ -1375,7 +1393,7 @@ async function cloudRequest(method, path, body = null, retries = 3, signal = nul
         }
         clearTimeout(timeoutId);
         assertBinding();
-        await markCloudConnectionSuccess(path, resp.status);
+        await markCloudConnectionSuccess(path, resp.status, captured);
         return { success: true };
       }
 
@@ -2347,9 +2365,9 @@ export async function getStatsFoundationV1SyncStatus() {
  * @returns {Promise<{uploaded: number, failed: number, skipped: boolean, dryRun: boolean, pendingCount: number, payloadSample?: object, errors: string[]}>}
  */
 export async function uploadUsageSegmentsV1(options = {}) {
-  return runBindingScopedUpload(() => uploadUsageSegmentsForBinding(options));
+  return runBindingScopedUpload(() => runExclusiveSegmentUpload('usage', () => uploadUsageSegmentsForBinding(options)));
 }
-async function uploadUsageSegmentsForBinding({ enabled = false } = {}) {
+async function uploadUsageSegmentsForBinding({ enabled = false, recoveryOnly = false } = {}) {
   const effectiveEnabled = enabled !== undefined ? enabled : statsFoundationV1SyncEnabled;
 
   if (!syncState.deviceToken) {
@@ -2361,12 +2379,21 @@ async function uploadUsageSegmentsForBinding({ enabled = false } = {}) {
   }
 
   try {
+    let backoff = effectiveEnabled ? await getRawUploadBackoff('usage') : EMPTY_UPLOAD_BACKOFF;
+    const waiting = Number(backoff.nextRetryAt || 0) > Date.now();
+    if (recoveryOnly && !waiting) return makeUploadPartResult({ skipped: true });
     const pending = await getPendingUsageSegments();
+    const deferred = { ...makeUploadPartResult({ skipped: true }), pendingCount: pending.pendingCount,
+      reason: 'retry_backoff', nextRetryAt: backoff.nextRetryAt, backoffError: backoff.lastError };
+    if (waiting) {
+      const reserved = pending.segments.length > 0 && await reserveRawUploadRecovery('usage', backoff);
+      if (!reserved) return deferred;
+      backoff = reserved;
+    }
     if (pending.pendingCount === 0) {
       return { uploaded: 0, failed: 0, skipped: true, dryRun: !effectiveEnabled, pendingCount: 0, errors: [] };
     }
 
-    // 在启用之前限制每个批次的 segment 数量（硬限制：每批 200 个 segments）
     const batchIds = pending.segments.slice(0, MAX_USAGE_SEGMENTS_PER_BATCH).map(s => s.id);
 
     if (!effectiveEnabled) {
@@ -2414,6 +2441,7 @@ async function uploadUsageSegmentsForBinding({ enabled = false } = {}) {
       );
       uploaded = ack.uploaded;
       failed = ack.failed;
+      if (ack.missingIds.length > 0) retryError = 'upload_missing_content_ack';
       errors.push(...ack.errors);
       await cloudStorageSet({
         [CLOUD_CONFIG.KEYS.V1_LAST_SEGMENT_UPLOAD_AT]: Date.now(),
@@ -2422,6 +2450,7 @@ async function uploadUsageSegmentsForBinding({ enabled = false } = {}) {
     } catch (e) {
       await markUsageSegmentUploadFailed(batchIds, e.message);
       failed = batchIds.length;
+      retryError = normalizeUploadErrorCode(e);
       errors.push(`segments: ${e.message}`);
       console.error('[Cloud-V1] Failed to upload segments:', e.message);
       logCloudSchemaIncompatibility('/device/usage-segments/v1', e);
@@ -2434,6 +2463,7 @@ async function uploadUsageSegmentsForBinding({ enabled = false } = {}) {
       });
     }
 
+    const nextBackoff = await updateRawUploadBackoff('usage', backoff, { failed, retryError });
     return {
       uploaded,
       failed,
@@ -2441,6 +2471,8 @@ async function uploadUsageSegmentsForBinding({ enabled = false } = {}) {
       dryRun: false,
       pendingCount: pending.pendingCount - uploaded,
       errors,
+      ...(waiting ? { recoveryAttempted: true } : {}),
+      ...(nextBackoff ? { backoff: nextBackoff } : {}),
     };
   } catch (e) {
     console.error('[Cloud-V1] Segment upload orchestration failed:', e.message);
@@ -2737,51 +2769,94 @@ async function getHistoricalUsageRepairDates(today) {
 function isRetryableUsageErrorCode(error) {
   const code = normalizeUploadErrorCode(error);
   return code === 'http_503' || code === 'http_429' || code === 'fetch_failed'
-    || code === 'request_aborted' || code === 'request_timeout' || code === 'upload_missing_ack';
+    || code === 'request_aborted' || code === 'request_timeout' || code === 'upload_missing_ack'
+    || code === 'upload_missing_content_ack';
 }
 
 async function getUsageUploadBackoff() {
   const data = await chrome.storage.local.get(CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF).catch(() => ({}));
-  return data?.[CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF] || { attempt: 0, nextRetryAt: 0, lastError: null };
+  return data?.[CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF] || EMPTY_UPLOAD_BACKOFF;
+}
+
+function nextUploadBackoff(previous, error) {
+  const code = normalizeUploadErrorCode(error);
+  if (!isRetryableUsageErrorCode(code)) return null;
+  const attempt = Math.min(USAGE_UPLOAD_BACKOFF_STEPS_MS.length, Math.max(0, Number(previous.attempt || 0)) + 1);
+  const failedAt = Date.now();
+  return { attempt, nextRetryAt: failedAt + USAGE_UPLOAD_BACKOFF_STEPS_MS[attempt - 1], lastError: code, failedAt };
 }
 
 async function recordUsageUploadBackoff(error) {
-  const code = normalizeUploadErrorCode(error);
-  if (!isRetryableUsageErrorCode(code)) return null;
   const previous = await getUsageUploadBackoff();
-  const attempt = Math.min(USAGE_UPLOAD_BACKOFF_STEPS_MS.length, Math.max(0, Number(previous.attempt || 0)) + 1);
-  const delayMs = USAGE_UPLOAD_BACKOFF_STEPS_MS[attempt - 1];
-  const value = { attempt, nextRetryAt: Date.now() + delayMs, lastError: code };
-  await cloudStorageSet({ [CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF]: value }).catch(() => {});
+  const value = nextUploadBackoff(previous, error);
+  if (!value) return null;
+  await cloudStorageSet({
+    [CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF]: { ...previous, segments: previous.segments || { ...previous, failedAt: 0 }, ...value },
+  }).catch(() => {});
   return value;
 }
 
 async function clearUsageUploadBackoff() {
+  const previous = await getUsageUploadBackoff();
+  if (!previous.attempt) return;
   await cloudStorageSet({
-    [CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF]: { attempt: 0, nextRetryAt: 0, lastError: null },
+    [CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF]: { ...EMPTY_UPLOAD_BACKOFF, segments: previous.segments || EMPTY_UPLOAD_BACKOFF },
   }).catch(() => {});
 }
 
-async function getMediaUploadBackoff() {
+async function getRawUploadBackoff(lane) {
+  if (lane === 'usage') {
+    const state = await getUsageUploadBackoff();
+    // A pre-upgrade deadline could represent either lane. Honor it without inferring recovery.
+    return state.segments || { ...state, failedAt: 0 };
+  }
   const data = await chrome.storage.local.get(CLOUD_CONFIG.KEYS.MEDIA_UPLOAD_BACKOFF).catch(() => ({}));
-  return data?.[CLOUD_CONFIG.KEYS.MEDIA_UPLOAD_BACKOFF] || { attempt: 0, nextRetryAt: 0, lastError: null };
+  return data?.[CLOUD_CONFIG.KEYS.MEDIA_UPLOAD_BACKOFF] || EMPTY_UPLOAD_BACKOFF;
 }
 
-async function recordMediaUploadBackoff(error) {
-  const code = normalizeUploadErrorCode(error);
-  if (!isRetryableUsageErrorCode(code)) return null;
-  const previous = await getMediaUploadBackoff();
-  const attempt = Math.min(USAGE_UPLOAD_BACKOFF_STEPS_MS.length, Math.max(0, Number(previous.attempt || 0)) + 1);
-  const delayMs = USAGE_UPLOAD_BACKOFF_STEPS_MS[attempt - 1];
-  const value = { attempt, nextRetryAt: Date.now() + delayMs, lastError: code };
-  await cloudStorageSet({ [CLOUD_CONFIG.KEYS.MEDIA_UPLOAD_BACKOFF]: value }).catch(() => {});
-  return value;
+async function setRawUploadBackoff(lane, value) {
+  if (lane === 'usage') {
+    const state = await getUsageUploadBackoff();
+    await cloudStorageSet({ [CLOUD_CONFIG.KEYS.USAGE_UPLOAD_BACKOFF]: { ...state, segments: value } });
+  } else {
+    await cloudStorageSet({ [CLOUD_CONFIG.KEYS.MEDIA_UPLOAD_BACKOFF]: value });
+  }
 }
 
-async function clearMediaUploadBackoff() {
-  await cloudStorageSet({
-    [CLOUD_CONFIG.KEYS.MEDIA_UPLOAD_BACKOFF]: { attempt: 0, nextRetryAt: 0, lastError: null },
-  }).catch(() => {});
+async function updateRawUploadBackoff(lane, previous, { failed, retryError }) {
+  const next = retryError && nextUploadBackoff(previous, retryError);
+  if (next) {
+    await setRawUploadBackoff(lane, { ...next, recoveryUsed: previous.recoveryUsed === true }).catch(() => {});
+    return next;
+  }
+  if (!failed && previous.attempt) await setRawUploadBackoff(lane, EMPTY_UPLOAD_BACKOFF).catch(() => {});
+  return null;
+}
+
+async function reserveRawUploadRecovery(lane, backoff) {
+  if (!backoff.failedAt || backoff.recoveryUsed || !isCurrentUploadBinding(rawUploadConnectivity)
+    || rawUploadConnectivity.at <= backoff.failedAt
+    || !['fetch_failed', 'request_timeout'].includes(backoff.lastError)) return null;
+  const reserved = { ...backoff, recoveryUsed: true };
+  // Persist the reservation before sending, so a worker restart cannot repeat the shortcut.
+  try {
+    await setRawUploadBackoff(lane, reserved);
+    return reserved;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function runExclusiveSegmentUpload(lane, task, resultForSkip = makeUploadPartResult) {
+  if (activeSegmentUploads.has(lane)) {
+    return { ...resultForSkip({ skipped: true }), skipped: true, reason: 'upload_in_progress' };
+  }
+  activeSegmentUploads.add(lane);
+  try {
+    return await task();
+  } finally {
+    activeSegmentUploads.delete(lane);
+  }
 }
 
 async function uploadDeviceAccountV2Shadow(pkg, options = {}) {
@@ -2792,7 +2867,7 @@ let deviceAccountPreparationTail = Promise.resolve();
 function prepareDeviceAccountWithRepairGuard(pkg) {
   const task = deviceAccountPreparationTail.then(async () => {
     const repair = pkg.deviceAccountSnapshot;
-    if (!repair) return prepareDeviceAccountV2Upload(pkg);
+    if (!repair) return prepareDeviceAccountV2Upload(pkg, rebuildFrozenUsageDatePayloads);
     const keys = ['device_account_v2_state', 'ledger_binding_scope_v1'];
     const scope = repair.repairBindingScope;
     const candidate = await buildDeviceAccountSnapshot(repair);
@@ -2960,6 +3035,9 @@ async function buildUsageDateUploadPackage(date) {
     revisions,
     capturedAt,
     compactedFactCount,
+    rawIndexComplete: snapshot.rawIndexComplete,
+    priorRawFactCount: snapshot.priorRawFactCount,
+    priorRawFactHash: snapshot.priorRawFactHash,
     evidenceLoss: snapshot.evidenceLoss,
     ...(deviceAccountSnapshot ? { deviceAccountSnapshot } : {}),
     ...(deviceAccountRepairBlocked ? { deviceAccountRepairBlocked } : {}),
@@ -3027,6 +3105,7 @@ function mergeUsageDatePartResults(target, source) {
     target[part].dryRun = target[part].dryRun && source[part].dryRun;
     target[part].skipped = target[part].skipped && source[part].skipped;
   }
+  if (source.segments.retryError) target.segments.retryError = source.segments.retryError;
   target.errors.push(...source.errors);
   target.failed += source.failed;
   target.uploaded += source.uploaded;
@@ -3493,6 +3572,7 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
         result.segments.uploaded += ack.uploaded;
         result.uploaded += ack.uploaded;
         if (ack.failed > 0) {
+          if (ack.missingIds.length > 0) result.segments.retryError = 'upload_missing_content_ack';
           result.segments.failed += ack.failed;
           result.segments.pendingCount += segmentIds.length - offset - ack.uploaded;
           result.segments.errors.push(...ack.errors.map((error) => `segments ${pkg.date}: ${error}`));
@@ -3502,6 +3582,7 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
         }
       } catch (error) {
         const errorCode = normalizeUploadErrorCode(error);
+        result.segments.retryError = errorCode;
         await markUsageSegmentUploadFailed(batchIds, errorCode);
         result.segments.failed += batchIds.length;
         result.segments.pendingCount += segmentIds.length - offset;
@@ -3918,7 +3999,8 @@ export async function syncUsageStatsByDateWatermarkV1(options = {}) {
 async function syncUsageStatsForBinding({ enabled = false } = {}) {
   let result;
   try {
-    result = await syncUsageUploadsByDateWatermarkV1({ enabled });
+    result = await runExclusiveSegmentUpload('usage', () => syncUsageUploadsByDateWatermarkV1({ enabled }),
+      makeUsageDateSyncResult);
   } catch (error) {
     result = makeUsageDateSyncResult({ dryRun: !enabled });
     result.failed = 1;
@@ -3937,37 +4019,31 @@ async function syncUsageStatsForBinding({ enabled = false } = {}) {
 }
 
 async function syncUsageUploadsByDateWatermarkV1({ enabled = false } = {}) {
-  if (enabled) {
-    const backoff = await getUsageUploadBackoff();
-    if (Number(backoff.nextRetryAt || 0) > Date.now()) {
-      const result = makeUsageDateSyncResult({ dryRun: false });
-      result.skipped = true;
-      result.reason = 'retry_backoff';
-      result.nextRetryAt = backoff.nextRetryAt;
-      result.errors = [];
-      result.backoffError = backoff.lastError || null;
-      return result;
-    }
-  }
-
-  const pendingSegments = await uploadUsageSegmentsV1({ enabled });
-  if (pendingSegments.failed > 0 || pendingSegments.errors.length > 0) {
+  const pendingSegments = await uploadUsageSegmentsForBinding({ enabled });
+  const historyBackoff = enabled ? await getUsageUploadBackoff() : EMPTY_UPLOAD_BACKOFF;
+  const historyWaiting = Number(historyBackoff.nextRetryAt || 0) > Date.now();
+  const rawBlocked = pendingSegments.reason === 'retry_backoff';
+  if (rawBlocked || historyWaiting || pendingSegments.recoveryAttempted
+      || pendingSegments.failed > 0 || pendingSegments.errors.length > 0) {
     const result = makeUsageDateSyncResult({ dryRun: pendingSegments.dryRun });
     result.segments = { ...result.segments, ...pendingSegments };
     result.uploaded = pendingSegments.uploaded;
     result.failed = pendingSegments.failed;
     result.pendingCount = pendingSegments.pendingCount;
     result.errors = [...pendingSegments.errors];
-    if (enabled) {
-      const retryableError = result.errors.find((error) => isRetryableUsageErrorCode(error));
-      if (retryableError) result.backoff = await recordUsageUploadBackoff(retryableError);
+    result.skipped = pendingSegments.skipped;
+    if (pendingSegments.backoff) result.backoff = pendingSegments.backoff;
+    if (rawBlocked || historyWaiting) {
+      result.reason = 'retry_backoff';
+      result.nextRetryAt = rawBlocked ? pendingSegments.nextRetryAt : historyBackoff.nextRetryAt;
+      result.backoffError = rawBlocked ? pendingSegments.backoffError : historyBackoff.lastError;
     }
     return result;
   }
 
   const today = await uploadTodayUsageStatsSnapshotV1({ enabled });
-  const todayRetryable = (today.errors || []).find((error) => isRetryableUsageErrorCode(error));
-  const history = todayRetryable
+  const todayRetryable = (today.errors || []).some(isRetryableUsageErrorCode);
+  const history = todayRetryable || isRetryableUsageErrorCode(today.segments.retryError)
     ? { ...makeUsageDateSyncResult({ dryRun: !enabled }), skipped: true, reason: 'previous_batch_failed' }
     : await uploadHistoricalUsageStatsByWatermarkV1({ enabled });
   const result = makeUsageDateSyncResult({ dryRun: today.dryRun && history.dryRun });
@@ -3983,7 +4059,9 @@ async function syncUsageUploadsByDateWatermarkV1({ enabled = false } = {}) {
   result.segments.uploaded += pendingSegments.uploaded;
   result.segments.pendingCount = Math.max(result.segments.pendingCount, pendingSegments.pendingCount);
   result.uploaded += pendingSegments.uploaded;
-  const v1Errors = [...result.errors], v1Failed = result.failed;
+  const rawErrors = new Set(result.segments.errors);
+  const statsErrors = result.errors.filter(error => !rawErrors.has(error));
+  const v1Failed = result.failed;
   const runV2Stage = async (stage, task) => {
     let part;
     try { part = await task(); }
@@ -4008,13 +4086,24 @@ async function syncUsageUploadsByDateWatermarkV1({ enabled = false } = {}) {
   await runV2Stage('deviceAccountV2Reconciliation', () => retryPendingDeviceAccountReconciliationsV2Shadow({ enabled }));
 
   if (enabled) {
-    const retryableError = v1Errors.find((error) => isRetryableUsageErrorCode(error));
-    if (retryableError) result.backoff = await recordUsageUploadBackoff(retryableError);
+    const rawRetryError = result.segments.retryError;
+    if (rawRetryError) {
+      const backoff = await getRawUploadBackoff('usage');
+      const rawBackoff = await updateRawUploadBackoff('usage', backoff, {
+        failed: result.segments.failed, retryError: rawRetryError,
+      });
+      if (rawBackoff) result.backoff = rawBackoff;
+    }
+    const statsRetryError = statsErrors.find(isRetryableUsageErrorCode);
+    if (statsRetryError) result.backoff = await recordUsageUploadBackoff(statsRetryError);
     else if (v1Failed === 0) await clearUsageUploadBackoff();
   }
   return result;
 }
-export async function uploadMediaSegmentsV1({ enabled = false } = {}) {
+export async function uploadMediaSegmentsV1(options = {}) {
+  return runBindingScopedUpload(() => runExclusiveSegmentUpload('media', () => uploadMediaSegmentsForBinding(options)));
+}
+async function uploadMediaSegmentsForBinding({ enabled = false, recoveryOnly = false } = {}) {
   const effectiveEnabled = enabled !== undefined ? enabled : statsFoundationV1SyncEnabled;
   if (!syncState.deviceToken) {
     return { uploaded: 0, failed: 0, skipped: true, dryRun: true, pendingCount: 0, errors: ['No device token'] };
@@ -4023,14 +4112,17 @@ export async function uploadMediaSegmentsV1({ enabled = false } = {}) {
     return { uploaded: 0, failed: 0, skipped: true, dryRun: true, pendingCount: 0, errors: [] };
   }
   try {
+    let backoff = effectiveEnabled ? await getRawUploadBackoff('media') : EMPTY_UPLOAD_BACKOFF;
+    const waiting = Number(backoff.nextRetryAt || 0) > Date.now();
+    if (recoveryOnly && !waiting) return makeUploadPartResult({ skipped: true });
     const pending = await getPendingMediaSegments();
     if (pending.pendingCount === 0) {
-      if (effectiveEnabled) await clearMediaUploadBackoff();
+      if (effectiveEnabled) await updateRawUploadBackoff('media', backoff, { failed: 0 });
       return { uploaded: 0, failed: 0, skipped: true, dryRun: !effectiveEnabled, pendingCount: 0, errors: [] };
     }
-    if (effectiveEnabled) {
-      const backoff = await getMediaUploadBackoff();
-      if (Number(backoff.nextRetryAt || 0) > Date.now()) {
+    if (waiting) {
+      const reserved = await reserveRawUploadRecovery('media', backoff);
+      if (!reserved) {
         return {
           uploaded: 0,
           failed: 0,
@@ -4042,9 +4134,10 @@ export async function uploadMediaSegmentsV1({ enabled = false } = {}) {
           errors: [],
         };
       }
+      backoff = reserved;
     }
     const candidateIds = pending.segments
-      .slice(0, MAX_MEDIA_SEGMENTS_PER_BATCH * MAX_MEDIA_SEGMENT_BATCHES_PER_SYNC)
+      .slice(0, MAX_MEDIA_SEGMENTS_PER_BATCH * (waiting ? 1 : MAX_MEDIA_SEGMENT_BATCHES_PER_SYNC))
       .map((s) => s.id);
     if (!effectiveEnabled) {
       const payload = await buildMediaSegmentsUploadPayload(candidateIds.slice(0, 5));
@@ -4112,8 +4205,7 @@ export async function uploadMediaSegmentsV1({ enabled = false } = {}) {
     if (uploaded > 0) {
       await cloudStorageSet({ [CLOUD_CONFIG.KEYS.V1_LAST_MEDIA_SEGMENT_UPLOAD_AT]: Date.now() });
     }
-    if (failed === 0) await clearMediaUploadBackoff();
-    else if (retryError) await recordMediaUploadBackoff(retryError);
+    await updateRawUploadBackoff('media', backoff, { failed, retryError });
     return {
       uploaded,
       failed,
@@ -4121,6 +4213,7 @@ export async function uploadMediaSegmentsV1({ enabled = false } = {}) {
       dryRun: false,
       pendingCount: Math.max(0, pending.pendingCount - uploaded),
       errors,
+      ...(waiting ? { recoveryAttempted: true } : {}),
     };
   } catch (e) {
     return { uploaded: 0, failed: 0, skipped: false, dryRun: !effectiveEnabled, pendingCount: 0, errors: [e.message] };
@@ -4534,6 +4627,8 @@ async function syncStatsFoundationForBinding({ enabled = false, forceRetryExhaus
   }
 
   const mediaSegmentsConfirmed = !enabled || (
+    !mediaSegmentResult.recoveryAttempted &&
+    mediaSegmentResult.reason !== 'upload_in_progress' &&
     mediaSegmentResult.failed === 0 &&
     mediaSegmentResult.errors.length === 0 &&
     Number(mediaSegmentResult.pendingCount || 0) === 0
@@ -4623,6 +4718,10 @@ export async function sendHeartbeat(afterRecoveredSync = null) {
   try {
     await cloudRequest('POST', '/device/heartbeat');
     console.log('[Cloud] Heartbeat sent');
+    if (statsFoundationV1SyncEnabled && syncState.monitoringEnabled !== 0 && isCurrentUploadBinding(rawUploadConnectivity)) {
+      const options = { enabled: true, recoveryOnly: true };
+      await Promise.allSettled([uploadUsageSegmentsV1(options), uploadMediaSegmentsV1(options)]);
+    }
   } catch (e) {
     console.warn('[Cloud] Heartbeat failed:', e.message);
   } finally {

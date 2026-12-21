@@ -365,40 +365,52 @@ function parseYouTubeContext(parsedUrl, host) {
   };
 }
 
+function isReservedBrowserDomain(domain) {
+  return domain === '__unknown__' || domain?.endsWith('.chrome-local');
+}
+
 export function parseManagedTargetContext(urlOrDomain = '') {
   const specialSiteTargets = Array.isArray(urlOrDomain?.specialSiteTargets) ? urlOrDomain.specialSiteTargets : [];
   const rawInput = urlOrDomain && typeof urlOrDomain === 'object'
     ? (urlOrDomain.url || urlOrDomain.input || urlOrDomain.domain || '')
     : urlOrDomain;
   const raw = String(rawInput || '').trim();
-  if (!raw) {
-    return { raw, domain: null, normalizedUrl: null, platform: null, specialSiteTargets };
-  }
+  const context = { raw, domain: null, normalizedUrl: null, platform: null, specialSiteTargets };
 
   if (/^https?:\/\//i.test(raw)) {
     try {
       const parsed = new URL(raw);
       const domain = normalizeHostname(parsed.hostname);
+      if (isReservedBrowserDomain(domain)) return { ...context, fallbackDomain: domain };
       const normalized = normalizeManagedUrl(raw);
       return {
-        raw,
+        ...context,
         domain,
         normalizedUrl: normalized?.normalizedValue || null,
         platform: parseYouTubeContext(parsed, domain),
-        specialSiteTargets,
       };
     } catch (_) {
-      return { raw, domain: domainForUrl(raw) || null, normalizedUrl: null, platform: null, specialSiteTargets };
+      return context;
     }
   }
 
-  return {
-    raw,
-    domain: normalizeHostname(raw),
-    normalizedUrl: null,
-    platform: null,
-    specialSiteTargets,
-  };
+  if (/^[a-z][a-z\d+.-]*:/i.test(raw)) {
+    try {
+      const { protocol, hostname, pathname } = new URL(raw);
+      const fallbackDomain = domainForUrl(raw);
+      const internalPage = (protocol === 'chrome:' && !!hostname && !['extensions', 'settings'].includes(hostname.toLowerCase()))
+        || (protocol === 'chrome-extension:' && !!hostname && hostname !== globalThis.chrome?.runtime?.id)
+        || (protocol === 'about:' && !!pathname);
+      return { ...context, fallbackDomain, internalPage };
+    } catch (_) {
+      return context;
+    }
+  }
+
+  // 此分支只接受主机名。路径、用户信息及其他 URL 成分不得被截成普通站点。
+  if (/[\\/:?#@]/.test(raw) && !/^\[[a-f\d:.]+\]$/i.test(raw)) return context;
+  const domain = normalizeHostname(raw);
+  return isReservedBrowserDomain(domain) ? { ...context, fallbackDomain: domain } : { ...context, domain };
 }
 
 function hostSpecificity(target, context) {
@@ -524,9 +536,13 @@ function targetToAttribution(target, context, matchLevel) {
 }
 
 export function fallbackDomainAttribution(urlOrDomain = '') {
-  const context = parseManagedTargetContext(urlOrDomain);
+  return contextToFallbackAttribution(parseManagedTargetContext(urlOrDomain));
+}
+
+function contextToFallbackAttribution(context, includeBrowserInternalUsage = true) {
+  const internalPage = includeBrowserInternalUsage && context.internalPage;
   return {
-    domain: context.domain || domainForUrl(urlOrDomain) || normalizeHostname(urlOrDomain) || null,
+    domain: context.domain || context.fallbackDomain || null,
     fallback: true,
     managedTargetId: null,
     managedTargetType: null,
@@ -535,14 +551,15 @@ export function fallbackDomainAttribution(urlOrDomain = '') {
     managedTargetLabelAtTime: null,
     targetSourceAtTime: null,
     targetRuleId: null,
-    targetMatchLevel: context.domain ? 'domain_fallback' : 'unknown_fallback',
-    targetClassificationAtTime: null,
+    targetMatchLevel: context.domain || context.fallbackDomain ? 'domain_fallback' : 'unknown_fallback',
+    targetClassificationAtTime: internalPage ? 'other' : null,
+    ...(internalPage ? { quotaBucketAtTime: 'other' } : {}),
   };
 }
 
 export function resolveManagedTargetAttribution(config = {}, requests = [], urlOrDomain = '', options = {}) {
   const context = parseManagedTargetContext(urlOrDomain);
-  if (!context.domain) return fallbackDomainAttribution(urlOrDomain);
+  if (!context.domain) return contextToFallbackAttribution(context, options.includeBrowserInternalUsage);
   const targets = collectManagedTargets(config, requests, options);
   const candidates = [];
   for (const target of targets) {
@@ -551,7 +568,7 @@ export function resolveManagedTargetAttribution(config = {}, requests = [], urlO
     candidates.push({ target, specificity });
   }
   const best = pickBestTarget(candidates);
-  if (!best) return fallbackDomainAttribution(context.domain);
+  if (!best) return contextToFallbackAttribution(context);
   return targetToAttribution(best.target, context, best.target.targetType);
 }
 

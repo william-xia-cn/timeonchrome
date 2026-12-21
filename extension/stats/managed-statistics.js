@@ -472,7 +472,10 @@ export async function getUsageRangeView(days = 7, options = {}) {
     statsWithSummaryByDate,
     targetStatsByDate: Object.fromEntries(Object.entries(result).map(([date]) => {
       const dayStats = allStatsForTargetView?.[date];
-      return [date, convertDailyStatsToTargetShape(dayStats)];
+      return [date, {
+        ...convertDailyStatsToTargetShape(dayStats),
+        ...(dayStats?.compactedByChannel ? { compactedQuota: compactedQuotaUsage(dayStats) } : {}),
+      }];
     })),
     sources,
     meta: { sources },
@@ -541,6 +544,27 @@ function addQuotaBucketSeconds(target, bucketMap = {}, secondsMultiplier = 1) {
     const key = typeof bucket === 'string' && bucket.trim() ? bucket.trim() : 'unknown';
     target[key] = (target[key] || 0) + Math.max(0, Number(seconds || 0) * secondsMultiplier);
   }
+}
+
+function compactedQuotaUsage(dayStats) {
+  const active = dayStats?.compactedActiveByQuotaBucket || {};
+  const pip = dayStats?.compactedPipByQuotaBucket || {};
+  const activeSeconds = Math.max(0, Number(dayStats?.compactedByChannel?.active || 0));
+  const pipSeconds = Math.max(0, Number(dayStats?.compactedByChannel?.pip || 0));
+  const buckets = {};
+  addQuotaBucketSeconds(buckets, active);
+  addQuotaBucketSeconds(buckets, pip);
+  const sum = bucketMap => Object.values(bucketMap).reduce((total, seconds) => total + Number(seconds), 0);
+  const totalSeconds = activeSeconds + pipSeconds;
+  return {
+    totalSeconds,
+    studySeconds: buckets.study || 0,
+    compositeSeconds: buckets.composite || 0,
+    restSeconds: buckets.rest || 0,
+    activeRestSeconds: Math.max(0, Number(active.rest || 0)),
+    unallocatedSeconds: Math.max(0, totalSeconds - sum(buckets)),
+    unallocatedActiveSeconds: Math.max(0, activeSeconds - sum(active)),
+  };
 }
 
 function quotaBucketsFromTargetStats(dayStats) {
@@ -632,13 +656,11 @@ export async function getQuotaUsageView(date = getDateKey(), options = {}) {
   let targetClassifications = {};
   let targetRows = [];
 
-  const compactedOnlineByMode = dayStats?.compactedOnlineByMode || {};
-  const compactedOnlineSeconds = Object.values(compactedOnlineByMode)
-    .reduce((sum, seconds) => sum + Math.max(0, Number(seconds || 0)), 0);
+  const compactedQuota = compactedQuotaUsage(dayStats);
   if (targetQuota.hasTargetRows) {
-    totalSeconds = targetQuota.totalSeconds + compactedOnlineSeconds;
-    studySeconds = Math.max(0, Number(targetQuota.buckets.study || 0)) + Math.max(0, Number(compactedOnlineByMode.study || 0));
-    compositeSeconds = Math.max(0, Number(targetQuota.buckets.composite || 0)) + Math.max(0, Number(compactedOnlineByMode.composite || 0));
+    totalSeconds = targetQuota.totalSeconds;
+    studySeconds = Math.max(0, Number(targetQuota.buckets.study || 0));
+    compositeSeconds = Math.max(0, Number(targetQuota.buckets.composite || 0));
     targetSeconds = targetQuota.targetSeconds;
     targetClassifications = targetQuota.targetClassifications;
     targetRows = targetQuota.targetRows;
@@ -646,9 +668,6 @@ export async function getQuotaUsageView(date = getDateKey(), options = {}) {
       domainSeconds[domain] = seconds;
     }
   } else {
-    totalSeconds += compactedOnlineSeconds;
-    studySeconds += Math.max(0, Number(compactedOnlineByMode.study || 0));
-    compositeSeconds += Math.max(0, Number(compactedOnlineByMode.composite || 0));
     for (const [domain, seconds] of domainEntries(stats)) {
       totalSeconds += seconds;
       domainSeconds[domain] = seconds;
@@ -659,15 +678,25 @@ export async function getQuotaUsageView(date = getDateKey(), options = {}) {
     }
   }
 
-  const restSeconds = Math.max(0, totalSeconds - studySeconds - compositeSeconds);
+  // 已确认的内部页使用保留在总时长中。旧伪域和普通网站仍沿用原来的归属。
+  const internalPageSeconds = targetQuota.targetRows.reduce((sum, row) =>
+    sum + (row.isFallback ? Math.max(0, Number(row.quotaBuckets.other || 0)) : 0), 0);
+  const restSeconds = Math.max(0, totalSeconds - studySeconds - compositeSeconds - internalPageSeconds)
+    + compactedQuota.restSeconds;
+  totalSeconds += compactedQuota.totalSeconds;
+  studySeconds += compactedQuota.studySeconds;
+  compositeSeconds += compactedQuota.compositeSeconds;
   const today = date;
   const dateAtUtcMidnight = new Date(`${date}T00:00:00Z`);
   const utcDay = dateAtUtcMidnight.getUTCDay();
   const dayOfWeek = utcDay === 0 ? 6 : utcDay - 1;
   const range = await getUsageRangeView(dayOfWeek + 1, { config, endDate: date });
   let weekRestSeconds = 0;
+  let weekCompactedQuotaUnallocatedSeconds = 0;
   for (const [dateKey, dayStats] of Object.entries(range.statsByDate || {})) {
     const dayTargetStats = range.targetStatsByDate?.[dateKey];
+    weekRestSeconds += dayTargetStats?.compactedQuota?.activeRestSeconds || 0;
+    weekCompactedQuotaUnallocatedSeconds += dayTargetStats?.compactedQuota?.unallocatedActiveSeconds || 0;
     if (dayTargetStats?.rows?.length) {
       const dayQuota = quotaBucketsFromTargetStats({ targets: dayTargetStats.targets || {} });
       weekRestSeconds += Math.max(0, Number(dayQuota.activeQuotaBuckets.rest || 0));
@@ -695,6 +724,8 @@ export async function getQuotaUsageView(date = getDateKey(), options = {}) {
     undeterminedSeconds: compositeSeconds,
     restSeconds,
     weekRestSeconds,
+    compactedQuotaUnallocatedSeconds: compactedQuota.unallocatedSeconds,
+    weekCompactedQuotaUnallocatedSeconds,
     totalMinutes: Math.floor(totalSeconds / 60),
     studyMinutes: Math.floor(studySeconds / 60),
     compositeMinutes: Math.floor(compositeSeconds / 60),

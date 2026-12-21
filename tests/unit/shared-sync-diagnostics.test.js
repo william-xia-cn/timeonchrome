@@ -424,6 +424,47 @@ async function run() {
   const doc = { hidden: false, createElement: () => new Element(doc) };
   const container = new Element(doc), handlers = {}, pending = [];
   const contents = element => [element.textContent, ...element.children.map(contents)].join(' ');
+  const scope = { apiBase: 'private_api', profileId: 'private_child', deviceId: 'private_device' };
+  const current = { ...scope, ready: true, bound: true, monitoring: true, sync: true };
+  const due = Date.now() + 60000;
+  const book = { cloud_profile_id: scope.profileId, cloud_device_id: scope.deviceId, ledger_binding_scope_v1: scope,
+    segment_sync_outbox_v1: { dirtySegmentIds: ['private_id'] }, cloud_v1_last_segment_upload_at: now,
+    cloud_usage_upload_backoff_v1: { nextRetryAt: due + 50000, segments: { nextRetryAt: due } } };
+  let observe;
+  const readCoverage = mod.createWindowsCoverageReader({ subscribe: fn => { observe = fn; }, context: () => ({ ...current }) });
+  const metadata = { get: async keys => {
+    assert(!keys.some(k => /token|config|usage_stats|usage_segments/.test(k))); return book;
+  } };
+  assert.equal((await readCoverage(metadata)).lastActiveEndMs, null);
+  observe([{ ...scope, channel: 'active', durationSeconds: 1, endMs: now, domain: 'private_host' },
+    { ...scope, channel: 'active', durationSeconds: 0, endMs: now + 50 },
+    { ...scope, channel: 'backgroundMedia', durationSeconds: 1, endMs: now + 100 },
+    { ...scope, profileId: 'foreign', channel: 'active', durationSeconds: 1, endMs: now + 200 }]);
+  const observed = await readCoverage(metadata);
+  assert.deepEqual(observed, { status: 'enabled', sync: true, lastActiveEndMs: now, pending: 1, lastResponseMs: now, retryMs: due });
+  assert(!JSON.stringify(observed).includes('private'));
+  ui.renderSharedSyncDiagnostics(container, { ...model, browserCoverage: observed });
+  assert.match(contents(container), /当前 Chrome 档案 · 计时已启用.*队列待传 1 条.*预计重试/);
+  current.monitoring = false;
+  book.segment_sync_outbox_v1.dirtySegmentIds = [];
+  const paused = await readCoverage(metadata);
+  assert.equal(paused.pending, 0); assert.equal(paused.retryMs, null);
+  ui.renderSharedSyncDiagnostics(container, { ...model, browserCoverage: paused });
+  assert.match(contents(container), /计时已暂停/);
+  delete book.segment_sync_outbox_v1;
+  assert.equal((await readCoverage(metadata)).pending, null);
+  assert.deepEqual(await readCoverage({ get: async () => { current.deviceId = 'foreign'; return book; } }), { status: 'unverified' });
+  current.deviceId = scope.deviceId;
+  assert.equal((await readCoverage(metadata)).lastActiveEndMs, null);
+  observe([{ ...scope, channel: 'active', durationSeconds: 1, endMs: now }]);
+  current.bound = false;
+  assert.deepEqual(await readCoverage(metadata), { status: 'unbound' });
+  current.bound = true;
+  assert.equal((await readCoverage(metadata)).lastActiveEndMs, null);
+  mod.registerSharedSyncDiagnosticsReader({ runtime, storage: { get: async () => stored },
+    observeV2: async () => null, readCoverage: async () => { throw new Error('private_error'); } });
+  const degraded = await callAdmin();
+  assert(degraded.ok); assert.deepEqual(degraded.diagnostics.browserCoverage, { status: 'unavailable' });
   for (const [status, label] of [['adopted', '已采用'], ['unchanged', '已确认无变化'],
     ['rejected', '本次刷新被拒绝'], ['unconfirmed', '未确认']]) {
     const plan = mod.buildSharedSyncDiagnostics({}, {}, {}, now, '1.7.74', null, {

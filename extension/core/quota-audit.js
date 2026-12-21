@@ -25,8 +25,8 @@ export function projectAuditSegment(segment) {
   return ['segment', segment.id, segment.date, finite(segment.startMs), finite(segment.endMs),
     finite(segment.durationSeconds), pick(segment.channel, ['active', 'backgroundMedia', 'background', 'background_media', 'pip']),
     pick(segment.mode, ['study', 'composite', 'rest', 'paused', 'locked', 'unknown']),
-    pick(segment.targetClassificationAtTime, ['study', 'composite', 'pending_composite', 'restricted', 'rejected', 'blocked', 'rest']),
-    pick(segment.quotaBucketAtTime, ['study', 'composite', 'rest', 'paused', 'locked', 'unknown']), finite(segment.uploadedAt)];
+    pick(segment.targetClassificationAtTime, ['study', 'composite', 'pending_composite', 'restricted', 'rejected', 'blocked', 'rest', 'other']),
+    pick(segment.quotaBucketAtTime, ['study', 'composite', 'rest', 'paused', 'locked', 'unknown', 'other']), finite(segment.uploadedAt)];
 }
 export async function auditDigest(value) {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
@@ -39,7 +39,7 @@ export function summarizeAuditDays(daily = {}, fromDate, toDate) {
     const date = new Date(ms).toISOString().slice(0, 10);
     const stats = daily[date];
     const row = { date, present: !!stats, updatedAt: finite(stats?.updatedAt), uploadedAt: finite(stats?.uploadedAt),
-      study: 0, composite: 0, rest: 0, unknown: 0, targetCount: 0,
+      study: 0, composite: 0, rest: 0, other: 0, unknown: 0, targetCount: 0,
       compactedSeconds: 0, activeSeconds: 0 };
     let bucketCoverageKnown = true;
     for (const target of Object.values(stats?.targets || {})) {
@@ -51,13 +51,13 @@ export function summarizeAuditDays(daily = {}, fromDate, toDate) {
       }
       for (const [bucket, seconds] of Object.entries(target.activeByQuotaBucket || {})) {
         if (finite(seconds) === null) { bucketCoverageKnown = false; continue; }
-        const key = ['study', 'composite', 'rest'].includes(bucket) ? bucket : 'unknown';
+        const key = ['study', 'composite', 'rest', 'other'].includes(bucket) ? bucket : 'unknown';
         row[key] += Math.max(0, Number(seconds || 0));
       }
     }
     row.compactedSeconds = Object.values(stats?.compactedOnlineByMode || {}).reduce((sum, n) => sum + Math.max(0, Number(n || 0)), 0);
     row.bucketCoverage = bucketCoverageKnown && row.targetCount ? 'target_buckets' : 'unavailable';
-    if (row.bucketCoverage === 'unavailable') row.study = row.composite = row.rest = row.unknown = null;
+    if (row.bucketCoverage === 'unavailable') row.study = row.composite = row.rest = row.other = row.unknown = null;
     days.push(row);
   }
   return days;
@@ -123,7 +123,10 @@ export async function verifyQuotaAuditPackets(packets) {
 export function compareQuotaAudit(verified, cloudRows) {
   if (!verified.complete) return verified;
   const local = new Map(verified.rows.filter(r => r[0] === 'segment').map(r => [r[1], r]));
-  const cloud = new Map(cloudRows.map(r => [r[1], r]));
+  // Older snapshots projected both 'other' fields as 'unknown'. Compare at their original precision.
+  const legacy = verified.manifest.days.every(day => !Object.hasOwn(day, 'other'));
+  const cloud = new Map(cloudRows.map(r => [r[1], legacy
+    ? r.map((v, i) => (i === 8 || i === 9) && v === 'other' ? 'unknown' : v) : r]));
   const pending = new Set(verified.rows.filter(r => r[0] === 'pending').map(r => r[1]));
   const localOnly = [], cloudOnly = [], conflicts = [];
   for (const [id, row] of local) {
