@@ -336,18 +336,30 @@
     heading.id = 'time-editor-title';
     const message = node('p', undefined, 'tm-error');
     message.setAttribute('role', 'alert');
+    const confirmation = node('p');
+    confirmation.setAttribute('role', 'status');
+    confirmation.tabIndex = -1;
     const results = node('div', undefined, 'tm-preview');
+    const content = node('div', undefined, 'tm-editor-content');
     const footer = node('footer', undefined, 'tm-footer');
     const cancel = button('取消', () => editor.close());
     const preview = node('button', '预览变更', 'btn-save');
     preview.type = 'submit';
     let pending;
     let revision = 0;
+    let previewing = false;
     let writing = false;
     const save = button('确认保存', async () => {
       if (!live(captured) || !pending || pending.revision !== revision || writing) return;
+      if (model !== base) {
+        clear();
+        message.textContent = '计划修订已变化。请关闭编辑器，重新打开后再预览。';
+        return;
+      }
       const job = pending;
       writing = true;
+      body.inert = true;
+      controls.forEach(control => { control.disabled = true; });
       save.disabled = true;
       preview.disabled = true;
       cancel.disabled = true;
@@ -364,17 +376,22 @@
         editor.close();
         await load(selected);
         if (live(captured) && model?.revision === response.revision) {
-          status.textContent = '计划已保存 · 修订 ' + response.revision + ' · 设备采用待核实';
+          const templateOnly = job.payload.operations.every(operation => operation.type === 'save-template');
+          status.textContent = '计划已保存 · 修订 ' + response.revision +
+            (templateOnly ? ' · 已保存到模板库，本次未应用到实际周表' : ' · 设备采用待核实');
         }
       } catch (error) {
         if (live(captured) && editor.contains(form)) {
-          pending = undefined;
+          clear();
           message.textContent = operationError(error);
+          content.scrollTop = content.scrollHeight;
         }
       } finally {
         writing = false;
+        body.inert = false;
+        controls.forEach(control => { control.disabled = false; });
         cancel.disabled = false;
-        preview.disabled = false;
+        preview.disabled = previewing || Boolean(pending);
       }
     }, 'btn-save');
     save.hidden = true;
@@ -382,42 +399,78 @@
     function clear() {
       revision++;
       pending = undefined;
+      preview.textContent = '预览变更';
+      preview.className = 'btn-save';
+      preview.disabled = writing || previewing;
       save.hidden = true;
       results.replaceChildren();
       message.textContent = '';
+      confirmation.textContent = '';
     }
     form.addEventListener('input', clear);
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (!live(captured) || writing || model !== base) return;
+      if (!live(captured) || writing || previewing || pending) return;
+      if (model !== base) {
+        message.textContent = '计划修订已变化。请关闭编辑器，重新打开后再预览。';
+        return;
+      }
       clear();
       const request = revision;
+      previewing = true;
       preview.disabled = true;
+      preview.textContent = '正在预览…';
       try {
         const payload = { expectedRevision: base.revision, operations: makeOperations(new FormData(form)) };
         const response = await api(planPath(captured, queryWeek), 'POST', payload);
-        if (!live(captured) || request !== revision || !editor.contains(form)) return;
+        if (!live(captured) || request !== revision || !editor.open || !editor.contains(form)) return;
+        if (model !== base) {
+          message.textContent = '计划修订已变化。请关闭编辑器，重新打开后再预览。';
+          return;
+        }
+        if (response.canSave === true && (typeof response.proof !== 'string' || !response.proof.trim())) {
+          message.textContent = '预览未返回保存凭据，草稿尚未保存。请重新预览。';
+          return;
+        }
         renderPreview(results, base, response, payload.operations, queryWeek);
-        if (response.canSave === true && typeof response.proof === 'string') {
+        if (response.canSave === true) {
           pending = { payload, proof: response.proof, revision };
+          preview.textContent = '已预览';
+          preview.className = 'btn-secondary';
+          confirmation.textContent = payload.operations.every(operation => operation.type === 'save-template')
+            ? '尚未保存。确认后将保存到模板库，如需更新实际周表，请另行应用模板。'
+            : '尚未保存。请选择「确认保存」提交本次变更。';
           save.hidden = false;
           save.disabled = false;
+          confirmation.focus({ preventScroll: true });
         }
       } catch (error) {
-        if (live(captured) && request === revision && editor.contains(form)) message.textContent = operationError(error);
-      } finally { preview.disabled = false; }
+        if (live(captured) && request === revision && editor.open && editor.contains(form)) message.textContent = operationError(error);
+      } finally {
+        previewing = false;
+        preview.disabled = writing || Boolean(pending);
+        if (!pending) preview.textContent = '预览变更';
+        if (request === revision && editor.open && editor.contains(form)) {
+          content.scrollTop = content.scrollHeight;
+        }
+      }
     });
     footer.append(...controls, cancel, preview, save);
-    form.append(heading, body, message, results, footer);
+    content.append(heading, body, message, results, confirmation);
+    form.append(content, footer);
     editor.replaceChildren(form);
     if (!editor.open) editor.showModal();
     if (autoPreview) form.requestSubmit();
   }
   function operationError(error) {
-    if (error.status === 409) return '计划或用量修订已变化。请关闭编辑器，刷新后重新预览。';
+    if (error.code === 'PLAN_PREVIEW_CHANGED') return '预览结果已变化。草稿已保留，请重新预览后确认。';
+    if (error.status === 409) return '计划修订已变化。请关闭编辑器，刷新后重新预览。';
     return ({ OVERLAPPING_ROUTINE: '时段重叠，请调整起止时间。', INVALID_ROUTINE_INTERVAL: '起止时间无效。',
       OVERLAPPING_ADDITION_PERMISSION: '自主调整授权时段重叠。', INVALID_BUDGET_RANGE: '请检查下限、标准预算和上限。',
       INVALID_BUDGET_START: '预算模板只能在周一生效。', PAST_TEMPLATE_START: '生效日不能早于今天。',
+      PAST_DATE: '该日期已过去。请选择今天或以后的日期。',
+      OCCUPANCY_UNKNOWN: '该时段用量待核，暂时无法确认这项预算变更。',
+      BUDGET_EXCESS_WORSENED: '这项变更会增加已超出预算的用量，请调整预算设置。',
       PLAN_NOT_SAVABLE: '确认条件已经变化，请重新读取并预览。' })[error.code] ||
       (error.code ? '计划操作失败（' + error.code + '）。' : error.message);
   }
@@ -433,6 +486,9 @@
       for (const item of blockers) {
         const source = item.date || item.weekStart || '';
         const code = { SOURCE_COVERAGE_UNKNOWN: '用量待核', BUDGET_EVIDENCE_REQUIRED: '缺少已确认的用量',
+          OCCUPANCY_UNKNOWN: '用量待核，暂时无法确认这项预算变更',
+          BUDGET_EXCESS_WORSENED: '变更会增加已超出预算的用量',
+          PAST_DATE: '该日期已过去，请选择今天或以后的日期',
           BUDGET_CLAMPED: '日预算已按上下限调整' }[item.code] || item.code;
         list.append(node('li', [source, code, item.before !== undefined ? minutes(item.before) + ' → ' + minutes(item.after) : ''].filter(Boolean).join(' · ')));
       }

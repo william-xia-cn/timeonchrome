@@ -15,6 +15,10 @@ export type PlanEnv = PublishedEvidenceEnv & UsagePlanTargetEnv & {
   USAGE_PLAN_EVIDENCE?: Fetcher;
 };
 const BUDGET_COMMANDS = ['day-end','decide-next-week-request'];
+const PARENT_EDIT_OPERATIONS = new Set([
+  'save-template','routine-template','actual-routines','insert-routine','edit-routine','remove-routine',
+  'budget-template','actual-budget','actual-week',
+]);
 
 export async function readPlanEvidence(env: PlanEnv, accountId: string, profileId: string, weekStart: string, today: string, now: number,
   source:'available'|'published'='available',forExecution=false,limits?:{signal:AbortSignal;deadline:number},includeDisplay=false) {
@@ -178,7 +182,21 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
       simulated ||= result.simulated;
     }
     blockers.push(...assessBudgets(initial,state,time,evidence));
-    const basis=Object.fromEntries(Object.entries(evidence).map(([key,value])=>[key,value.fingerprint]));
+    const parentEdit=operations.every(op=>PARENT_EDIT_OPERATIONS.has(String(op.type)));
+    let basis: unknown;
+    if (parentEdit) {
+      const before=initial.weeks[time.week];
+      const after=state.weeks[time.week];
+      const budgetChanged=before.weekRest!==after.weekRest ||
+        before.days.some((day,index)=>!same(day.budgets,after.days[index].budgets));
+      // 普通编辑只核对实际用于本周预算预览的占用与余额。
+      basis={today:time.today,occupancy:budgetChanged?[
+        budgetOverview(before,evidence[time.week],time.today),
+        budgetOverview(after,evidence[time.week],time.today),
+      ]:null};
+    } else {
+      basis=Object.fromEntries(Object.entries(evidence).map(([key,value])=>[key,value.fingerprint]));
+    }
     const proof = await canonicalHash({profileId,profileVersion:profile.version,revision,weekKey,state,notifications,blockers,simulated,basis});
     if (request.method === 'POST')
       return reply({...snapshot(state,revision,Boolean(storedWeeks[weekKey])),

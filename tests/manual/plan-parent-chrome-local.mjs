@@ -13,7 +13,7 @@ const require = createRequire(import.meta.url);
 const dependencies = resolve(process.env.USAGE_PLAN_DEPS || 'node_modules');
 const workerDependencies = resolve(process.env.USAGE_PLAN_WORKER_DEPS || 'app-runtime-management/backend/node_modules');
 const { build } = require(resolve(workerDependencies, 'esbuild'));
-const { chromium } = require(resolve(dependencies, 'playwright'));
+const saveOnly = process.argv.includes('--save-only');
 const secret = 'local-parent-time-management-fixture';
 const scratch = await mkdtemp(resolve(tmpdir(), 'parent-time-management-'));
 const out = resolve(process.env.PLAN_PARENT_OUTPUT || 'output/playwright/parent-time-management');
@@ -62,7 +62,7 @@ const DB = { prepare: statement, async batch(statements) {
 } };
 try {
   const bundle = resolve(scratch, 'guardian.mjs');
-  await mkdir(out, { recursive: true });
+  if (!saveOnly) await mkdir(out, { recursive: true });
   await build({
     entryPoints: ['workers/src/index.ts'], bundle: true, format: 'esm', outfile: bundle,
     nodePaths: [dependencies, workerDependencies],
@@ -112,15 +112,16 @@ try {
   const read = async () => (await fetchWorker(path)).json();
   const first = await read();
   const shift = (date, days) => new Date(Date.parse(date + 'T00:00Z') + days * 86400000).toISOString().slice(0, 10);
+  let publication = 1, restSeconds = 1800;
   env.USAGE_PLAN_EVIDENCE = { async fetch(request) {
     const { accountId, profileId, weekStart, through } = Object.fromEntries(new URL(request.url).searchParams);
     const days = [];
-    const effectiveRevision = 'fixture:1';
+    const effectiveRevision = 'fixture:' + publication;
     for (let date = weekStart; date <= through; date = shift(date, 1)) {
       const sample = date === first.today;
       const evidenceCutoffMs = Date.parse(date + 'T00:00:00+08:00');
       const rows = sample ? [{ id: 'rest-fixture', category: 'rest', originalCategory: 'rest', quotaBucket: 'rest',
-        seconds: 1800, endMs: evidenceCutoffMs, duplicateWeb: false }] : [];
+        seconds: restSeconds, endMs: evidenceCutoffMs, duplicateWeb: false }] : [];
       const source = { kind: 'web', source: 'isolated-web', manifestId: 'manifest-' + date,
         revision: 1, rawHash: 'f'.repeat(64), evidenceCutoffMs, factCount: rows.length,
         projectionHash: await canonicalHash({ effectiveRevision, rows }) };
@@ -129,6 +130,68 @@ try {
     }
     return Response.json({ accountId, profileId, weekStart, through, effectiveRevision, days });
   } };
+  if (saveOnly) {
+    // 只请求隔离 Guardian，不启动浏览器。预览和提交之间独立推进用量依据。
+    const initialConfig = sqlite.prepare('SELECT config, version FROM profiles WHERE id=?').get(child);
+    const previewEdit = async operation => {
+      const body = { expectedRevision: (await read()).revision, operations: [operation] };
+      const result = await (await fetchWorker(path, 'POST', body)).json();
+      assert.equal(result.canSave, true, JSON.stringify(result.blockers || result.code));
+      return { ...body, proof: result.proof };
+    };
+    const submit = async (body, expected = 200, code) => {
+      publication++;
+      const response = await fetchWorker(path, 'PUT', body);
+      const result = await response.json();
+      assert.equal(response.status, expected, result.code);
+      assert.equal(result.code, code);
+      const saved = await read();
+      if (expected === 200) {
+        assert.equal(saved.revision, body.expectedRevision + 1);
+        assert.deepEqual(saved.templates, result.templates);
+        assert.deepEqual(saved.weeks, result.weeks);
+      }
+      return saved;
+    };
+    assert.equal((await read()).occupancy.days[first.today].actualRestSeconds, 1800);
+    for (const kind of ['routine', 'budget']) {
+      const entry = structuredClone(first.templates.library[kind][0]);
+      if (kind === 'routine') entry.template.days[0].routines[0].name = '例程草稿';
+      else entry.template.weekRest = 901;
+      const draft = await previewEdit({ type: 'save-template', kind, ...entry });
+      restSeconds++;
+      const saved = await submit(draft);
+      assert.deepEqual(saved.templates.library[kind][0].template, entry.template);
+      assert.deepEqual(saved.weeks, first.weeks);
+      await submit(draft, 409, 'PLAN_REVISION_CHANGED');
+    }
+    const nextMonday = first.weeks[1].days[0];
+    const routines = structuredClone(nextMonday.routines);
+    routines[0].name = '修改实际例程';
+    const routine = await previewEdit({ type: 'actual-routines', date: nextMonday.date, routines });
+    restSeconds++;
+    assert.equal((await submit(routine)).weeks[1].days[0].routines[0].name, '修改实际例程');
+    const dayEdit = { type: 'actual-budget', date: first.today, category: 'rest', patch: { standard: 185 } };
+    const today = await submit(await previewEdit(dayEdit));
+    assert.equal(today.week.days.find(day => day.date === first.today).budgets.rest.standard, 185);
+    const weekEdit = { type: 'actual-week', weekStart: first.weekStart, weekRest: 1301 };
+    const stale = await previewEdit(weekEdit);
+    restSeconds++;
+    assert.equal((await submit(stale, 409, 'PLAN_PREVIEW_CHANGED')).revision, today.revision);
+    assert.equal((await submit(await previewEdit(weekEdit))).week.weekRest, 1301);
+    const future = await previewEdit({ ...dayEdit, date: nextMonday.date });
+    restSeconds++;
+    assert.equal((await submit(future)).weeks[1].days[0].budgets.rest.standard, 185);
+    env.USAGE_PLAN_BUDGET_PREVIEW_ENABLED = 'false';
+    const denied = { expectedRevision: (await read()).revision, operations: [{ ...weekEdit, weekRest: 900 }] };
+    const blocked = await (await fetchWorker(path, 'POST', denied)).json();
+    assert.equal(blocked.canSave, false);
+    assert.equal(blocked.blockers[0].code, 'OCCUPANCY_UNKNOWN');
+    assert.equal((await submit({ ...denied, proof: blocked.proof }, 422, 'PLAN_NOT_SAVABLE')).week.weekRest, 1301);
+    assert.deepEqual(sqlite.prepare('SELECT config, version FROM profiles WHERE id=?').get(child), initialConfig);
+    console.log('PASS parent save: template library, actual routine, daily/weekly budget, evidence changes, stale revision, unknown occupancy');
+  } else {
+  const { chromium } = require(resolve(dependencies, 'playwright'));
   const historicalWeek = { ...first.week, weekStart: shift(first.weekStart, -7),
     days: first.week.days.map(day => ({ ...day, date: shift(day.date, -7) })) };
   sqlite.prepare('INSERT INTO usage_plan_weeks_v1 (profile_id,week_start,revision,data_json,updated_at) VALUES (?,?,?,?,?)')
@@ -195,6 +258,13 @@ try {
   const preview = async () => {
     await editor.getByRole('button', { name: '预览变更' }).click();
     await confirm.waitFor();
+    assert.equal(await editor.getByRole('button', { name: '预览变更' }).count(), 0);
+    assert.equal(await editor.getByRole('button', { name: '已预览' }).isDisabled(), true);
+    assert.ok(await confirm.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      const dialog = button.closest('dialog').getBoundingClientRect();
+      return rect.top >= dialog.top && rect.bottom <= dialog.bottom && rect.right <= dialog.right;
+    }), '确认保存应在弹窗可见区域内');
   };
   const save = async () => {
     await confirm.click();
@@ -460,6 +530,7 @@ try {
   assert.equal(sqlite.prepare('SELECT count(*) n FROM usage_plan_weeks_v1 WHERE profile_id=?').get(legacy).n, 2);
   assert.deepEqual(errors, []);
   console.log('PASS actual Guardian / real Chrome: read, save/apply library, preserved effective plan, day permission, stale proof, budget, isolated config, legacy access, mobile, profile swap');
+  }
 } finally {
   await browser?.close();
   if (server) await new Promise(done => server.close(done));
