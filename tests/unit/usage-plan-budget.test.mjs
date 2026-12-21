@@ -64,6 +64,31 @@ assert.deepEqual(assessBudgets(constrained,lowerBuffer,time,{}).map(x=>x.code),[
 const lowered=structuredClone(lowerBuffer);lowered.weeks[week].days[2].budgets.rest.standard=99;
 assert.deepEqual(assessBudgets(constrained,lowered,time,{[week]:evidence}).map(x=>x.code),['BUDGET_EXCESS_WORSENED','BUDGET_EXCESS_WORSENED']);
 
+// 一天待核不能遮掉其他天已确认的消费（含借用），也不能把已核实的下界当作余额。
+{
+  const partial=structuredClone(evidence);
+  partial.days[week]={status:'unconfirmed',observedRestSeconds:60};
+  partial.complete=false;
+  const next=structuredClone(state), warnings=[];
+  next.weeks[week].weekRest=99;
+  const check=()=>assessBudgets(state,next,time,{[week]:partial},warnings);
+  assert.equal(check()[0].code,'BUDGET_EXCESS_WORSENED');
+  next.weeks[week].weekRest=100;
+  assert.equal(check()[0].code,'BUDGET_EXCESS_WORSENED');
+  next.weeks[week].weekRest=101;
+  assert.deepEqual(check(),[]);
+  assert.deepEqual(warnings.map(item=>[item.code,item.weekStart]),[['PARENT_BUDGET_PENDING',week]]);
+  assert.equal(assessBudgets(state,next,time,{[week]:partial})[0].code,'OCCUPANCY_UNKNOWN');
+  assert.equal(budgetOverview(w,partial,day).weekRemainingSeconds,null);
+  next.weeks[week].weekRest=w.weekRest;
+  next.weeks[week].days[2].budgets.rest.standard=90;
+  partial.days[day]={status:'unconfirmed',observedRestSeconds:5401};
+  assert.equal(check()[0].code,'BUDGET_EXCESS_WORSENED');
+  partial.days[day].observedRestSeconds=5400;
+  assert.deepEqual(check(),[]);
+  assert.equal(warnings.at(-1).date,day);
+}
+
 const dated=week;
 const distributable=structuredClone(w);
 distributable.days[0].budgets.rest=finite(60);

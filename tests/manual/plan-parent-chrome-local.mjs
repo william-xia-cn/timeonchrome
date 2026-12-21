@@ -16,6 +16,8 @@ const { build } = require(resolve(workerDependencies, 'esbuild'));
 const saveOnly = process.argv.includes('--save-only');
 const dailyPreviewOnly = process.argv.includes('--daily-preview-only');
 const budgetLinkageOnly = process.argv.includes('--budget-linkage-only');
+const pendingOnly = process.argv.includes('--pending-budget-only');
+if (pendingOnly) Date.now = () => Date.parse('2026-12-22T12:00:00+08:00');
 const secret = 'local-parent-time-management-fixture';
 const scratch = await mkdtemp(resolve(tmpdir(), 'parent-time-management-'));
 const out = resolve(process.env.PLAN_PARENT_OUTPUT || 'output/playwright/parent-time-management');
@@ -114,7 +116,7 @@ try {
   const read = async () => (await fetchWorker(path)).json();
   const first = await read();
   const shift = (date, days) => new Date(Date.parse(date + 'T00:00Z') + days * 86400000).toISOString().slice(0, 10);
-  let publication = 1, restSeconds = 1800;
+  let publication = 1, restSeconds = 1800, coverageComplete = !pendingOnly;
   env.USAGE_PLAN_EVIDENCE = { async fetch(request) {
     const { accountId, profileId, weekStart, through } = Object.fromEntries(new URL(request.url).searchParams);
     const days = [];
@@ -128,17 +130,22 @@ try {
         revision: 1, rawHash: 'f'.repeat(64), evidenceCutoffMs, factCount: rows.length,
         projectionHash: await canonicalHash({ effectiveRevision, rows }) };
       const manifest = { ...source, accountId, profileId, date, effectiveRevision, rows, published: true, originalVerified: true, complete: true };
-      days.push({ date, coverageComplete: true, emptyKinds: ['application'], expected: [source], manifests: [manifest] });
+      days.push({ date, coverageComplete, emptyKinds: ['application'], expected: [source], manifests: [manifest] });
     }
     return Response.json({ accountId, profileId, weekStart, through, effectiveRevision, days });
   } };
   if (saveOnly) {
     // 只请求隔离 Guardian，不启动浏览器。预览和提交之间独立推进用量依据。
     const initialConfig = sqlite.prepare('SELECT config, version FROM profiles WHERE id=?').get(child);
-    const previewEdit = async operation => {
+    const previewEdit = async (operation, pendingScope) => {
       const body = { expectedRevision: (await read()).revision, operations: [operation] };
       const result = await (await fetchWorker(path, 'POST', body)).json();
       assert.equal(result.canSave, true, JSON.stringify(result.blockers || result.code));
+      if (pendingScope) {
+        assert.ok(result.notifications?.some(notice => notice.code === 'PARENT_BUDGET_PENDING'
+          && Object.entries(pendingScope).every(([key, value]) => notice[key] === value)),
+        JSON.stringify(result.notifications));
+      }
       return { ...body, proof: result.proof };
     };
     const submit = async (body, expected = 200, code) => {
@@ -190,8 +197,36 @@ try {
     assert.equal(blocked.canSave, false);
     assert.equal(blocked.blockers[0].code, 'OCCUPANCY_UNKNOWN');
     assert.equal((await submit({ ...denied, proof: blocked.proof }, 422, 'PLAN_NOT_SAVABLE')).week.weekRest, 1301);
+    env.USAGE_PLAN_BUDGET_PREVIEW_ENABLED = 'true';
+    coverageComplete = false;
+    publication++;
+    const pendingDay = { ...dayEdit, patch: { standard: 180 } };
+    const pendingWeek = { ...weekEdit, weekRest: 1300 };
+    const dailyRest = saved => saved.week.days.find(day => day.date === first.today).budgets.rest.standard;
+    assert.equal(dailyRest(await submit(await previewEdit(pendingDay, { date: first.today }))), 180);
+    const pendingSaved = await submit(await previewEdit(pendingWeek, { weekStart: first.weekStart }));
+    assert.equal(pendingSaved.week.weekRest, 1300);
+
+    coverageComplete = true;
+    restSeconds = 1300 * 60;
+    publication++;
+    for (const [operation, scope] of [
+      [{ ...dayEdit, patch: { standard: 179 } }, { date: first.today }],
+      [{ ...weekEdit, weekRest: 1299 }, { weekStart: first.weekStart }],
+    ]) {
+      const body = { expectedRevision: pendingSaved.revision, operations: [operation] };
+      const overspent = await (await fetchWorker(path, 'POST', body)).json();
+      assert.equal(overspent.canSave, false);
+      assert.ok(overspent.blockers.some(blocker => blocker.code === 'BUDGET_EXCESS_WORSENED'
+        && Object.entries(scope).every(([key, value]) => blocker[key] === value)),
+      JSON.stringify(overspent.blockers));
+      const unchanged = await submit({ ...body, proof: overspent.proof }, 422, 'PLAN_NOT_SAVABLE');
+      assert.equal(unchanged.revision, pendingSaved.revision);
+      assert.equal(dailyRest(unchanged), 180);
+      assert.equal(unchanged.week.weekRest, 1300);
+    }
     assert.deepEqual(sqlite.prepare('SELECT config, version FROM profiles WHERE id=?').get(child), initialConfig);
-    console.log('PASS parent save: template library, actual routine, daily/weekly budget, evidence changes, stale revision, unknown occupancy');
+    console.log('PASS parent save: template library, actual routine, daily/weekly budget, stale guards, pending occupancy, recovered overspend');
   } else {
   const { chromium } = require(resolve(dependencies, 'playwright'));
   const historicalWeek = { ...first.week, weekStart: shift(first.weekStart, -7),
@@ -311,7 +346,28 @@ try {
   const disableBudgetLinkage = async kind => {
     await budgetWorkbench(kind).locator('.tm-link-toggle').uncheck();
   };
-  if (budgetLinkageOnly) {
+  if (pendingOnly) {
+    await page.getByRole('tab', { name: '时间预算管理' }).click();
+    const actual = budgetWorkbench('actual');
+    const input = actual.getByLabel('整周休息预算（分钟）');
+    assert.equal(await input.inputValue(), '1260');
+    await input.fill('1140');
+    await actual.getByRole('button', { name: '预览保存', exact: true }).click();
+    await confirm.waitFor();
+    await editor.getByText(/待核用量补齐后/).waitFor();
+    await editor.getByText(/2026-12-21 起的整周.*1260 分钟 → 1140 分钟/).waitFor();
+    await editor.getByText(/2026-12-22.*部分用量待核.*180 分钟 → 163 分钟/).waitFor();
+    assert.equal(logs.filter(row => row.method === 'PUT').length, 0);
+    await page.screenshot({ path: resolve(out, 'pending-budget.png') });
+    await save();
+    const current = await read();
+    assert.equal(current.week.weekRest, 1140);
+    assert.deepEqual(current.week.days.map(d => d.budgets.rest.standard), [180,163,163,163,163,163,163]);
+    assert.equal(current.occupancy.weekRemainingSeconds, null);
+    assert.equal(logs.filter(row => row.method === 'PUT').length, 1);
+    assert.deepEqual(errors, []);
+    console.log('PASS pending budget: linked preview, explicit save once, daily/weekly readback');
+  } else if (budgetLinkageOnly) {
     const budgetPanel = page.locator('#time-panel-budget');
     const actual = budgetWorkbench('actual');
     const template = budgetWorkbench('template');

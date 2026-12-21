@@ -515,19 +515,24 @@
         (base.revision === 0 || (!base.persisted && base.selectedWeek === queryWeek))) {
       box.append(node('p', '首次保存会同时初始化本周和下周的基线周表。现有访问配置和历史原账保持原值。'));
     }
-    const blockers = [...(next.blockers || []), ...(next.notifications || [])];
-    if (blockers.length) {
+    const notifications = next.notifications || [];
+    const issues = [...(next.blockers || []), ...notifications];
+    if (issues.length) {
       const list = node('ul');
-      for (const item of blockers) {
-        const source = item.date || item.weekStart || '';
+      for (const item of issues) {
+        const source = item.date || (item.weekStart ? item.weekStart + ' 起的整周' : '');
         const code = { SOURCE_COVERAGE_UNKNOWN: '用量待核', BUDGET_EVIDENCE_REQUIRED: '缺少已确认的用量',
           OCCUPANCY_UNKNOWN: '用量待核，暂时无法确认这项预算变更',
-          BUDGET_EXCESS_WORSENED: '变更会增加已超出预算的用量',
+          PARENT_BUDGET_PENDING: '部分用量待核',
+          BUDGET_EXCESS_WORSENED: '变更会造成或扩大超支，无法保存',
           PAST_DATE: '该日期已过去，请选择今天或以后的日期',
           BUDGET_CLAMPED: '日预算已按上下限调整' }[item.code] || item.code;
         list.append(node('li', [source, code, item.before !== undefined ? minutes(item.before) + ' → ' + minutes(item.after) : ''].filter(Boolean).join(' · ')));
       }
       box.append(list);
+    }
+    if (next.canSave && notifications.some(item => item.code === 'PARENT_BUDGET_PENDING')) {
+      box.append(node('p', '可以确认保存预算。待核用量补齐后，余额会按实际用量更新。'));
     }
     const changes = node('ul');
     const balances = [];
