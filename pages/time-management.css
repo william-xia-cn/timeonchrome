@@ -83,6 +83,11 @@ button.tm-tile:hover { filter: saturate(1.7) brightness(.98); }
 #time-management-editor { max-height: 90vh; width: min(620px,calc(100% - 20px)); overflow: auto;
   color: var(--text); margin: auto; padding: 16px; border: 1px solid #bdd8ca; border-radius: 12px; }
 #time-management-editor::backdrop { background: #1b3e36a0; }
+#time-management-editor > form { display: flex; flex-direction: column; max-height: calc(90vh - 34px); max-height: calc(90dvh - 34px); }
+#time-management-editor .tm-editor-content { overflow: auto; min-height: 0; }
+#time-management-editor .tm-footer { flex: none; }
+#time-management-editor .tm-footer button:disabled { cursor: default; }
+#time-management-editor .tm-editor-content [role=status]:not(:empty) { padding-top: 8px; font-size: 14px; }
 .tm-footer { justify-content: flex-end; margin-top: 10px; }
 .tm-error, .tm-footer .tm-danger { color: #a83831; }
 .tm-preview { max-height: 36vh; overflow: auto; }
