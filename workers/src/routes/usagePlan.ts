@@ -181,7 +181,12 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
       blockers.push(...result.blockers);
       simulated ||= result.simulated;
     }
-    blockers.push(...assessBudgets(initial,state,time,evidence));
+    // 只对本周实际休息预算开放待核确认。混合指令、模板和孩子操作保留原校验。
+    const parentRestOnly=budgetPreview && weekKey===time.week && operations.every(op=>
+      (op.type==='actual-week' && op.weekStart===time.week) ||
+      (op.type==='actual-budget' && op.category==='rest' && typeof op.date==='string' &&
+        op.date>=time.today && op.date<nextWeek));
+    blockers.push(...assessBudgets(initial,state,time,evidence,parentRestOnly?notifications:undefined));
     const parentEdit=operations.every(op=>PARENT_EDIT_OPERATIONS.has(String(op.type)));
     let basis: unknown;
     if (parentEdit) {

@@ -2,7 +2,7 @@ import { END, TYPES, PlanError, requirePlan, addDays, monday, dateMs, applies, m
   same, routineTemplate, budgetTemplate, budgetBand, dayFromTemplate, generatedWeek,
   singleRoutine, clip, coalesce, replace, amountSeconds, minuteAmount, validBudgetAmount } from './usagePlanCalendar.mjs';
 
-import { occupancy } from './usagePlanEvidence.mjs';
+import { occupancy, validSeconds } from './usagePlanEvidence.mjs';
 
 const valueOf = value => value === null ? Infinity : value;
 const fromNumber = value => value === Infinity ? null : value;
@@ -241,18 +241,24 @@ function changeStandard(week, day, type, standard, link, time, usage, needs, not
 
 function excess(seconds, cap) { return Math.max(0,seconds-amountSeconds(cap)); }
 
-export function assessBudgets(before, after, time, evidence) {
+export function assessBudgets(before, after, time, evidence, parentRestWarnings = undefined) {
   const blockers=[];
-  const inspect=(scope,beforeCap,afterCap,beforeUsed,afterUsed)=>{
+  const inspect=(scope,beforeCap,afterCap,beforeUsed,afterUsed,knownMinimum)=>{
     if(afterCap===null) return;
-    if(beforeUsed===null || afterUsed===null) blockers.push({code:'OCCUPANCY_UNKNOWN',...scope,before:beforeCap,after:afterCap});
-    else if(excess(afterUsed,afterCap)>excess(beforeUsed,beforeCap))
+    if(beforeUsed===null || afterUsed===null) {
+      const change={...scope,before:beforeCap,after:afterCap};
+      if(!parentRestWarnings) blockers.push({code:'OCCUPANCY_UNKNOWN',...change});
+      // 仅家长调低实际休息额度时，占用不会因本次操作变化。下界只用于判定超支，不作为余额。
+      else if(validSeconds(knownMinimum) && knownMinimum>amountSeconds(afterCap))
+        blockers.push({code:'BUDGET_EXCESS_WORSENED',...change});
+      else parentRestWarnings.push({code:'PARENT_BUDGET_PENDING',...change});
+    } else if(excess(afterUsed,afterCap)>excess(beforeUsed,beforeCap))
       blockers.push({code:'BUDGET_EXCESS_WORSENED',...scope,before:beforeCap,after:afterCap,usedBefore:beforeUsed,usedAfter:afterUsed});
   };
   for(const [key,next] of Object.entries(after.weeks)) {
     if(key>time.week) continue;
     const old=before.weeks[key];
-    let weekBefore=0,weekAfter=0,unknown=false,newBorrow=false;
+    let weekBefore=0,weekAfter=0,unknown=false,newBorrow=false,observed=0;
     for(const [i,day] of next.days.entries()) {
       if(day.date>time.today) continue;
       const prior=old.days[i];
@@ -263,13 +269,16 @@ export function assessBudgets(before, after, time, evidence) {
       const increases=previous && revised ? revised.restSeconds>previous.restSeconds : lowerBuffer;
       newBorrow||=Boolean(increases);
       if(previous && revised){weekBefore+=previous.restSeconds;weekAfter+=revised.restSeconds;}
-      else unknown=true;
+      else {
+        unknown=true;
+        if(validSeconds(usage?.observedRestSeconds)) observed+=usage.observedRestSeconds;
+      }
       if(lowerRest || increases)
         inspect({date:day.date,type:'rest'},prior.budgets.rest.standard,day.budgets.rest.standard,
-          previous?.restSeconds??null,revised?.restSeconds??null);
+          previous?.restSeconds??null,revised?.restSeconds??null,usage?.observedRestSeconds);
     }
     if(amountSeconds(next.weekRest)<amountSeconds(old.weekRest) || newBorrow)
-      inspect({weekStart:key,type:'rest'},old.weekRest,next.weekRest,unknown?null:weekBefore,unknown?null:weekAfter);
+      inspect({weekStart:key,type:'rest'},old.weekRest,next.weekRest,unknown?null:weekBefore,unknown?null:weekAfter,weekAfter+observed);
   }
   return blockers;
 }
