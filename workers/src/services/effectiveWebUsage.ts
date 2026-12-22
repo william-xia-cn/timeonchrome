@@ -6,7 +6,7 @@ import {splitSegmentByLocalHour} from '../../../extension/core/usage-segments.js
 import {readRawSegments} from './accountReconciliationV2';
 import type {WebMembers} from './usagePlanEvidenceAdapters';
 import {readManifestAccountV2,type DeviceAccountManifestV2} from './profileAccountsV2';
-import {correctionHourSlices,getBeijingWeekForTimestamp,listUsageAccountingCorrections,type UsageAccountingCorrection} from './usageAccountingCorrections';
+import {AUTO_RESTRICTED_REASON,correctionHourSlices,getBeijingWeekForTimestamp,listUsageAccountingCorrections,type UsageAccountingCorrection} from './usageAccountingCorrections';
 
 type Rule={id:number;at_ms:number;decision:Decision;host:string|null;request_id:string|null;client_id:string|null};
 const HOUR=3600000;
@@ -78,24 +78,34 @@ export function deriveWebDay(account:DeviceAccountManifestV2,raw:any[],rules:Rul
   if(new Set(prior.map(c=>c.segmentId)).size!==prior.length)return failed('WEB_SOURCE_CONFLICT');
   const existing=new Map(prior.map(c=>[c.segmentId,c]));
   for(const s of raw){
-    if(s.channel!=='active'||!s.durationSeconds)continue;
+    if(s.channel!=='active')continue;
     const old=existing.get(s.id);
-    const rule=[...rules].reverse().find(r=>applies(r,s));
+    const zero=s.durationSeconds===0;
+    if(!s.durationSeconds&&(!zero||!old))continue;
+    const rule=zero?undefined:[...rules].reverse().find(r=>applies(r,s));
     if(!rule&&!old)continue;
     existing.delete(s.id);
-    const from:string=s.quotaBucketAtTime;
+    const from:string=zero?(s.quotaBucketAtTime||s.mode):s.quotaBucketAtTime;
     if(!valid(from))return failed('WEB_ORIGINAL_BUCKET_UNKNOWN');
     if(old&&(old.deviceId!==account.deviceId||old.profileId!==account.profileId||old.date!==s.date||
       old.channel!==s.channel||old.originalTargetClassification!==s.targetClassificationAtTime||
       (old.managedTargetId??null)!==(s.managedTargetId??null)||old.startMs!==s.startMs||old.endMs!==s.endMs||old.durationSeconds!==s.durationSeconds||
       old.originalQuotaBucket!==from||old.originalMode!==s.mode||old.domain!==s.domain))return failed('WEB_SOURCE_CONFLICT');
-    if(s.date!==account.date||s.startMs<dayStart||s.endMs>base.settledThroughMs||s.endMs<=s.startMs)
+    if(s.date!==account.date||s.startMs<dayStart||s.endMs>base.settledThroughMs||
+      s.endMs<s.startMs||(!zero&&s.endMs===s.startMs))
       return failed('WEB_INTERVAL_UNPROVEN');
+    if(zero){
+      if(old?.reasonCode!==AUTO_RESTRICTED_REASON||!s.targetRuleId||
+        !['pending_composite','unclassified'].includes(s.targetClassificationAtTime)||
+        old.effectiveMode!=='rest'||old.effectiveTargetClassification!=='restricted'||old.effectiveQuotaBucket!=='rest')
+        return failed('WEB_SOURCE_CONFLICT');
+      continue;
+    }
     const borrowed=from==='rest'&&['composite','pending_composite','unclassified'].includes(s.targetClassificationAtTime);
     const to=rule?resolveEffectiveBucket(rule.decision,borrowed):old!.effectiveQuotaBucket;
     if(!to||!valid(to))return failed('WEB_EFFECTIVE_BUCKET_UNKNOWN');
     const classification=rule?(rule.decision==='unclassified'?'pending_composite':rule.decision):old!.effectiveTargetClassification;
-    if(old&&rule&&old.reasonCode!=='unclassified_to_restricted_current_week'&&
+    if(old&&rule&&old.reasonCode!==AUTO_RESTRICTED_REASON&&
       (old.effectiveQuotaBucket!==to||old.effectiveTargetClassification!==classification))return failed('WEB_MANUAL_CONFLICT');
     const c:UsageAccountingCorrection=rule?{
       id:'web:'+rule.id+':'+s.id,batchId:'web:'+rule.id,segmentId:s.id,profileId:account.profileId,deviceId:account.deviceId,

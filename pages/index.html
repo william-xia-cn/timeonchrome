@@ -2232,6 +2232,7 @@ async function renderRuntimeManagement(view) {
   }
 }
 let profiles = [];
+let savedProfileConfigSnapshot = null;
 let remoteConfig = null; // 当前 profile 的配置
 let remoteConfigVersion = null; // 与 remoteConfig 同次读取的云端版本，用于乐观并发
 let savedSiteAccessConfig = null; // 上次回读的名单与审批规则，独立于可变的编辑草稿
@@ -2579,7 +2580,12 @@ async function selectProfile(id) {
   savedSiteAccessConfig = null;
   profileNotificationSettingsState = { profileId: null, loading: false, settings: null };
   rulesSitePolicyState.usedUnclassified = [];
+  rulesSitePolicyState.usedUnclassifiedError = false;
+  rulesSitePolicyState.usedUnclassifiedLoading = false;
   rulesSitePolicyState.usedUnclassifiedLoadedForProfileId = null;
+  window._siteClassificationRequests = [];
+  unclassifiedDecisionAttempts.clear();
+  restrictedCorrectionRetries.clear();
   saveLocal('currentProfileId', id);
   cloudDevicesCache = { profileId: null, devices: [] };
 
@@ -3273,7 +3279,7 @@ function renderRulesPolicyNav() {
       ? '<span>对象 ' + def.rules.length + '</span><span>YouTube</span>'
       : def.isUsage ? '<span>用途规则 ' + def.rules.length + '</span><span>权限不变</span>'
       : def.isUsedUnclassified
-        ? '<span>待处理 ' + unclassifiedReviewGroups().pending.length + '</span><span>最近 30 天</span>'
+        ? '<span>待处理 ' + (renderUnclassifiedLoadStatus() ? '未知' : unclassifiedReviewGroups().pending.length) + '</span><span>最近 30 天</span>'
         : '<span>系统 ' + def.system.length + '</span><span>自定义 ' + def.custom.length + '</span><span>规则 ' + def.rules.length + '</span>';
     return '<button class="rules-policy-nav-btn ' + (def.key === rulesSitePolicyState.policy ? 'active' : '') + '" data-policy="' + def.key + '" onclick="selectRulesPolicy(\'' + def.key + '\')">' +
       '<div class="rules-policy-nav-title"><img class="toc-ui-icon small" src="' + def.icon + '" alt=""> ' + htmlEscape(def.label) + '</div>' +
@@ -3661,7 +3667,21 @@ function renderSpecialSitesSummary() {
   </section>`;
 }
 
+function renderUnclassifiedLoadStatus() {
+  if (!rulesSitePolicyState.usedUnclassifiedError &&
+      rulesSitePolicyState.usedUnclassifiedLoadedForProfileId === currentProfileId) return '';
+  const message = rulesSitePolicyState.usedUnclassifiedError
+    ? (rulesSitePolicyState.usedUnclassifiedLoadedForProfileId === currentProfileId
+      ? '名单读取失败，以下为上次读取结果，当前数量未知。'
+      : '名单读取失败，当前数量未知。')
+    : '正在读取最近 30 天访问历史…';
+  return `<div class="rules-site-empty" role="status">${message}
+    ${rulesSitePolicyState.usedUnclassifiedError ? '<button class="rules-site-action-btn" onclick="loadUsedUnclassifiedSitesForRules(true)">重试读取</button>' : ''}</div>`;
+}
+
 function renderUsedUnclassifiedIntro(entries = reviewUsedUnclassifiedEntries(), requests = []) {
+  const status = renderUnclassifiedLoadStatus();
+  if (status) return status;
   const groups = unclassifiedReviewGroups(requests, entries);
   const pendingCount = groups.pending.length;
   const processedCount = groups.processed.length;
@@ -3714,21 +3734,21 @@ function usedReviewKey(entry = {}) {
 function buildUnclassifiedReviewRows(requests = [], usedEntries = reviewUsedUnclassifiedEntries()) {
   const usedByKey = new Map();
   usedEntries.forEach((entry, idx) => {
-    const key = usedReviewKey(entry);
-    if (!key) return;
-    if (!usedByKey.has(key)) usedByKey.set(key, { entry, usedIndex: idx });
+    const target = entry.value;
+    if (target && !usedByKey.has(target)) usedByKey.set(target, { entry, usedIndex: idx });
   });
   const rows = [];
   const consumed = new Set();
   explicitUnclassifiedRequestEntries(requests).forEach(({ request, idx }) => {
     const key = requestReviewKey(request);
-    const used = key ? usedByKey.get(key) : null;
-    if (key) consumed.add(key);
+    const target = (request.requestedTargetType || 'host') === 'host' ? request.requestedNormalizedValue : null;
+    const used = target ? usedByKey.get(target) : null;
+    if (target) consumed.add(target);
     rows.push({ type: 'request', request, requestIndex: idx, usedEntry: used?.entry || null, usedIndex: used?.usedIndex ?? -1, key });
   });
   usedEntries.forEach((entry, idx) => {
     const key = usedReviewKey(entry);
-    if (key && consumed.has(key)) return;
+    if (consumed.has(entry.value)) return;
     rows.push({ type: 'used', entry, usedIndex: idx, key });
   });
   return rows.sort(compareUnclassifiedReviewUsage);
@@ -3814,17 +3834,15 @@ function unclassifiedReviewStatsText(site = {}) {
 }
 
 function renderUnclassifiedUsageRecords(requests = [], usedEntries = reviewUsedUnclassifiedEntries()) {
-  const { rows, pending: pendingRows, processed: processedRows, inapplicable } = unclassifiedReviewGroups(requests, usedEntries);
-  window._reviewUnclassifiedRows = rows;
-  window._reviewUsedUnclassifiedEntries = usedEntries;
-  const renderRow = (row) => renderUnclassifiedReviewRow(row, rows.indexOf(row));
-  const pendingHtml = pendingRows.length ? pendingRows.map(renderRow).join('') : renderRecordEmpty('当前没有未处理的未归类网站使用记录。');
+  const { pending: pendingRows, processed: processedRows, inapplicable } = unclassifiedReviewGroups(requests, usedEntries);
+  const renderRow = renderUnclassifiedReviewRow;
+  const pendingHtml = pendingRows.length ? pendingRows.map(renderRow).join('') : renderUnclassifiedLoadStatus() ? '' : renderRecordEmpty('当前没有未处理的未归类网站使用记录。');
   const processedHtml = processedRows.length ? processedRows.map(renderRow).join('') : '';
   return `<section class="rules-site-group" data-source-group="used-unclassified" data-review-used-unclassified="true">
     <div class="rules-site-group-header">
       <div>
         <div>未归类网站使用记录</div>
-        <div class="rules-site-group-subtitle">未处理 ${pendingRows.length} 条 · 已处理 ${processedRows.length} 条 · 不适用归类 ${inapplicable.length} 条 · 默认先按今日、再按本周、最后按近30天累计使用时长降序排列（北京时间）。</div>
+        <div class="rules-site-group-subtitle">${renderUnclassifiedLoadStatus() ? '' : `未处理 ${pendingRows.length} 条 · 已处理 ${processedRows.length} 条 · 不适用归类 ${inapplicable.length} 条 · `}默认先按今日、再按本周、最后按近30天累计使用时长降序排列（北京时间）。</div>
       </div>
     </div>
     ${pendingHtml}
@@ -3833,7 +3851,16 @@ function renderUnclassifiedUsageRecords(requests = [], usedEntries = reviewUsedU
   </section>`;
 }
 
-function renderUnclassifiedReviewRow(row, rowIdx) {
+function unclassifiedReviewIdentity(row) {
+  return JSON.stringify([
+    currentProfileId, profileSelectionGeneration, accountSessionGeneration, row.type,
+    row.request?.id || null,
+    row.request?.requestedTargetType || 'host',
+    row.request?.requestedNormalizedValue || row.entry?.value || '',
+  ]);
+}
+
+function renderUnclassifiedReviewRow(row) {
   const isRequest = row.type === 'request';
   const request = row.request || {};
   const site = isRequest ? (row.usedEntry?.site || {}) : (row.entry?.site || {});
@@ -3846,10 +3873,10 @@ function renderUnclassifiedReviewRow(row, rowIdx) {
   const observationText = isRequest ? siteRequestObservationText(request) : unclassifiedReviewStatsText(site);
   const statusText = isRequest ? siteRequestStatusLabel(request.status, request) : (site.historicalPending || site.actionable === false ? `当前已归类：${sitePolicyLabel(site.currentClassification)}` : '待生成记录');
   const actionHtml = unknown ? '<span class="rules-site-badge">未识别页面，不适用网站归类</span>' : isPending
-    ? classificationPolicyDefs().map(def => `<button class="rules-site-action-btn" onclick="classifyUnclassifiedReviewRow(${rowIdx}, '${def.key}')">归为${htmlEscape(def.label)}</button>`).join('') + `<button class="rules-site-action-btn" onclick="classifyUnclassifiedReviewRow(${rowIdx}, 'other')">归为其他时间</button>`
-    : `<span class="rules-site-badge">${escHtml(statusText)}</span>`;
+    ? classificationPolicyDefs().map(def => `<button class="rules-site-action-btn" onclick="classifyUnclassifiedReviewRow(this, '${def.key}')">归为${htmlEscape(def.label)}</button>`).join('') + `<button class="rules-site-action-btn" onclick="classifyUnclassifiedReviewRow(this, 'other')">归为其他时间</button>`
+    : `<span class="rules-site-badge">${escHtml(statusText)}</span>${renderRestrictedCorrectionRetry(request)}`;
   return `
-    <div class="rules-site-row-wrap" data-source="${isRequest ? 'site-request' : 'used-unclassified'}" data-domain="${escHtml(title)}">
+    <div class="rules-site-row-wrap" data-review-identity="${escHtml(unclassifiedReviewIdentity(row))}" data-source="${isRequest ? 'site-request' : 'used-unclassified'}" data-domain="${escHtml(title)}">
       <div class="rules-site-row">
         <div>
           <div class="rules-site-domain">${escHtml(unknown ? '未识别页面' : title)}</div>
@@ -3867,37 +3894,9 @@ function renderUnclassifiedReviewRow(row, rowIdx) {
 function renderReviewUsedUnclassifiedSites() {
   const container = document.getElementById('review-used-unclassified-container');
   if (!container) return;
-  if (rulesSitePolicyState.usedUnclassifiedLoading) {
-    container.innerHTML = '<div class="empty-state">加载未归类网站使用记录中…</div>';
-    return;
-  }
   const entries = reviewUsedUnclassifiedEntries();
   const requests = Array.isArray(window._siteClassificationRequests) ? window._siteClassificationRequests : [];
-  const requestEntries = explicitUnclassifiedRequestEntries(requests);
-  if (entries.length === 0 && requestEntries.length === 0) {
-    container.innerHTML = '<div class="empty-state" style="padding:36px;">当前没有未归类网站使用记录。</div>';
-    return;
-  }
   container.innerHTML = renderUsedUnclassifiedIntro(entries, requests) + renderUnclassifiedUsageRecords(requests, entries);
-}
-
-function renderReviewUsedUnclassifiedRow(entry, idx) {
-  const site = entry.site || {};
-  const actionHtml = site.historicalPending || site.actionable === false
-    ? `<span class="rules-site-badge">当前已归类：${htmlEscape(sitePolicyLabel(site.currentClassification))}</span>`
-    : classificationPolicyDefs()
-      .map(def => `<button class="rules-site-action-btn" onclick="classifyReviewUsedUnclassifiedSite(${idx}, '${def.key}')">归为${htmlEscape(def.label)}</button>`)
-      .join("");
-  return `
-    <div class="rules-site-row-wrap" data-source="used-unclassified" data-domain="${htmlEscape(entry.title)}">
-      <div class="rules-site-row">
-        <div>
-          <div class="rules-site-domain">${htmlEscape(entry.title)}</div>
-          <div class="rules-site-meta"><span class="rules-site-badge">未归类使用记录</span>${htmlEscape(rulesSiteMeta(entry))}</div>
-        </div>
-        <div class="rules-site-actions">${actionHtml}</div>
-      </div>
-    </div>`;
 }
 
 function renderRulesSiteDirectory() {
@@ -3928,7 +3927,7 @@ function renderRulesSiteDirectory() {
   const empty = '<div class="rules-site-group"><div class="rules-site-empty">' + emptyText + '</div></div>';
   if (def.isUsedUnclassified) {
     const entries = reviewUsedUnclassifiedEntries();
-    container.innerHTML = entries.length ? renderUsedUnclassifiedIntro(entries) + renderUnclassifiedUsageRecords([], entries) : renderUsedUnclassifiedIntro(entries) + empty;
+    container.innerHTML = entries.length ? renderUsedUnclassifiedIntro(entries) + renderUnclassifiedUsageRecords([], entries) : renderUsedUnclassifiedIntro(entries) + (renderUnclassifiedLoadStatus() ? '' : empty);
     return;
   }
   container.innerHTML = grouped.length ? grouped.map(([source, list]) => renderRulesSiteGroup(source, list)).join('') : empty;
@@ -3956,42 +3955,55 @@ async function loadSystemAccessCapabilityForRules() {
   }
 }
 
+let usedUnclassifiedRead = 0;
+
 async function loadUsedUnclassifiedSitesForRules(forceRefresh = false) {
-  if (!currentProfileId || (!forceRefresh && rulesSitePolicyState.usedUnclassifiedLoadedForProfileId === currentProfileId) || rulesSitePolicyState.usedUnclassifiedLoading) return;
+  if (!currentProfileId || (!forceRefresh && (rulesSitePolicyState.usedUnclassifiedLoadedForProfileId === currentProfileId ||
+      rulesSitePolicyState.usedUnclassifiedLoading))) return;
   rulesSitePolicyState.usedUnclassifiedLoading = true;
   const profileId = currentProfileId;
+  const stillSelected = reviewProfileGuard(profileId);
+  const read = ++usedUnclassifiedRead;
+  const isCurrent = () => stillSelected() && read === usedUnclassifiedRead;
   renderRulesPolicyNav();
   renderRulesSiteDirectory();
+  renderReviewUsedUnclassifiedSites();
   try {
     const r = await api(`/profiles/${profileId}/used-unclassified-sites/v1?days=30`);
-    if (currentProfileId !== profileId) return;
-    rulesSitePolicyState.usedUnclassified = Array.isArray(r.sites) ? r.sites : [];
+    if (!isCurrent()) return;
+    if (!Array.isArray(r.sites)) throw new Error('used_unclassified_sites_unavailable');
+    rulesSitePolicyState.usedUnclassified = r.sites;
+    rulesSitePolicyState.usedUnclassifiedLoadedForProfileId = profileId;
+    rulesSitePolicyState.usedUnclassifiedError = false;
     unclassifiedUsageDisplay = null;
+    renderRulesPolicyNav();
+    renderRulesSiteDirectory();
+    renderReviewUsedUnclassifiedSites();
     try {
       const period = shanghaiWeekDateRange();
       const from = new Date(`${period.to}T00:00:00Z`);
       from.setUTCDate(from.getUTCDate() - 29);
       const result = await api(`/profiles/${profileId}/target-stats/v1?from=${from.toISOString().slice(0, 10)}&to=${period.to}&channel=active`);
       if (!Array.isArray(result.stats)) throw new Error('usage_stats_unavailable');
-      if (currentProfileId !== profileId) return;
+      if (!isCurrent()) return;
       unclassifiedUsageDisplay = { ...buildUnclassifiedUsageDisplay(normalizeCloudTargetRows(result.stats), period), profileId };
     } catch (error) {
       console.warn('[Rules] unclassified usage metrics unavailable');
     }
-    rulesSitePolicyState.usedUnclassifiedLoadedForProfileId = profileId;
   } catch (e) {
     console.warn('[Rules] used unclassified load failed:', e?.message || e);
-    if (currentProfileId === profileId) {
-      rulesSitePolicyState.usedUnclassified = [];
-      unclassifiedUsageDisplay = null;
-      rulesSitePolicyState.usedUnclassifiedLoadedForProfileId = profileId;
+    if (isCurrent()) {
+      rulesSitePolicyState.usedUnclassifiedError = true;
+      // 同档案的旧名单与旧读数一起保留，界面已明确标为上次读取结果。
+      if (rulesSitePolicyState.usedUnclassifiedLoadedForProfileId !== profileId) unclassifiedUsageDisplay = null;
     }
   } finally {
-    rulesSitePolicyState.usedUnclassifiedLoading = false;
-    if (currentProfileId !== profileId) { loadUsedUnclassifiedSitesForRules(); return; }
-    renderRulesPolicyNav();
-    renderRulesSiteDirectory();
-    renderReviewUsedUnclassifiedSites();
+    if (isCurrent()) {
+      rulesSitePolicyState.usedUnclassifiedLoading = false;
+      renderRulesPolicyNav();
+      renderRulesSiteDirectory();
+      renderReviewUsedUnclassifiedSites();
+    }
   }
 }
 
@@ -4170,60 +4182,87 @@ function decisionForUnclassifiedPolicy(targetPolicy) {
   return null;
 }
 
-async function ensureUnclassifiedSiteRequestFromUsedEntry(entry) {
-  const site = entry?.site || {};
-  const r = await api(`/profiles/${currentProfileId}/site-classification-requests/v1/ensure`, 'POST', {
-    domain: entry?.value || site.domain,
-    targetValue: entry?.value || site.domain,
+const unclassifiedDecisionAttempts = new Map();
+
+function reviewProfileGuard(profileId) {
+  const selection = profileSelectionGeneration;
+  const session = accountSessionGeneration;
+  return () => currentProfileId === profileId && profileSelectionGeneration === selection && accountSessionGeneration === session;
+}
+
+async function ensureUnclassifiedSiteRequestFromUsedEntry(entry, profileId, isCurrent) {
+  const site = entry.site || {};
+  const target = entry.value || site.domain;
+  const r = await api(`/profiles/${profileId}/site-classification-requests/v1/ensure`, 'POST', {
+    domain: target,
+    targetValue: target,
     firstObservedAt: site.firstSeenAt || null,
     lastObservedAt: site.lastSeenAt || null,
     observationCount: site.visitCount || 1,
     totalSeconds: site.totalSeconds || 0,
   });
+  if (!isCurrent()) return null;
   if (r.alreadyClassified) {
-    toast(`该网站当前已归类为${sitePolicyLabel(r.currentClassification)}`);
+    toast(`该网站当前已归类为${sitePolicyLabel(r.currentClassification)}，请刷新名单核对。`);
     return null;
   }
-  return r.request || null;
+  const request = r.request;
+  if (!request?.id || request.profileId !== profileId || request.requestedTargetType !== 'host' ||
+      request.requestedNormalizedValue !== normalizeSiteAccessHostname(target) || request.status !== 'pending') {
+    throw new Error('未取得当前档案此精确对象的待处理记录，请刷新名单后重试。');
+  }
+  return request;
 }
 
 async function classifyUnclassifiedEntryViaRequest(entry, targetPolicy) {
   if (!entry || !currentProfileId) return;
   const decision = decisionForUnclassifiedPolicy(targetPolicy);
   if (!decision) return;
-  const request = await ensureUnclassifiedSiteRequestFromUsedEntry(entry);
-  if (!request) return;
-  await decideSiteClassificationRequestRecord(request, decision, {
-    targetType: request.requestedTargetType || 'host',
-    targetValue: request.requestedNormalizedValue || entry.value,
-  });
+  const profileId = currentProfileId;
+  const isCurrent = reviewProfileGuard(profileId);
+  const key = unclassifiedReviewIdentity({ type: 'used', entry });
+  let attempt = unclassifiedDecisionAttempts.get(key);
+  if (attempt?.busy) return;
+  if (attempt && attempt.decision !== decision) {
+    throw new Error('上次保存结果未确认，请先重试原分类或刷新核对记录。');
+  }
+  attempt ||= { decision, request: null };
+  attempt.busy = true;
+  unclassifiedDecisionAttempts.set(key, attempt);
+  try {
+    attempt.request ||= await ensureUnclassifiedSiteRequestFromUsedEntry(entry, profileId, isCurrent);
+    if (!attempt.request || !isCurrent()) {
+      unclassifiedDecisionAttempts.delete(key);
+      return;
+    }
+    await decideSiteClassificationRequestRecord(attempt.request, decision, { exactReview: true });
+    unclassifiedDecisionAttempts.delete(key);
+  } catch (error) {
+    if (!attempt.request || decision !== 'reject') unclassifiedDecisionAttempts.delete(key);
+    throw error;
+  } finally {
+    attempt.busy = false;
+  }
 }
 
-window.classifyUnclassifiedReviewRow = async (rowIdx, targetPolicy) => {
-  const row = window._reviewUnclassifiedRows?.[rowIdx];
-  if (!row || !currentProfileId) return;
+window.classifyUnclassifiedReviewRow = async (button, targetPolicy) => {
+  const identity = button.closest('[data-review-identity]')?.dataset.reviewIdentity;
+  const row = buildUnclassifiedReviewRows(window._siteClassificationRequests || []).find(item => unclassifiedReviewIdentity(item) === identity)
+    || buildUnclassifiedReviewRows([]).find(item => unclassifiedReviewIdentity(item) === identity);
+  if (!row || isProcessedUnclassifiedReviewRow(row) || button.disabled || !button.isConnected) return;
+  const isCurrent = reviewProfileGuard(currentProfileId);
+  button.disabled = true;
   try {
     if (row.type === 'request') {
       const decision = decisionForUnclassifiedPolicy(targetPolicy);
-      if (!decision) return;
-      await decideSiteClassificationRequestRecord(row.request, decision, {
-        targetType: row.request.requestedTargetType || 'host',
-        targetValue: siteRequestDecisionDefault(row.request),
-      });
+      if (decision) await decideSiteClassificationRequestRecord(row.request, decision, { exactReview: true });
       return;
     }
     await classifyUnclassifiedEntryViaRequest(row.entry, targetPolicy);
   } catch (e) {
-    toast('分类失败：' + (e.message || e), false);
-  }
-};
-
-window.classifyReviewUsedUnclassifiedSite = async (idx, targetPolicy) => {
-  const entry = window._reviewUsedUnclassifiedEntries?.[idx];
-  try {
-    await classifyUnclassifiedEntryViaRequest(entry, targetPolicy);
-  } catch (e) {
-    toast('分类失败：' + (e.message || e), false);
+    if (isCurrent()) toast('保存结果未确认：' + (e.message || e) + ' 可刷新名单核对后重试。', false);
+  } finally {
+    button.disabled = false;
   }
 };
 window.classifyRulesSiteEntry = async (idx, targetPolicy) => {
@@ -10603,6 +10642,7 @@ async function api(path, method='GET', body=null, conditionalHeaders=null) {
 
 function applyProfileConfigResponse(result) {
   remoteConfig = result?.data || {};
+  savedProfileConfigSnapshot = JSON.stringify(remoteConfig);
   // 默认名单在档案之后加载，比较两侧时再套用同一份默认值。
   savedSiteAccessConfig = {};
   for (const key of ['customStudyList', 'customCompositeList', 'customRestrictedEntertainmentList', 'customBlockedSites',
@@ -10852,17 +10892,17 @@ function renderSiteRequestRow(request, idx) {
   const compositeAction = isLearningRequest ? '改为复合网站' : '确认为复合网站';
   const actionHtml = unknown ? '<div class="site-request-status">未识别页面，不适用网站归类</div>' : isPending ? `
     <div class="site-request-actions">
-      <button class="btn-classify study" onclick="decideSiteClassificationRequest(${idx},'study')">${primaryAction}</button>
-      <button class="btn-classify rest" onclick="decideSiteClassificationRequest(${idx},'composite')">${compositeAction}</button>
-      <button class="btn-classify" onclick="decideSiteClassificationRequest(${idx},'other')">归为其他时间</button>
-      ${isLearningRequest ? `<button class="btn-classify" onclick="decideSiteClassificationRequest(${idx},'return')">退回申请</button>` : ''}
-      <button class="btn-classify" style="color:var(--danger);border-color:rgba(239,68,68,.35);" onclick="decideSiteClassificationRequest(${idx},'reject')">归为受限娱乐</button>
-      <button class="btn-classify" style="color:var(--danger);border-color:rgba(17,24,39,.35);" onclick="decideSiteClassificationRequest(${idx},'blocked')">归为黑名单</button>
-    </div>` : `<div class="site-request-status">${escHtml(siteRequestStatusLabel(request.status, request))}</div>`;
+      <button class="btn-classify study" onclick="decideSiteClassificationRequest(this,'study')">${primaryAction}</button>
+      <button class="btn-classify rest" onclick="decideSiteClassificationRequest(this,'composite')">${compositeAction}</button>
+      <button class="btn-classify" onclick="decideSiteClassificationRequest(this,'other')">归为其他时间</button>
+      ${isLearningRequest ? `<button class="btn-classify" onclick="decideSiteClassificationRequest(this,'return')">退回申请</button>` : ''}
+      <button class="btn-classify" style="color:var(--danger);border-color:rgba(239,68,68,.35);" onclick="decideSiteClassificationRequest(this,'reject')">归为受限娱乐</button>
+      <button class="btn-classify" style="color:var(--danger);border-color:rgba(17,24,39,.35);" onclick="decideSiteClassificationRequest(this,'blocked')">归为黑名单</button>
+    </div>` : `<div class="site-request-status">${escHtml(siteRequestStatusLabel(request.status, request))}${renderRestrictedCorrectionRetry(request)}</div>`;
   const observationText = siteRequestObservationText(request);
   const requestTimeText = isLearningRequest ? ` · 申请时间 ${manualTime}` : '';
   return `
-    <div class="site-request-row" data-id="${escHtml(request.id)}">
+    <div class="site-request-row" data-review-identity="${escHtml(unclassifiedReviewIdentity({ type: 'request', request }))}" data-id="${escHtml(request.id)}">
       <div>
         <div class="site-request-title">${escHtml(unknown ? '未识别页面' : requestedValue)}</div>
         <div class="site-request-meta">${escHtml(recordLabel)} · ${siteRequestTargetTypeLabel(requestedType)} · 记录时间 ${escHtml(recordTime)}${escHtml(requestTimeText)}</div>
@@ -10879,24 +10919,100 @@ function renderSiteRequestRow(request, idx) {
       ${actionHtml}
     </div>`;
 }
+let siteClassificationRequestRead = 0;
+
 async function loadSiteClassificationRequests() {
   if (!currentProfileId) return;
+  const profileId = currentProfileId;
+  const isCurrent = reviewProfileGuard(profileId);
+  const read = ++siteClassificationRequestRead;
   const container = document.getElementById('site-classification-requests-container');
   if (!container) return;
   container.innerHTML = '<div class="empty-state">加载网站归类记录中…</div>';
   try {
-    const r = await api(`/profiles/${currentProfileId}/site-classification-requests/v1?status=all`);
-    const requests = Array.isArray(r.requests) ? r.requests : [];
+    const r = await api(`/profiles/${profileId}/site-classification-requests/v1?status=all`);
+    if (!isCurrent() || read !== siteClassificationRequestRead) return;
+    if (!Array.isArray(r.requests)) throw new Error('网站归类记录暂不可用');
+    const requests = r.requests.filter(request => request.profileId === profileId);
     window._siteClassificationRequests = requests;
     container.innerHTML = renderSiteRequestSections(requests);
     renderReviewUsedUnclassifiedSites();
-    updateReviewBadge(currentProfileId);
+    updateReviewBadge(profileId);
   } catch (e) {
-    container.innerHTML = `<div class="empty-state" style="color:var(--danger);">加载失败：${escHtml(e.message)}</div>`;
+    if (!isCurrent() || read !== siteClassificationRequestRead) return;
+    container.innerHTML = `<div class="empty-state" style="color:var(--danger);">加载失败：${escHtml(e.message)}
+      <button class="rules-site-action-btn" onclick="loadSiteClassificationRequests()">重试读取</button></div>`;
   }
 }
+
+async function refreshRestrictedDecisionConfig(profileId, isCurrent, request) {
+  const version = remoteConfigVersion;
+  const snapshot = JSON.stringify(remoteConfig);
+  const result = await api(`/profiles/${profileId}/config`);
+  if (!isCurrent()) return false;
+  if (!result?.data || !Number.isInteger(Number(result.version)) || Number(result.version) < version) {
+    throw new Error('配置回读无法确认');
+  }
+  const rules = result.data.siteClassificationRulesV1;
+  if (!Array.isArray(rules) || !rules.some(rule =>
+    rule?.requestId === request.id && rule.decision === 'reject' &&
+    rule.targetType === request.decisionTargetType &&
+    (rule.normalizedValue || rule.targetValue) === request.decisionNormalizedValue)) {
+    throw new Error('配置回读未确认此申请的受限娱乐规则');
+  }
+  if (Number(result.version) === remoteConfigVersion) return true;
+  if (remoteConfigVersion !== version || savedProfileConfigSnapshot !== snapshot ||
+      JSON.stringify(remoteConfig) !== snapshot || downtimeDraft?.dirty) return false;
+  applyProfileConfigResponse(result);
+  renderRulesPolicyNav();
+  renderRulesSiteDirectory();
+  return true;
+}
+
+const restrictedCorrectionRetries = new Map();
+
+function renderRestrictedCorrectionRetry(request) {
+  const retry = restrictedCorrectionRetries.get(unclassifiedReviewIdentity({ type: 'request', request }));
+  if (!retry || request.status !== 'rejected' || request.decision !== 'reject' ||
+      request.requestedTargetType !== 'host' || request.decisionNormalizedValue !== request.requestedNormalizedValue ||
+      request.decisionTargetType !== retry.decisionTargetType ||
+      request.decisionNormalizedValue !== retry.decisionNormalizedValue) return '';
+  return '<button class="rules-site-action-btn" onclick="retryRestrictedCorrection(this)">重试历史更正</button>';
+}
+
+async function retryRestrictedCorrection(button) {
+  const identity = button.closest('[data-review-identity]')?.dataset.reviewIdentity;
+  const request = window._siteClassificationRequests?.find(item =>
+    unclassifiedReviewIdentity({ type: 'request', request: item }) === identity);
+  if (!request || !button.isConnected || button.disabled || !renderRestrictedCorrectionRetry(request)) return;
+  const isCurrent = reviewProfileGuard(currentProfileId);
+  button.disabled = true;
+  try {
+    await decideSiteClassificationRequestRecord(request, 'reject', {
+      targetType: request.decisionTargetType,
+      targetValue: request.decisionNormalizedValue,
+      exactReview: true,
+    });
+  } catch (error) {
+    if (isCurrent()) toast('历史更正状态未确认：' + (error.message || error), false);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function restrictedDecisionOutcome(summary) {
+  if (summary?.applicable === false) return '历史更正不适用';
+  if (summary?.complete === true) return '本周更正记录已处理，余额以用量核对结果为准';
+  if (summary?.complete === false) return '历史更正待完成';
+  return '历史更正状态未确认';
+}
+
+const siteDecisionsInFlight = new Set();
+
 async function decideSiteClassificationRequestRecord(request, decision, options = {}) {
-  if (!request || !currentProfileId) return;
+  const profileId = currentProfileId;
+  if (!request?.id || !profileId || request.profileId !== profileId) return;
+  const isCurrent = reviewProfileGuard(profileId);
   const targetType = options.targetType || request.requestedTargetType;
   const targetValue = String(options.targetValue || siteRequestDecisionDefault(request) || '').trim();
   if (!targetValue) {
@@ -10911,35 +11027,69 @@ async function decideSiteClassificationRequestRecord(request, decision, options 
     toast(formatProtectedSiteAccessScopeMessage(protectedScope, { label: targetPolicy === 'study' ? '学习网站' : '复合网站' }), false);
     return;
   }
-  await api(`/profiles/${currentProfileId}/site-classification-requests/${encodeURIComponent(request.id)}/decision`, 'POST', {
-    decision,
-    targetType,
-    targetValue,
-  });
-  toast(decision === 'study'
-    ? '已批准为学习网站'
-    : decision === 'composite'
-    ? '已批准为复合网站'
-    : decision === 'other'
-    ? '已批准为其他时间；仅影响后续使用归属，不改变网站访问权限'
-    : decision === 'return'
-    ? (siteRequestRecordKind(request) === 'unclassified_visit' ? '已暂不归类' : '已退回申请')
-    : decision === 'blocked'
-    ? '已归为黑名单'
-    : '已归为受限娱乐');
-  await loadSiteClassificationRequests();
-  await loadUsedUnclassifiedSitesForRules(true);
+  const key = unclassifiedReviewIdentity({ type: 'request', request });
+  if (siteDecisionsInFlight.has(key)) throw new Error('此记录正在保存，请稍候。');
+  siteDecisionsInFlight.add(key);
+  try {
+    const receipt = await api(`/profiles/${profileId}/site-classification-requests/${encodeURIComponent(request.id)}/decision`, 'POST', {
+      decision,
+      targetType,
+      targetValue,
+    });
+    if (!isCurrent()) return;
+    if (decision === 'reject') {
+      const confirmed = receipt?.request;
+      if (receipt?.success !== true || confirmed?.id !== request.id || confirmed.profileId !== profileId ||
+          confirmed.status !== 'rejected' || confirmed.decision !== 'reject' ||
+          confirmed.requestedTargetType !== request.requestedTargetType ||
+          confirmed.requestedNormalizedValue !== request.requestedNormalizedValue ||
+          confirmed.decisionTargetType !== targetType || !confirmed.decisionNormalizedValue ||
+          (options.exactReview && confirmed.decisionNormalizedValue !== targetValue)) {
+        throw new Error('受限娱乐保存回执无法确认');
+      }
+      const summary = Array.isArray(receipt.accountingReattributions)
+        ? receipt.accountingReattributions.find(item => item.requestId === request.id) : null;
+      if (summary?.applicable === false || summary?.complete === true) restrictedCorrectionRetries.delete(key);
+      else restrictedCorrectionRetries.set(key, confirmed);
+      let outcome = confirmed.decisionNormalizedValue + ' 已归为受限娱乐。';
+      let configNote = '';
+      try {
+        if (!await refreshRestrictedDecisionConfig(profileId, isCurrent, confirmed)) {
+          configNote = '配置页面尚未刷新，请保留草稿并核对最新配置。';
+        }
+      } catch (error) {
+        outcome = confirmed.decisionNormalizedValue + ' 的归类请求已受理。';
+        configNote = '尚未从配置回读确认此申请的受限娱乐规则。';
+      }
+      if (!isCurrent()) return;
+      toast(outcome + restrictedDecisionOutcome(summary) + '。' + configNote, !configNote);
+    } else toast(decision === 'study'
+      ? '已批准为学习网站'
+      : decision === 'composite'
+      ? '已批准为复合网站'
+      : decision === 'other'
+      ? '已批准为其他时间；仅影响后续使用归属，不改变网站访问权限'
+      : decision === 'return'
+      ? (siteRequestRecordKind(request) === 'unclassified_visit' ? '已暂不归类' : '已退回申请')
+      : '已归为黑名单');
+    await Promise.all([loadSiteClassificationRequests(), loadUsedUnclassifiedSitesForRules(true)]);
+  } finally {
+    siteDecisionsInFlight.delete(key);
+  }
 }
 
-async function decideSiteClassificationRequest(idx, decision) {
-  const request = window._siteClassificationRequests?.[idx];
-  if (!request) return;
-  const targetType = document.getElementById(`site-request-type-${idx}`)?.value || request.requestedTargetType;
-  const targetValue = document.getElementById(`site-request-target-${idx}`)?.value?.trim() || siteRequestDecisionDefault(request);
+async function decideSiteClassificationRequest(button, decision) {
+  const row = button.closest('.site-request-row');
+  const request = window._siteClassificationRequests?.find(item =>
+    unclassifiedReviewIdentity({ type: 'request', request: item }) === row?.dataset.reviewIdentity);
+  if (!request || request.status !== 'pending' || !button.isConnected) return;
+  const isCurrent = reviewProfileGuard(currentProfileId);
+  const targetType = row.querySelector('select')?.value || request.requestedTargetType;
+  const targetValue = row.querySelector('input')?.value?.trim() || siteRequestDecisionDefault(request);
   try {
     await decideSiteClassificationRequestRecord(request, decision, { targetType, targetValue });
   } catch (e) {
-    toast('操作失败：' + e.message, false);
+    if (isCurrent()) toast('操作结果未确认：' + e.message + ' 可刷新记录核对后重试。', false);
   }
 }
 function fmtSecs(s) {
