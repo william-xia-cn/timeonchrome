@@ -1,6 +1,6 @@
 import { Env } from '../db/middleware';
 
-const AUTO_RESTRICTED_REASON = 'unclassified_to_restricted_current_week';
+export const AUTO_RESTRICTED_REASON = 'unclassified_to_restricted_current_week';
 const AUTO_CORRECTION_BATCH_SIZE = 99;
 const AUTO_CORRECTION_MAX_BATCHES = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -67,7 +67,7 @@ export function isEligibleRestrictedReattributionSegment(
   const ruleIds = new Set([requestId, clientRequestId].filter((value): value is string => !!value));
   return !!row && row.channel === 'active' && ruleIds.has(row.target_rule_id) &&
     row.date >= weekStart && row.date <= weekEnd && isPendingClassification(row.target_classification_at_time) &&
-    Number(row.duration_seconds || 0) >= 0;
+    Number(row.duration_seconds) > 0;
 }
 
 async function requestReattributionContext(env: Env, profileId: string, requestId: string) {
@@ -94,7 +94,7 @@ async function nextCorrectionGroup(
       WHERE s.profile_id = ? AND s.target_rule_id IN (?, ?)
         AND s.date >= ? AND s.date <= ? AND s.channel = 'active'
         AND s.target_classification_at_time IN ('pending_composite', 'unclassified')
-        AND c.segment_id IS NULL
+        AND s.duration_seconds > 0 AND c.segment_id IS NULL
       ORDER BY s.date ASC, s.device_id ASC, s.domain ASC, s.start_ms ASC, s.id ASC
       LIMIT 1`
   ).bind(profileId, requestId, clientRequestId || requestId, weekStart, weekEnd).first<any>();
@@ -119,7 +119,7 @@ async function correctionGroupSegments(
         AND s.date >= ? AND s.date <= ? AND s.channel = 'active'
         AND s.target_classification_at_time IN ('pending_composite', 'unclassified')
         AND s.device_id = ? AND s.date = ? AND s.domain = ?
-        AND c.segment_id IS NULL
+        AND s.duration_seconds > 0 AND c.segment_id IS NULL
       ORDER BY s.start_ms ASC, s.id ASC
       LIMIT ${AUTO_CORRECTION_BATCH_SIZE}`
   ).bind(profileId, requestId, clientRequestId || requestId, weekStart, weekEnd, group.device_id, group.date, group.domain).all<any>();

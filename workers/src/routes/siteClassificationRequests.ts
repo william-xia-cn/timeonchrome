@@ -13,7 +13,7 @@ import {
 } from '../../../extension/core/site-classification.js';
 import { deviceUnboundResponse, verifyDeviceToken } from './deviceIdentity';
 import { applySystemAccessDefaultsToProfileConfig, getSystemAccessConfig } from '../config/system-access-config';
-import { processRestrictedReattributions } from '../services/usageAccountingCorrections';
+import { applyRestrictedReattributionForRequest, processRestrictedReattributions } from '../services/usageAccountingCorrections';
 
 
 export function normalizeSiteClassificationDecisionForWorker(value: unknown): string | null {
@@ -623,6 +623,16 @@ export type DecideSiteClassificationRequestInput = {
   targetValue?: string | null;
 };
 
+// 审核已提交，单条更正失败不能伪装成归类失败。重试仍按初次决定的自然周补齐。
+async function restrictedReceipt(env: Env, profileId: string, requestId: string) {
+  try {
+    return [await applyRestrictedReattributionForRequest(env, profileId, requestId)];
+  } catch {
+    return [{requestId, applicable: true, complete: false, weekStart: null, weekEnd: null,
+      segmentCount: 0, durationSeconds: 0, batchCount: 0}];
+  }
+}
+
 export async function decideSiteClassificationRequest(
   env: Env,
   input: DecideSiteClassificationRequestInput,
@@ -638,6 +648,23 @@ export async function decideSiteClassificationRequest(
     return { ok: false, status: 400, code: 'CLASSIFICATION_REQUIRED', error: '请选择分类；不处理可保留待归类状态。' };
   }
   if (existing.status !== 'pending' && decision !== 'other') {
+    // 只接受与当前有效规则完全一致的原决定重放。不得用旧申请恢复已被家长移除的归类。
+    if (decision === 'reject' && existing.status === 'rejected' && existing.decision === decision &&
+        input.targetType === existing.decision_target_type && input.targetValue === existing.decision_normalized_value &&
+        input.targetType === 'host' && input.targetValue === existing.requested_normalized_value &&
+        existing.requested_target_type === 'host' && existing.decided_at) {
+      const profile = await env.DB.prepare('SELECT config FROM profiles WHERE id = ?')
+        .bind(input.profileId).first<{config:string}>();
+      const config = JSON.parse(profile?.config || '{}');
+      const active = Array.isArray(config.siteClassificationRulesV1) && config.siteClassificationRulesV1.some(
+        (rule: any) => rule?.requestId === input.requestId && rule.decision === decision &&
+          rule.targetType === 'host' && rule.normalizedValue === input.targetValue);
+      if (active && Array.isArray(config.customRestrictedEntertainmentList) &&
+          config.customRestrictedEntertainmentList.includes(input.targetValue)) {
+        return {ok:true, success:true, request:rowToResponse(existing),
+          accountingReattributions:await restrictedReceipt(env,input.profileId,input.requestId)};
+      }
+    }
     return { ok: false, status: 409, error: 'Request is no longer pending', code: 'REQUEST_NOT_PENDING', request: rowToResponse(existing) };
   }
 
@@ -698,7 +725,7 @@ export async function decideSiteClassificationRequest(
 
 
   const accountingReattributions = decision === 'reject'
-    ? await processRestrictedReattributions(env, { profileId: input.profileId, requestIds: [input.requestId] })
+    ? await restrictedReceipt(env, input.profileId, input.requestId)
     : [];
   const updated = await env.DB.prepare(
     `SELECT * FROM site_classification_requests_v1 WHERE id = ? AND profile_id = ?`

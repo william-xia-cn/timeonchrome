@@ -49,7 +49,7 @@ function page(config = base(), defaults = {}) {
   const calls = [], toasts = [];
   let stored = clone(config), version = 8;
   const context = vm.createContext({ URL, console, currentProfileId: 'isolated-child', remoteConfig: clone(config),
-    savedSiteAccessConfig: null,
+    savedSiteAccessConfig: null, profileSelectionGeneration: 1,
     confirm:()=>false,pendingSiteResets:new WeakMap(),protectedSystemSiteClassification:()=>null,
     remoteConfigVersion: version, siteAccessDefaults: clone(defaults), window: {},
     rulesSitePolicyState: { usedUnclassified: [] }, systemAccessCanWrite: false,

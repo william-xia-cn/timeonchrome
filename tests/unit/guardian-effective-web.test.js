@@ -12,7 +12,7 @@ INSERT INTO devices VALUES('a','p','bound',1,2000000000000);
 CREATE TABLE device_account_capabilities_v2(profile_id,device_id,capability_version);
 INSERT INTO device_account_capabilities_v2 VALUES('p','a',2);
 CREATE TABLE device_account_heads_v2(profile_id,device_id,date,manifest_id,PRIMARY KEY(profile_id,device_id,date));
-CREATE TABLE device_account_manifests_v2(id PRIMARY KEY,profile_id,device_id,date,revision,generated_at,row_count,chunk_count,raw_fact_count,raw_fact_hash,stats_hash,complete,loss_count,status,committed_at);
+CREATE TABLE device_account_manifests_v2(id PRIMARY KEY,profile_id,device_id,date,revision,generated_at,row_count,chunk_count,raw_fact_count,raw_fact_hash,stats_hash,complete,loss_count,status,committed_at,manifest_hash);
 CREATE TABLE device_account_chunks_v2(manifest_id,chunk_index,row_count,chunk_hash,payload_json);
 CREATE TABLE profile_account_week_heads_v2(profile_id,week_start,generation_id,generation);
 CREATE TABLE profile_account_week_generations_v2(id PRIMARY KEY,profile_id,week_start,week_end,generation,as_of,day_version_vector_json,device_version_vector_json,profile_total_json,total_hash,complete,incomplete_devices_json,created_at);
@@ -53,7 +53,7 @@ function load(name){
     if(dep.startsWith('@timeonchrome/'))return require(path.resolve(dist,dep.split('/').at(-1)+'.js'));
     const full=path.resolve(path.dirname(filename),dep);
     if(dep.endsWith('downtime-config.js')||dep.endsWith('composite-page-evidence/v1.js')){const m={exports:{}};new Function('exports',ts.transpileModule(fs.readFileSync(full,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(m.exports);return m.exports;}
-    if(dep.endsWith('.js')||dep.endsWith('.json'))return require(full);
+    if(dep.endsWith('.js')||dep.endsWith('.json')||dep.endsWith('.mjs'))return require(full);
     const key=path.relative(path.resolve(root,'workers/src'),full).replaceAll('\\','/');
     if(['services/siteClassificationEmail','routes/systemAccessConfig','services/appRuntimeIdentityBridge','services/nativeAppIdentityBridge','services/sharedWebSourceBinding'].includes(key))return {};
     return load(key);
@@ -79,7 +79,7 @@ async function publish(date){
   const n=++gen,id='m'+n,end=time(date,'23:30:00');
   const data=await readRawSegments(env,'p','a',date,end);
   const audit=await buildAuditDeviceAccountFromSegments(date,data);
-  raw.prepare("INSERT INTO device_account_manifests_v2 VALUES (?,'p','a',?,?,?,?,1,?,?,?,1,0,'committed',?)")
+  raw.prepare("INSERT INTO device_account_manifests_v2 VALUES (?,'p','a',?,?,?,?,1,?,?,?,1,0,'committed',?,NULL)")
     .run(id,date,n,end,audit.rows.length,data.length,audit.rawFactHash,audit.statsHash,end);
   raw.prepare('INSERT INTO device_account_chunks_v2 VALUES (?,0,?,?,?)').run(id,audit.rows.length,audit.statsHash,JSON.stringify(audit.rows));
   raw.prepare("INSERT OR REPLACE INTO device_account_heads_v2 VALUES ('p','a',?,?)").run(date,id);
@@ -246,9 +246,137 @@ async function checkV3(){
   assert.equal((await read('device',link+'&anchorAtMs='+first.anchorAtMs+'&offset=100')).status,409);
   console.log('PASS Guardian V3 同版历史：跨小时 60 秒、未变 100 段、原始路径隔离、分页、鉴权、缺头、重绑、错版及迟到拒收');
 }
+async function checkRestrictedRetry(){
+  raw.exec(`ALTER TABLE site_classification_requests_v1 ADD COLUMN requested_target_type TEXT;
+    INSERT INTO site_classification_requests_v1(id,profile_id,client_request_id,status,requested_normalized_value,requested_target_type)
+      VALUES('req','p','client','pending','candidate.test','host');
+    CREATE TRIGGER fail_first_batch BEFORE INSERT ON usage_segment_corrections_v1
+      BEGIN SELECT RAISE(ABORT,'fixture interruption'); END;`);
+  segment('positive',week,'candidate.test','pending_composite','composite','client');
+  raw.exec("UPDATE usage_segments_v1 SET duration_seconds=120,end_ms=start_ms+120000,created_at=start_ms+120000 WHERE id='positive'");
+  segment('zero',week,'candidate.test','pending_composite','composite','client','active',time(week,'11:05:00'));
+  raw.exec("UPDATE usage_segments_v1 SET duration_seconds=0,end_ms=start_ms+400 WHERE id='zero'");
+  await publish(week);
+  const {siteClassificationRequestsRouter}=load('routes/siteClassificationRequests');
+  const post=async(targetValue='candidate.test',decision='reject',profile='p')=>{
+    const response=await siteClassificationRequestsRouter.handle(new Request(
+      'https://fixture/profiles/'+profile+'/site-classification-requests/req/decision',
+      {method:'POST',body:JSON.stringify({decision,targetValue,targetType:'host'})}),env);
+    return {status:response.status,body:await response.json()};
+  };
+  const saved=()=>raw.prepare('SELECT version,config FROM profiles').get();
+  const first=await post();
+  assert.equal(first.status,200);
+  assert.equal(first.body.request.status,'rejected');
+  assert.equal(first.body.accountingReattributions[0].complete,false);
+  const snapshot=saved();
+  assert.equal(snapshot.version,2);
+  assert.deepEqual(JSON.parse(snapshot.config).customRestrictedEntertainmentList,['candidate.test']);
+  raw.exec('DROP TRIGGER fail_first_batch');
+  assert.equal((await post('another.test')).status,409);
+  assert.equal((await post('candidate.test','study')).status,409);
+  assert.equal((await post('candidate.test','reject','wrong')).status,404);
+  assert.equal(raw.prepare('SELECT COUNT(*) n FROM usage_segment_corrections_v1').get().n,0);
+  for(const n of [1,0]){
+    const retry=await post();
+    assert.equal(retry.status,200);
+    const [summary]=retry.body.accountingReattributions;
+    assert.deepEqual([summary.complete,summary.segmentCount,summary.durationSeconds],[true,n,n*120]);
+    assert.deepEqual(saved(),snapshot);
+  }
+  const result=await project(week,week);
+  assert.equal(result.corrections.length,1);
+  assert.equal(result.days[0].buckets.rest,120);
+  // 两分钟复合原已借用一分钟。归为受限娱乐后，只再减少一分钟日、周余额。
+  const {normalizeUsageEvidence,budgetOverview}=require('../../workers/src/services/usagePlanEvidence.mjs');
+  const {adaptPublishedWebPlanFacts}=load('services/usagePlanEvidenceAdapters');
+  const scope={accountId:'parent',profileId:'p',weekStart:week,through:week,now:Date.now(),effectiveRevision:'fixture'};
+  const plan={weekStart:week,weekRest:10,days:[{date:week,budgets:{composite:{standard:1},rest:{standard:5}}}]};
+  const account=manifests.get(week);
+  const facts=await readRawSegments(env,'p','a',week,account.generatedAt);
+  async function balances(corrections){
+    const manifest=await adaptPublishedWebPlanFacts({...scope,date:week},{
+      account,head:account,raw:facts,corrections,effectiveRevision:scope.effectiveRevision,coverageVerified:true
+    });
+    assert.ok(manifest);
+    const days=[{date:week,coverageComplete:true,manifests:[manifest],expected:[manifest],emptyKinds:['application']}];
+    const evidence=await normalizeUsageEvidence({...scope,days},scope,scope.now,true);
+    const overview=budgetOverview(plan,evidence,week);
+    assert.equal(overview.status,'confirmed');
+    const day=overview.days[week];
+    return [day.borrowedSeconds,day.dailyRemainingSeconds,overview.weekRemainingSeconds];
+  }
+  assert.deepEqual(await balances([]),[60,240,540]);
+  assert.deepEqual(await balances(result.corrections),[0,180,480]);
+  raw.exec("UPDATE profiles SET config='{}',version=version+1");
+  assert.equal((await post()).status,409);
+  assert.equal(saved().config,'{}');
+  console.log('PASS Guardian 归类成功后更正中断、同对象重试、错档错站与旧规则拒绝');
+}
+async function checkZeroCorrections(){
+  const corrections=load('services/usageAccountingCorrections');
+  const apply=()=>corrections.applyRestrictedReattributionForRequest(env,'p','request-zero');
+  raw.prepare(`INSERT INTO site_classification_requests_v1(id,profile_id,client_request_id,decision,decided_at)
+    VALUES('request-zero','p','client-zero','reject',?)`).run(time(week));
+  const zeroStart=time(week,'09:00:00');
+  for(let i=0;i<100;i++){
+    segment('zero'+i,week,'candidate.test','pending_composite','composite','client-zero','active',zeroStart+i*1000);
+  }
+  segment('zero-group',week,'ahead.test','pending_composite','composite','client-zero','active',zeroStart);
+  raw.exec("UPDATE usage_segments_v1 SET duration_seconds=0,end_ms=start_ms+300 WHERE id LIKE 'zero%'");
+  segment('charged',week,'candidate.test','pending_composite','composite','client-zero');
+  segment('borrowed',week,'candidate.test','pending_composite','rest','client-zero','active',time(week,'12:30:00'));
+  await publish(week);
+  const facts=JSON.stringify(raw.prepare('SELECT * FROM usage_segments_v1 ORDER BY id').all());
+  const first=await apply(),again=await apply();
+  assert.deepEqual([first.complete,first.segmentCount,first.durationSeconds,first.batchCount],[true,2,120,1]);
+  assert.deepEqual([again.complete,again.segmentCount,again.durationSeconds,again.batchCount],[true,0,0,0]);
+  const before=await project(week,week);
+  assert.deepEqual(before.days[0].buckets,{study:0,composite:0,rest:120,other:0});
+  assert.equal(before.corrections.length,2);
+  const effectiveResult=({days,corrections})=>({days,corrections});
+  raw.exec(`INSERT INTO usage_segment_corrections_v1
+    SELECT 'historical-zero',c.batch_id,s.id,s.profile_id,s.device_id,s.date,s.domain,s.start_ms,s.end_ms,s.duration_seconds,
+      s.channel,s.mode,s.target_classification_at_time,s.quota_bucket_at_time,'rest','restricted','rest',
+      c.reason_code,c.approved_by_account_id,c.created_at
+    FROM usage_segments_v1 s, usage_segment_corrections_v1 c WHERE s.id='zero0' AND c.segment_id='charged'`);
+  assert.deepEqual(effectiveResult(await project(week,week)),effectiveResult(before));
+  for(const [column,bad,original] of [
+    ['segment_id','missing','zero0'],
+    ['end_ms',zeroStart+301,zeroStart+300],
+    ['duration_seconds',1,0],
+    ['original_quota_bucket','rest','composite'],
+    ['effective_mode','study','rest'],
+    ['effective_target_classification','other','restricted'],
+    ['effective_quota_bucket','study','rest'],
+    ['reason_code','manual',corrections.AUTO_RESTRICTED_REASON],
+  ]){
+    const update=raw.prepare(`UPDATE usage_segment_corrections_v1 SET ${column}=? WHERE id='historical-zero'`);
+    update.run(bad);
+    const conflicted=await project(week,week);
+    assert.deepEqual(conflicted.days[0].reasonCodes,['WEB_SOURCE_CONFLICT'],column);
+    assert.equal(conflicted.corrections.length,0);
+    update.run(original);
+  }
+  raw.exec("UPDATE usage_segments_v1 SET end_ms=end_ms+1 WHERE id='zero0'");
+  const mismatched=await project(week,week);
+  assert.deepEqual(mismatched.days[0].reasonCodes,['WEB_BASE_INCOMPLETE']);
+  raw.exec("UPDATE usage_segments_v1 SET end_ms=end_ms-1 WHERE id='zero0'");
+  assert.equal(JSON.stringify(raw.prepare('SELECT * FROM usage_segments_v1 ORDER BY id').all()),facts);
+  assert.deepEqual(effectiveResult(await project(week,week)),effectiveResult(before));
+  console.log('PASS Guardian 自动更正跳过零秒，核销匹配的旧零秒，拒绝冲突和底账摘要失配，重试不多扣借用');
+}
 (async()=>{
+  if(process.argv.includes('--restricted-retry'))return checkRestrictedRetry();
+  if(process.argv.includes('--zero-only'))return checkZeroCorrections();
   if(process.argv.includes('--extension-only'))return checkExtension();
   if(process.argv.includes('--gate-only'))return checkGate();
+  // 各场景均有独立内存库及真实事务，默认运行时也要覆盖归类更正。
+  if(process.argv.length===2){
+    for(const flag of ['--restricted-retry','--zero-only']){
+      require('node:child_process').execFileSync(process.execPath,[__filename,flag],{stdio:'inherit'});
+    }
+  }
   env.EFFECTIVE_USAGE_SCOPE=JSON.stringify(versions);
   env.RUNTIME_COMPUTER_USAGE={fetch:async()=>Response.json({ok:true,count:0,week,historyReady:true})};
   await ready();
