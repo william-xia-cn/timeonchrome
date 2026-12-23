@@ -31,6 +31,15 @@ body { width:100%; font-size:13px; color:#153e39; background:#fff; }
   padding:10px 14px;
   background:var(--rest-header);
 }
+.header-icon {
+  background:var(--rest-ink);
+  isolation:isolate;
+}
+.header-icon img {
+  /* Turn the original teal into black so screen blending reveals the state color. */
+  filter:grayscale(1) brightness(.75) contrast(8);
+  mix-blend-mode:screen;
+}
 #popup-rest-status {
   display:grid;
   justify-items:end;

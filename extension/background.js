@@ -1,9 +1,10 @@
 // background-new.js — 完整 wiring 入口
 
 import { initSignal } from './core/signal.js';
-import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution, readTimePlanScope, readPopupPlanSnapshot, setUsagePlanSelectionListener } from './product/usage-plan-runtime.js';
+import { flushUsagePlanNativeRefresh, refreshUsagePlanExecution, readTimePlanScope, readPopupPlanSnapshot, readPendingDisplayContext, setUsagePlanSelectionListener } from './product/usage-plan-runtime.js';
+import { LEDGER_BINDING_KEY, sameLedgerBinding } from './infra/ledger-binding.js';
 import { handleTimePlanMessage } from './product/time-plan-client.js';
-import { badgeReading, paintRestBadge } from './product/time-badge.js';
+import { badgeReading, paintRestBadge, paintPendingBadge } from './product/time-badge.js';
 import { initCompositePageObserver } from './infra/composite-page-observer.js';
 import { initSharedReminderContentBridge } from './product/shared-reminder-content-bridge.js';
 import { initSharedAccessPolicyV2Reader } from './infra/shared-access-policy-reader.js';
@@ -98,7 +99,9 @@ initApplicationIdentityBinding({ identityAllowed: isMonitoringEnabled, onIdentit
 } });
 initForcedUseContributionObserver();
 
-let badgeUpdateQueue = Promise.resolve();
+let badgeUpdateRunning = false;
+let badgeUpdateRequested = false;
+let badgeRefresh = null;
 let lastActiveTabId = null;
 const lastWindowStateById = new Map();
 const tabSpecialSiteContexts = new Map();
@@ -1057,19 +1060,42 @@ async function readRestDisplay() {
     chrome.storage.local.get([CONFIG_KEY, SESSION_KEY, SITE_CLASSIFICATION_REQUESTS_KEY]),
   ]);
   const snapshot = scope && await readPopupPlanSnapshot(scope);
-  if (!snapshot || !isMonitoringEnabled()) return {status:unknownRest};
-  const selection = snapshot.selection;
-  return {status:restStatus(selection, data[CONFIG_KEY], data[SESSION_KEY]), selection, data};
+  if (!isMonitoringEnabled()) return {status:unknownRest};
+  if (snapshot) {
+    const selection = snapshot.selection;
+    return {status:restStatus(selection, data[CONFIG_KEY], data[SESSION_KEY]), selection, data};
+  }
+  if (!scope || !data[CONFIG_KEY] || data[CONFIG_KEY].enabled === false ||
+      data[SESSION_KEY]?.currentMode === 'paused') return {status:unknownRest};
+  const pending = await readPendingDisplayContext(scope);
+  if (!pending || !isMonitoringEnabled()) return {status:unknownRest};
+  const status = pending.exhausted
+    ? {state:'exhausted', label:'休息预算已用完', detail:pending.detail}
+    : {...unknownRest, detail:pending.detail};
+  return { status, pending, scope, data };
 }
 
-async function readTabBadge(tab, {selection, data}) {
-  if (!selection || !data?.[CONFIG_KEY] || !/^https?:/.test(tab?.url || '')) return null;
+async function readTabBadge(tab, {selection, pending, scope, data}) {
+  if ((!selection && !pending) || !data?.[CONFIG_KEY] || !/^https?:/.test(tab?.url || '')) return null;
   const config = normalizeRuntimeSiteAccessConfig({...DEFAULT_CONFIG, ...data[CONFIG_KEY]}, {fallbackConfig:DEFAULT_CONFIG}).config;
   const records = Array.isArray(data[SITE_CLASSIFICATION_REQUESTS_KEY]) ? data[SITE_CLASSIFICATION_REQUESTS_KEY] : [];
   const {classification} = resolveSiteAccessClassification(config,records,{url:tab.url,
     specialSiteTargets:getTabSpecialSiteTargets(tab.id,tab.url)});
   const kind = !classification || classification === 'unclassified' ? 'composite' : popupClassificationCategory(classification);
   let stats;
+  if (pending && (kind === 'study' || kind === 'composite')) {
+    const {daily_usage_stats_v1:daily, [LEDGER_BINDING_KEY]:book} =
+      await chrome.storage.local.get(['daily_usage_stats_v1', LEDGER_BINDING_KEY]);
+    const today = daily?.[pending.date];
+    const entries = today?.targets ?? today?.domains;
+    if (pending.date === getDateKey() && sameLedgerBinding(book, {
+      apiBase: scope.apiBase, profileId: scope.childId, deviceId: scope.bindingId,
+    }) && entries && typeof entries === 'object' && !Array.isArray(entries) && Object.keys(entries).length) {
+      stats = buildPopupSettledModeStatsFromDay(today);
+    }
+    return badgeReading(kind, stats, null, pending);
+  }
+  if (pending) return badgeReading(kind, null, null, pending);
   if (kind && kind !== 'rest') {
     const {daily_usage_stats_v1:daily} = await chrome.storage.local.get('daily_usage_stats_v1');
     const today = daily?.[selection.date];
@@ -1085,23 +1111,75 @@ async function readTabBadge(tab, {selection, data}) {
   return badgeReading(kind,stats,selection);
 }
 
-async function updateCurrentTabBadge() {
+async function updateCurrentTabBadge(signal) {
   if (!chrome.action?.setBadgeText) return;
   const [display, active] = await Promise.all([
     readRestDisplay().catch(() => ({status:unknownRest})),
     getCurrentActiveDomain().catch(() => null),
   ]);
-  const reading = await readTabBadge(active?.tab, display).catch(() => null);
-  await paintRestBadge(reading, display.status);
+  if (signal?.aborted) return;
+  const tab = active?.tab;
+  if (!tab?.url || (tab.pendingUrl && tab.pendingUrl !== tab.url)) {
+    return paintRestBadge(null, unknownRest, null, signal);
+  }
+  let reading;
+  try {
+    reading = await readTabBadge(tab, display);
+  } catch {
+    if (!signal?.aborted) await paintRestBadge(null, unknownRest, null, signal);
+    return;
+  }
+  if (signal?.aborted) return;
+  const stillPending = display.pending && (async () => {
+    try {
+      const current = await readPendingDisplayContext(display.scope);
+      const data = await chrome.storage.local.get([CONFIG_KEY, SESSION_KEY]);
+      return isMonitoringEnabled() && data[CONFIG_KEY] && data[CONFIG_KEY].enabled !== false &&
+        data[SESSION_KEY]?.currentMode !== 'paused' && current?.date === display.pending.date &&
+        (!reading || reading.rest || current.date === getDateKey()) &&
+        current.exhausted === display.pending.exhausted && current.detail === display.pending.detail;
+    } catch {
+      return false;
+    }
+  });
+  await paintRestBadge(reading, display.status, stillPending, signal);
 }
 
-function scheduleCurrentTabBadgeUpdate() {
-  badgeUpdateQueue = badgeUpdateQueue
-    .then(updateCurrentTabBadge, updateCurrentTabBadge)
-    .catch(() => {});
+function invalidateTabBadge() {
+  badgeRefresh?.abort();
+  void scheduleCurrentTabBadgeUpdate();
 }
 
-setUsagePlanSelectionListener(scheduleCurrentTabBadgeUpdate);
+async function scheduleCurrentTabBadgeUpdate() {
+  badgeUpdateRequested = true;
+  if (badgeUpdateRunning) return;
+  badgeUpdateRunning = true;
+  try {
+    while (badgeUpdateRequested) {
+      badgeUpdateRequested = false;
+      // Only the display has a deadline. Never interrupt accounting or plan adoption.
+      const controller = new AbortController();
+      badgeRefresh = controller;
+      const cancelled = new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once:true }));
+      const fallback = () => {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        void paintPendingBadge().catch(() => {});
+      };
+      const timer = setTimeout(fallback, 2500);
+      try {
+        await Promise.race([cancelled, updateCurrentTabBadge(controller.signal).catch(fallback)]);
+      } finally {
+        clearTimeout(timer);
+        badgeRefresh = null;
+      }
+    }
+  } finally {
+    badgeUpdateRunning = false;
+  }
+}
+
+setUsagePlanSelectionListener(invalidateTabBadge);
 const badgeTimer = setInterval(scheduleCurrentTabBadgeUpdate, 1000);
 badgeTimer?.unref?.();
 
@@ -1205,6 +1283,7 @@ chrome.webNavigation.onHistoryStateUpdated?.addListener?.(async (details) => {
 
 
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
+  invalidateTabBadge();
   const previousTabId = Number.isInteger(lastActiveTabId) ? lastActiveTabId : null;
   lastActiveTabId = activeInfo.tabId;
   await handleMediaTabActivated(previousTabId, activeInfo.tabId).catch(() => {});
@@ -1213,6 +1292,7 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
 });
 
 chrome.tabs.onReplaced?.addListener?.(async (addedTabId, removedTabId) => {
+  invalidateTabBadge();
   clearModeNoticeTabState(removedTabId, 'tab_replaced');
   clearModeNoticeTabState(addedTabId, 'tab_replaced');
   await handleMediaTabReplaced(addedTabId, removedTabId).catch(() => {});
@@ -1236,6 +1316,9 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (tab?.active && (changeInfo.url || changeInfo.status === 'loading' || changeInfo.status === 'complete')) {
+    invalidateTabBadge();
+  }
   if (Object.prototype.hasOwnProperty.call(changeInfo, 'url') || changeInfo.status === 'loading') {
     await closeMediaForTabLifecycle(tabId, 'navigation').catch(() => {});
   }
@@ -1255,6 +1338,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.windows.onFocusChanged.addListener(async (windowId) => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) invalidateTabBadge();
   await handleMediaWindowFocusChanged(windowId).catch(() => {});
   if (windowId === chrome.windows.WINDOW_ID_NONE) {
     return;

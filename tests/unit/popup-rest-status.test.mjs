@@ -65,6 +65,9 @@ test('popup starts unknown with status markup independent of the existing summar
 
 test('Popup 四态配色分别独立，顶部与当前例程使用同一色系', async () => {
   const css = await readFile(new URL('../../extension/popup/time-summary.css', import.meta.url), 'utf8');
+  assert.match(css, /\.header-icon\s*\{[^}]*background:\s*var\(--rest-ink\)/);
+  const html = await readFile(new URL('../../extension/popup/popup.html', import.meta.url), 'utf8');
+  assert.match(html, /class="header-icon"><img src="\.\.\/icons\/app-icon\.png" alt="TimeOnChrome">/);
   for (const [selector, header, slot, ink] of [
     ['html[data-rest-state="closed"]','dce6fc','ebf1fd','173878'],
     ['html[data-rest-state="open"]','dbf5f0','e8f9f5','09584c'],
