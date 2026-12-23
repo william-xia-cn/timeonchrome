@@ -137,6 +137,10 @@ try {
   running.setUsagePlanSelectionListener(() => { changes++; });
   assert.equal(await running.refreshUsagePlanExecution(), 'adopted');
   assert.equal(changes, 1);
+  const displayScope = await running.readTimePlanScope();
+  const pendingLimit = { date, exhausted: true, detail: '今日已核实消费达到限额，正在同步' };
+  const pendingUnknown = { date, exhausted: false, detail: '正在同步休息预算' };
+  assert.equal(await running.readPendingDisplayContext(displayScope), null);
   const selected = await running.selectUsagePlanExecution(now);
   assert.equal(selected.balance, null);
   assert.equal(selected.proof.digest, proof.digest);
@@ -148,7 +152,19 @@ try {
   assert.equal(await restarted.refreshUsagePlanExecution(), 'offline_cache');
   assert.deepEqual(lastCursor, plan);
   assert.equal((await restarted.selectUsagePlanExecution(now)).proof.digest, proof.digest);
+  assert.deepEqual(await restarted.readPendingDisplayContext(displayScope), pendingLimit);
+  assert.equal(await restarted.readPopupPlanSnapshot(displayScope), null);
+  assert.equal(await restarted.readBrowserUsagePlanStatusDiagnostic(), null);
+  assert.equal(await restarted.readPendingDisplayContext({ ...displayScope, identity: 'other' }), null);
+  for (const [key, value] of Object.entries({ cloud_device_token: 'other', cloud_profile_id: 'other',
+    cloud_device_id: 'other', cloud_monitoring_enabled: 0, cloud_profile_config_version: 5 })) {
+    const original = storage[key];
+    storage[key] = value;
+    assert.equal(await restarted.readPendingDisplayContext(displayScope), null, key);
+    storage[key] = original;
+  }
   Date.now = () => now + 86400000;
+  assert.equal(await restarted.readPendingDisplayContext(displayScope), null);
   assert.equal((await restarted.selectUsagePlanExecution(now)).proof, null);
   assert.equal((await restarted.selectUsagePlanExecution(Date.now())).proof, null);
   Date.now = () => now;
@@ -156,6 +172,17 @@ try {
   reply = { ok: true, value: { plan, proof: lower } };
   assert.equal(await running.refreshUsagePlanExecution(), 'adopted');
   assert.equal(changes, 2);
+  reply = { ok: false, errorCode: 'PLAN_EVIDENCE_UNAVAILABLE', httpStatus: 503 };
+  await running.refreshUsagePlanExecution();
+  assert.deepEqual(await running.readPendingDisplayContext(displayScope), pendingUnknown);
+  assert.equal(await running.readPopupPlanSnapshot(displayScope), null);
+  assert.equal(changes, 3);
+  assert.deepEqual(usagePlanFacts(await running.selectUsagePlanExecution(now), 'rest').reasons, []);
+  reply = { ok: true, value: { plan, proof: lower } };
+  assert.equal(await running.refreshUsagePlanExecution(), 'unchanged');
+  assert.equal(await running.readPendingDisplayContext(displayScope), null);
+  assert.ok(await running.readPopupPlanSnapshot(displayScope));
+  assert.equal(changes, 4);
   assert.deepEqual(usagePlanFacts(await running.selectUsagePlanExecution(now), 'rest').reasons, []);
   reply = { ok: true, value: { plan, proof: { ...proof, dayRestFloorSeconds: 9000 } } };
   await running.refreshUsagePlanExecution();
@@ -169,9 +196,14 @@ try {
     await running.refreshUsagePlanExecution();
     assert.equal((await running.selectUsagePlanExecution(now)).proof.digest, proof.digest);
     assert.equal(await running.readBrowserUsagePlanStatusDiagnostic(), null);
+    assert.deepEqual(await running.readPendingDisplayContext(displayScope), pendingLimit);
   }
   reply = { ok: false, errorCode: 'PLAN_NOT_READY', httpStatus: 503 };
   await running.refreshUsagePlanExecution();
+  assert.equal(await running.readPendingDisplayContext(displayScope), null);
+  reply = { ok: false, errorCode: 'shared_access_unavailable', transportFailure: true };
+  await running.refreshUsagePlanExecution();
+  assert.equal(await running.readPendingDisplayContext(displayScope), null);
   assert.equal((await running.selectUsagePlanExecution(now)).proof, null);
   reply = { ok: true, value: { plan, proof } };
   await running.refreshUsagePlanExecution();
@@ -183,11 +215,28 @@ try {
   await running.refreshUsagePlanExecution();
   reply = { ok: false, errorCode: 'PLAN_SCOPE_CHANGED', httpStatus: 409 };
   assert.equal(await running.refreshUsagePlanExecution(), 'inactive');
+  assert.equal(await running.readPendingDisplayContext(displayScope), null);
   assert.equal(await running.selectUsagePlanExecution(now), null);
   assert.equal(storage[cache], undefined);
   reply = { ok: true, value: plan };
   assert.equal(await running.refreshUsagePlanExecution(), 'adopted');
   assert.equal((await running.selectUsagePlanExecution(now)).proof, null);
+  const offline = { ok: false, errorCode: 'shared_access_unavailable', transportFailure: true };
+  reply = offline;
+  await running.refreshUsagePlanExecution();
+  assert.deepEqual(await running.readPendingDisplayContext(displayScope), pendingUnknown);
+  const positive = await seal({ ...plan, usageRevision: 7, balance: { ...balance, confirmed: true,
+    dayRemainingSeconds: 1799, usedRestSeconds: 1, compositeRemainingSeconds: 3599,
+    weekUsedRestSeconds: 1, weekRemainingSeconds: 19999 } });
+  reply = { ok: true, value: positive };
+  assert.equal(await running.refreshUsagePlanExecution(), 'adopted');
+  reply = offline;
+  await running.refreshUsagePlanExecution();
+  assert.deepEqual(await running.readPendingDisplayContext(displayScope), pendingUnknown);
+  assert.equal(await running.readPopupPlanSnapshot(displayScope), null);
+  reply = { ok: false, errorCode: 'PLAN_EXECUTION_DISABLED', httpStatus: 404 };
+  assert.equal(await running.refreshUsagePlanExecution(), 'inactive');
+  assert.equal(await running.readPendingDisplayContext(displayScope), null);
 } finally {
   Date.now = realNow;
   delete globalThis.chrome;

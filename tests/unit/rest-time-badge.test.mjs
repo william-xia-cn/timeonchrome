@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { badgeReading, paintRestBadge } from '../../extension/product/time-badge.js';
+import { badgeReading, paintRestBadge, paintPendingBadge } from '../../extension/product/time-badge.js';
+import { readFile } from 'node:fs/promises';
 
 const frames = [];
 const loaded = [];
@@ -50,14 +51,11 @@ async function verify(reading, state, text, background, ink) {
   await paintRestBadge(reading, { state, label: '状态', detail: '详情' });
   const frame = frames.at(-1);
   assert.equal(frame.setBadgeText.text, '');
-  assert.equal(frame.setTitle.title, (reading?.title ?? 'TimeOnChrome') + '\n状态\n详情');
+  const title = state === 'unknown' ? 'TimeOnChrome' : 'TimeOnChrome · 当前页面无分类读数';
+  assert.equal(frame.setTitle.title, (reading?.title ?? title) + '\n状态\n详情');
   assert.deepEqual(Object.keys(frame.setIcon.imageData), ['16', '20', '24', '32', '48']);
   for (const [size, image] of Object.entries(frame.setIcon.imageData)) {
     assert.deepEqual([...image.data], brandPixels[state === 'exhausted' ? 'closed' : state]);
-    if (!text) {
-      assert.deepEqual(image.operations, []);
-      continue;
-    }
     const [[boardColor, [rectangle]], ...marks] = image.operations;
     assert.equal(boardColor, background);
     assert.equal(rectangle[0], 'rectangle');
@@ -106,8 +104,21 @@ await verify(badgeReading('rest', local, {
 }), 'exhausted', '0', '#FFE2E2', '#8A1C26');
 await verify(null, 'unknown', '?', '#E8EDF1', '#334155');
 await verify(study, 'unknown', '108', '#DCEAFF', '#173878');
-await verify(null, 'open', '', '#E8EDF1', '#334155');
-await verify(null, 'closed', '', '#E8EDF1', '#334155');
+for (const [proof, expected] of [
+  [{ dayRestFloorSeconds: 7199, weekRestFloorSeconds: 14399 }, '—'],
+  [{ dayRestFloorSeconds: 7200 }, '0'],
+  [{ weekRestFloorSeconds: 14400 }, '0'],
+]) {
+  const partial = { plan: { ...plan, rest: [[0, 1440]] }, minute: 720, balance: null, proof };
+  assert.equal(badgeReading('rest', null, partial).minutes, expected);
+}
+frames.push({});
+await paintRestBadge(study, {state:'unknown'}, async () => false);
+assert.doesNotMatch(frames.at(-1).setTitle.title, /108/);
+assert.match(frames.at(-1).setTitle.title, /暂时无法确认/);
+for (const state of ['open','closed','exhausted']) {
+  await verify(null, state, '—', '#E8EDF1', '#334155');
+}
 await verify(badgeReading('study', { studySeconds: 63000 }, selection), 'open', '1k', '#DCEAFF', '#173878');
 assert.match(frames.at(-1).setTitle.title, /1050 分钟/);
 await verify(badgeReading('study', {}, selection), 'unknown', '—', '#DCEAFF', '#173878');
@@ -116,4 +127,24 @@ await verify(badgeReading('rest', local, {
 }), 'open', '∞', '#D4F4ED', '#09584C');
 assert.equal(loaded.length, 3);
 assert.ok(loaded.every(url => url.startsWith('chrome-extension://test/icons/')));
+const root = new URL('../../extension/', import.meta.url);
+const manifest = JSON.parse(await readFile(new URL('manifest.json', root)));
+chrome.runtime.getManifest = () => manifest;
+for (const [size, path] of Object.entries(manifest.action.default_icon)) {
+  const png = await readFile(new URL(path, root));
+  assert.equal(png.readUInt32BE(16), Number(size));
+  assert.equal(png.readUInt32BE(20), Number(size));
+  assert.notEqual(path, manifest.icons[size]);
+}
+frames.push({});
+await paintPendingBadge();
+assert.deepEqual(frames.at(-1).setIcon.path, manifest.action.default_icon);
+const controller = new AbortController();
+frames.push({});
+await paintRestBadge(study, { state: 'open' }, async () => {
+  controller.abort();
+  return true;
+}, controller.signal);
+assert.deepEqual(frames.at(-1), {});
+await verify(study, 'open', '108', '#DCEAFF', '#173878');
 console.log('Toolbar rest badge checks passed');

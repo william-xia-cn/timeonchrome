@@ -1,19 +1,24 @@
+import { usagePlanFacts } from '../core/usage-plan-execution.js';
+
 const palette = {
   study:['学','学习','#2856B8','#fff'],
   composite:['复','复合','#F4C451','#432900'],
   rest:['休','休息','#107868','#fff'],
 };
 
-export function badgeReading(kind, local, selection) {
+export function badgeReading(kind, local, selection, pending = null) {
   const rest = kind === 'rest';
-  if (!palette[kind] || !selection) return null;
+  if (!palette[kind] || (!selection && !pending)) return null;
   const [letter,name,background,ink] = palette[kind];
   let seconds = local?.[kind+'Seconds'];
-  if (rest) {
+  if (rest && pending) {
+    seconds = pending.exhausted ? 0 : null;
+  } else if (rest) {
     const {balance,plan} = selection;
     const day = plan.restSeconds === null ? Infinity : balance?.dayRemainingSeconds;
     const week = plan.weekRestSeconds === null ? Infinity : balance?.weekRemainingSeconds;
-    seconds = day === 0 || week === 0 ? 0 : !balance || day == null || week == null ? null : Math.min(day,week);
+    const reached = selection.proof && usagePlanFacts(selection, 'rest').reasons.length > 0;
+    seconds = reached || day === 0 || week === 0 ? 0 : !balance || day == null || week == null ? null : Math.min(day,week);
   }
   const minutes = seconds === Infinity ? '∞' : !Number.isFinite(seconds) || seconds<0 ? '—' :
     String((rest?Math.ceil:Math.floor)(seconds/60));
@@ -55,7 +60,7 @@ function loadBrandPixels(sourceSize) {
         bitmap.close();
       }
     })().catch(error => {
-      decodedIcons.delete(sourceSize);
+      if (decodedIcons.get(sourceSize) === pending) decodedIcons.delete(sourceSize);
       throw error;
     });
     decodedIcons.set(sourceSize, pending);
@@ -86,10 +91,11 @@ async function recolorIcons({ background, mark }) {
 async function brandForState(state) {
   const variant = state === 'open' || state === 'unknown' ? state : 'closed';
   if (!recoloredIcons.has(variant)) {
-    recoloredIcons.set(variant, recolorIcons(iconColors[variant]).catch(error => {
-      recoloredIcons.delete(variant);
+    const pending = recolorIcons(iconColors[variant]).catch(error => {
+      if (recoloredIcons.get(variant) === pending) recoloredIcons.delete(variant);
       throw error;
-    }));
+    });
+    recoloredIcons.set(variant, pending);
   }
   return recoloredIcons.get(variant);
 }
@@ -168,7 +174,6 @@ function drawBadge(context, size, text, colors, reading) {
 let lastBadge;
 
 function iconWithBadge(base, text, colors, reading) {
-  if (!text) return base;
   const rest = reading?.rest;
   if (lastBadge?.base === base && lastBadge.text === text &&
       lastBadge.colors === colors && lastBadge.rest === rest) {
@@ -184,9 +189,9 @@ function iconWithBadge(base, text, colors, reading) {
   return imageData;
 }
 
-export async function paintRestBadge(reading, status) {
+export async function paintRestBadge(reading, status, isCurrent, signal) {
   const state = status?.state || 'unknown';
-  let text = state === 'unknown' ? '?' : '';
+  let text = state === 'unknown' ? '?' : '—';
   let colors = badgeColors.unknown;
   if (reading) {
     const kind = reading.rest ? 'rest' : reading.letter === '学' ? 'study' : 'composite';
@@ -194,15 +199,33 @@ export async function paintRestBadge(reading, status) {
     colors = badgeColors[reading.rest && reading.minutes === '0' ? 'exhausted' : kind];
   }
   const title = [
-    reading?.title ?? 'TimeOnChrome',
+    reading?.title ?? (state === 'unknown' ? 'TimeOnChrome' : 'TimeOnChrome · 当前页面无分类读数'),
     status?.label,
     status?.detail,
   ].filter(Boolean).join('\n');
   const base = await brandForState(state);
+  if (signal?.aborted) return;
   const imageData = iconWithBadge(base, text, colors, reading);
+  const valid = !isCurrent || await isCurrent();
+  if (signal?.aborted) return;
+  if (!valid) {
+    return paintRestBadge(null, { state: 'unknown', label: '暂时无法确认能否休息' }, null, signal);
+  }
   await Promise.all([
     chrome.action.setIcon({ imageData }),
     chrome.action.setBadgeText({ text: '' }),
     chrome.action.setTitle({ title }),
+  ]);
+}
+
+// The packaged startup image works even when decoding a dynamic icon stalled.
+export function paintPendingBadge() {
+  decodedIcons.clear();
+  recoloredIcons.clear();
+  lastBadge = null;
+  return Promise.all([
+    chrome.action.setIcon({ path: chrome.runtime.getManifest().action.default_icon }),
+    chrome.action.setBadgeText({ text: '' }),
+    chrome.action.setTitle({ title: 'TimeOnChrome · 正在更新当前页面状态' }),
   ]);
 }

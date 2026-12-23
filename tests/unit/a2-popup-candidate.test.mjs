@@ -49,7 +49,8 @@ let active, inFlight, update, onPlanSelectionChanged = notify;
 async function refresh(){return update();}
 ${section}
 `, context);
-assert.match(read('background.js'), /setUsagePlanSelectionListener\(scheduleCurrentTabBadgeUpdate\)/);
+assert.match(read('background.js'), /setUsagePlanSelectionListener\(invalidateTabBadge\)/);
+assert.match(read('background.js'), /function invalidateTabBadge\(\)\s*\{\s*badgeRefresh\?\.abort\(\);\s*void scheduleCurrentTabBadgeUpdate\(\);/);
 for (const [script, expected] of [
   ["active={usable:true,cursor:{revision:1}};return 'adopted'", 1],
   ["return 'unchanged'", 1],

@@ -1,4 +1,4 @@
-import { createUsagePlanExecution, isUsagePlanEndpoint, unwrapUsagePlanExecution,
+import { createUsagePlanExecution, isUsagePlanEndpoint, unwrapUsagePlanExecution, usagePlanFacts,
   validateUsagePlanBudgetProof } from '../core/usage-plan-execution.js';
 import { getBeijingWeekPeriod } from '../core/profile-account-v2.js';
 import { readCloudUsagePlanExecution, readSharedAccessPolicyCloudScope } from '../infra/cloud-sync.js';
@@ -71,7 +71,8 @@ function same(a, b) {
 }
 
 function createSession(current, cursor = null) {
-  const session = { scope: current, cursor, proof: null, usable: false, diagnosticKey: Symbol(), observedCloud: null };
+  const session = { scope: current, cursor, proof: null, usable: false, diagnosticKey: Symbol(),
+    observedCloud: null, pendingDisplay: null };
   session.runtime = createUsagePlanExecution({
     readScope: async () => { const latest = await scope(); return same(latest, current) ? latest : null; },
     onAdopt: async ({ current: plan }) => { session.cursor = plan; },
@@ -99,6 +100,7 @@ async function refresh() {
     if (saved?.proof) await chrome.storage.local.remove(CACHE);
     return 'inactive';
   }
+  let validatedCache = false;
   if (!same(active?.scope, current)) {
     pendingNative = null;
     const { [CACHE]: saved } = await chrome.storage.local.get(CACHE);
@@ -106,6 +108,7 @@ async function refresh() {
     active = createSession(current, cursor);
     if (cursor?.policyVersion === current.policyVersion) {
       const status = await active.runtime.adoptAuthenticated(cursor, current);
+      validatedCache = status === 'adopted';
       if (status === 'adopted' && saved.proof?.date === usagePlanDiagnosticDate()) {
         active.proof = await validateUsagePlanBudgetProof(saved.proof, cursor);
       }
@@ -115,6 +118,8 @@ async function refresh() {
   const session = active;
   if (session.proof && session.proof.date !== usagePlanDiagnosticDate()) await discardProof(session);
   const response = await readCloudUsagePlanExecution(current, session.cursor);
+  const canShowLocal = validatedCache || session.observedCloud?.status === 'adopted' || !!session.pendingDisplay;
+  session.pendingDisplay = null;
   if (session !== active || !same(current, await scope())) {
     if (session === active) await discardProof(session);
     return 'scope_changed';
@@ -135,6 +140,9 @@ async function refresh() {
     // A transient service outage does not rescind a live decision. Do not activate a cold proof on HTTP errors.
     const serviceOutage = session.usable && [502, 503, 504].includes(response.httpStatus)
       && ['shared_access_unavailable', 'PLAN_EXECUTION_UNAVAILABLE', 'PLAN_EVIDENCE_UNAVAILABLE'].includes(response.errorCode);
+    if (canShowLocal && session.cursor && (serviceOutage || response.transportFailure === true)) {
+      session.pendingDisplay = { cursor: session.cursor };
+    }
     if (response.transportFailure !== true && !serviceOutage) await discardProof(session);
     if (response.errorCode !== 'shared_access_unavailable' || !session.cursor) return 'unavailable';
     const status = await session.runtime.adoptAuthenticated(session.cursor, current);
@@ -179,8 +187,9 @@ export function refreshUsagePlanExecution(hint) {
   if (inFlight) return inFlight;
   const previous = active?.usable ? active.cursor : null;
   const previousProof = active?.usable ? active.proof?.digest : null;
+  const wasPending = !!active?.pendingDisplay;
   inFlight = refresh().catch(() => 'unavailable').then(status => {
-    if ((active?.usable ? active.cursor : null) !== previous
+    if (wasPending !== !!active?.pendingDisplay || (active?.usable ? active.cursor : null) !== previous
       || (active?.usable ? active.proof?.digest : null) !== previousProof) onPlanSelectionChanged();
     return status;
   }).finally(() => { inFlight = null; });
@@ -222,6 +231,24 @@ function selectSession(session, nowMs, current) {
     && session.proof.date === usagePlanDiagnosticDate()
     && session.proof.planDigest === session.cursor.digest ? structuredClone(session.proof) : null;
   return { ...selection, proof, revision: session.cursor.revision, usageRevision: session.cursor.usageRevision };
+}
+
+// For the toolbar and status line only. Never expose a cached positive balance
+// or present a failed refresh as a fresh cloud observation.
+export async function readPendingDisplayContext(expected) {
+  const session = active, pending = session?.pendingDisplay;
+  if (!pending || !session.usable || session.observedCloud || !same(session.scope, expected)) return null;
+  const current = await scope().catch(() => null);
+  if (session !== active || !session.usable || pending !== session.pendingDisplay ||
+      session.observedCloud || session.cursor !== pending.cursor || !same(session.scope, current)) return null;
+  const now = Date.now(), date = usagePlanDiagnosticDate(now);
+  if (session.cursor.balance.date !== date || session.cursor.weekStart !== getBeijingWeekPeriod(date).weekStart) return null;
+  const selection = selectSession(session, now, current);
+  if (!selection || selection.fallback || selection.date !== date) return null;
+  const reasons = usagePlanFacts(selection, 'rest').reasons;
+  const exhausted = reasons.length > 0;
+  const period = reasons.length === 2 ? '今日和本周' : reasons.includes('dailyRest') ? '今日' : '本周';
+  return { date, exhausted, detail: exhausted ? period + '已核实消费达到限额，正在同步' : '正在同步休息预算' };
 }
 
 // Popup only. Select from the same confirmed observation before and after the binding recheck.
