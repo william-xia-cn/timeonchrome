@@ -2116,7 +2116,7 @@ function captureOutboxRevisions(outbox, values) {
  * 从一次 storage 读取构建某日原始事实与全部聚合上传快照。
  * 该快照只冻结同步输入，不改变任何账本或聚合值。
  */
-export async function buildUsageDateSyncSnapshot(date) {
+export async function buildUsageDateSyncSnapshot(date, { checkEmptyDay = false } = {}) {
   const keys = [
     USAGE_SEGMENTS_KEY, SEGMENT_INDEX_KEY, DAILY_STATS_KEY, HOURLY_STATS_KEY,
     SEGMENT_OUTBOX_KEY, STATS_OUTBOX_KEY, TARGET_STATS_OUTBOX_KEY,
@@ -2125,7 +2125,16 @@ export async function buildUsageDateSyncSnapshot(date) {
     'ledger_binding_scope_v1',
     V2_EVIDENCE_LOSS_KEY,
   ];
+  if (checkEmptyDay) keys.push(USAGE_SETTLEMENT_JOURNAL_KEY, 'session_v1_persistent',
+    'mode_boundary_intents_v1', 'cloud_pending_stats', 'cloud_pending_sessions');
   const data = await chrome.storage.local.get(keys);
+  if (checkEmptyDay && [USAGE_SEGMENTS_KEY, SEGMENT_INDEX_KEY, DAILY_STATS_KEY, HOURLY_STATS_KEY,
+    USAGE_COMPACTED_FACTS_KEY, V2_EVIDENCE_LOSS_KEY, USAGE_SETTLEMENT_JOURNAL_KEY,
+    SEGMENT_OUTBOX_KEY, STATS_OUTBOX_KEY, TARGET_STATS_OUTBOX_KEY, HOURLY_STATS_OUTBOX_KEY,
+    HOURLY_TARGET_STATS_OUTBOX_KEY, 'device_account_v2_state'].some(key => data[key] !== undefined &&
+      (!data[key] || typeof data[key] !== 'object' || Array.isArray(data[key])))) {
+    throw new Error('DEVICE_ACCOUNT_EMPTY_DAY_STORAGE_INVALID');
+  }
   const allSegments = data[USAGE_SEGMENTS_KEY] || {};
   const index = data[SEGMENT_INDEX_KEY] || {};
   const dailyStats = data[DAILY_STATS_KEY] || {};
@@ -2135,6 +2144,10 @@ export async function buildUsageDateSyncSnapshot(date) {
   const targetOutbox = data[TARGET_STATS_OUTBOX_KEY] || { dirtyDates: [] };
   const hourlyOutbox = data[HOURLY_STATS_OUTBOX_KEY] || { dirtyHourKeys: [] };
   const hourlyTargetOutbox = data[HOURLY_TARGET_STATS_OUTBOX_KEY] || { dirtyHourKeys: [] };
+  if (checkEmptyDay && [segmentOutbox.dirtySegmentIds, dailyOutbox.dirtyDates, targetOutbox.dirtyDates,
+    hourlyOutbox.dirtyHourKeys, hourlyTargetOutbox.dirtyHourKeys].some(ids => ids !== undefined && !Array.isArray(ids))) {
+    throw new Error('DEVICE_ACCOUNT_EMPTY_DAY_STORAGE_INVALID');
+  }
   const compactedFacts = compactedFactsForDate(data[USAGE_COMPACTED_FACTS_KEY], date);
   const segmentIds = [...new Set(Array.isArray(index[date]) ? index[date] : [])]
     .filter((id) => Boolean(allSegments[id]));
@@ -2166,6 +2179,22 @@ export async function buildUsageDateSyncSnapshot(date) {
     priorAccountRevision: data.device_account_v2_state?.byDate?.[date]?.revision ?? null,
     repairBindingScope: data.ledger_binding_scope_v1 ?? null,
     evidenceLoss: data[V2_EVIDENCE_LOSS_KEY]?.[date] ?? null,
+    hasMaterializedStats: Object.hasOwn(dailyStats, date) || Object.keys(hourlyStats).some(hourKey => hourKeys.has(hourKey)),
+    ...(checkEmptyDay ? {
+      emptyDayBlocked: (Object.hasOwn(index, date) && !Array.isArray(index[date])) ||
+        Object.values(allSegments).some(segment => typeof segment?.date !== 'string') ||
+        (dailyOutbox.dirtyDates || []).includes(date) ||
+        (targetOutbox.dirtyDates || []).includes(date) ||
+        [...(hourlyOutbox.dirtyHourKeys || []), ...(hourlyTargetOutbox.dirtyHourKeys || [])]
+          .some(hourKey => String(hourKey).startsWith(date + 'T')) ||
+        [...dirtySegmentIds].some(id => !allSegments[id] || allSegments[id].date === date) ||
+        data.session_v1_persistent?.state === 'ACTIVE' ||
+        Object.keys(data[USAGE_SETTLEMENT_JOURNAL_KEY]?.entries || {}).length > 0 ||
+        Object.keys(data.mode_boundary_intents_v1 || {}).length > 0 ||
+        !!data.cloud_pending_stats?.[date] ||
+        Object.keys(data.cloud_pending_sessions || {}).length > 0,
+      priorAccount: data.device_account_v2_state?.byDate?.[date] ?? null,
+    } : {}),
     rawIndexComplete: segmentIds.length === (index[date]?.length ?? 0) &&
       !Object.entries(allSegments).some(([id, segment]) => segment?.date === date && !segmentIdSet.has(id)),
     segments,
