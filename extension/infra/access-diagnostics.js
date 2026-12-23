@@ -30,6 +30,14 @@ export function createAccessDiagnostics({ write = logClientEvent, now = Date.now
       for (const key of NUMBERS) if (Number.isFinite(input[key])) details[key] = input[key];
       for (const key of FLAGS) if (typeof input[key] === 'boolean') details[key] = input[key];
       if (Array.isArray(input.reasons)) details.reasons = input.reasons.map(code).filter(Boolean).slice(0, 12);
+      const budget = input.planBudgetEvidence;
+      if (kind === 'decision' && Number.isSafeInteger(budget?.revision) && budget.revision >= 0
+        && Number.isSafeInteger(budget.usageRevision) && budget.usageRevision >= 0
+        && Array.isArray(budget.reached)) {
+        details.planBudget = { revision: budget.revision, usageRevision: budget.usageRevision,
+          pending: budget.pending === true, reached: ['dailyRest', 'weeklyRest'].filter(code => budget.reached.includes(code)),
+          overrunAuthorized: budget.overrunAuthorized === true };
+      }
       if (input.quotaRead && ['ok', 'unknown', 'not_executed', 'cached'].includes(input.quotaRead)) details.quotaRead = input.quotaRead;
       if (input.causeCode) details.causeCode = CAUSES.has(input.causeCode) ? input.causeCode : 'evidence_unavailable';
       if (kind === 'accounting') {

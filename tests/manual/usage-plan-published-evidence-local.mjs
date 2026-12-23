@@ -14,8 +14,8 @@ const formalOrigin='https://guardian-api.william-xia-cn.workers.dev';
 const browserParams={worker:"guardian-fixture",path:"/device/usage-plan-execution/v1?contract=usage-plan-execution-v1",
   credential:fixture.browserToken,...(formalDeviceEndpoint?{origin:formalOrigin}:{})};
 const {gd,rd,now,accountId,childId,machineId,localUserId,assignmentVersion,makeApplicationAccount}=fixture;
-const week='2026-12-14',today=new Date(now+8*3600000).toISOString().slice(0,10);
-const dates=[week,'2026-12-15','2026-12-16','2026-12-17','2026-12-18','2026-12-19','2026-12-20'].filter(date=>date<=today);
+const week=fixtureOptions?.weekStart??'2026-12-14',today=new Date(now+8*3600000).toISOString().slice(0,10);
+const dates=Array.from({length:7},(_,i)=>new Date(Date.parse(week)+i*86400000).toISOString().slice(0,10)).filter(date=>date<=today);
 const browserDevice='browser-fixture', day=86400000;
 const start=date=>Date.parse(date+'T00:00:00+08:00');
 const exec=(db,sql,...args)=>db.prepare(sql).bind(...args).run();
@@ -157,7 +157,7 @@ try {
       childId,Date.parse('2026-09-03T05:00:00+08:00'),start(week)-120*day);
     const inactiveUser=await addUser(2,Date.parse('2026-10-04T14:28:14+08:00'));
     const occasionalUser=await addUser(2267,Date.parse('2026-12-16T11:30:59+08:00'));
-    await appPublish('2026-12-16',1,{rest:30,user:occasionalUser,assignment:2267});
+    if(dates.includes('2026-12-16'))await appPublish('2026-12-16',1,{rest:30,user:occasionalUser,assignment:2267});
     await coverage({fixture,plan,privateApplication,snapshot,appPublish,webPublish,webRaw,exec,dates,inactiveUser,occasionalUser,browserParams});
     return;
   }

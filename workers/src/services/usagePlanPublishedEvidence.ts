@@ -19,7 +19,7 @@ type Sequence={through_date:string;fingerprint:string;sequence:number};
 type WebState={version:number;revision:number;activated:number|null};
 type AppSnapshot=Parameters<typeof adaptPublishedApplicationPlanFacts>[1]['snapshot'];
 type RuntimeReply={accountId:string;childId:string;fromDate:string;toDate:string;basis:string;revision:number;
-  days?: Array<{date:string;snapshot:AppSnapshot|null}>};
+  days?: Array<{date:string;snapshot:AppSnapshot|null;lowerBoundSnapshot?:AppSnapshot}>};
 
 const DAY=86400000, SILENCE_MS=7*DAY, hex=/^[a-f0-9]{64}$/;
 const dayStart=(date:string)=>Date.parse(date+'T00:00:00+08:00');
@@ -83,13 +83,14 @@ async function publishSequence(env:PublishedEvidenceEnv,scope:Scope,cursor:Seque
   return sequence;
 }
 
-async function application(env:PublishedEvidenceEnv,scope:Scope,webActivated:boolean,basis?:string,limits?:Limits,display=false) {
+async function application(env:PublishedEvidenceEnv,scope:Scope,webActivated:boolean,basis?:string,limits?:Limits,display=false,includeBudgetProof=false) {
   const {accountId,profileId:childId,weekStart:fromDate,through:toDate}=scope;
   const signal=limits?.signal??AbortSignal.timeout(5000);
   signal.throwIfAborted();
   const response=await env.RUNTIME_COMPUTER_USAGE?.fetch?.(new Request('https://runtime-capability/readUsagePlanApplication',{
     method:'POST',headers:{'content-type':'application/json',
       ...(display?{'X-Usage-Plan-Display':'1'}:{}),
+      ...(includeBudgetProof?{'X-Usage-Plan-Budget-Proof':'1'}:{}),
       ...(limits?{'X-Usage-Plan-Deadline-Ms':String(limits.deadline)}:{})},signal,
     body:JSON.stringify({accountId,childId,fromDate,toDate,webActivated,basis}),
   }));
@@ -103,7 +104,7 @@ async function application(env:PublishedEvidenceEnv,scope:Scope,webActivated:boo
 }
 
 /** 仅把已发布事实投影为计划占用证据。读路径不激活、不补记、不确认采用。 */
-export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,scope:Scope,now:number,forExecution=false,limits?:Limits,display=false) {
+export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,scope:Scope,now:number,forExecution=false,limits?:Limits,display=false,includeBudgetProof=false) {
   limits?.signal.throwIfAborted();
   const web=await readWebBasis(env,scope,forExecution);
   const webActivated=web.state.activated!==null;
@@ -134,7 +135,7 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
       await Promise.all(web.heads.slice(offset,offset+6).map(publication));
   }
   const [app,effective]=await Promise.all([
-    application(env,scope,webActivated,undefined,limits,display),
+    application(env,scope,webActivated,undefined,limits,display,forExecution&&includeBudgetProof),
     projectWeb(env,scope.profileId,scope.weekStart,scope.through,undefined,false,publication),
     prefetch(),
   ]);
@@ -180,12 +181,17 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
     const dayScope={accountId:scope.accountId,profileId:scope.profileId,date,effectiveRevision,now};
     const appManifest=appDay&&await adaptPublishedApplicationPlanFacts(dayScope,{snapshot:appDay,accountId:scope.accountId,
       profileId:scope.profileId,date,scope:'all',effectiveRevision,authorityVerified:true});
+    // 缺其他分配的发布时只提供独立下限，不能提升整日覆盖或进入原有的摘要、统计和预览。
+    const partial=forExecution&&includeBudgetProof&&appDay===null?app.days[index].lowerBoundSnapshot:null;
+    const partialApplication=partial&&await adaptPublishedApplicationPlanFacts(dayScope,{snapshot:partial,accountId:scope.accountId,
+      profileId:scope.profileId,date,scope:'all',effectiveRevision,authorityVerified:true});
     const manifests=heads.map(head=>webManifests.get(head.manifest_id)).filter(item=>item!=null);
     const combined=appManifest?[...manifests,appManifest]:manifests;
     const expected=combined.map(({kind,source,manifestId,revision,rawHash,factCount,projectionHash,evidenceCutoffMs})=>
       ({kind,source,manifestId,revision,rawHash,factCount,projectionHash,evidenceCutoffMs}));
     days.push({date,coverageComplete:!!appManifest&&heads.length>0&&!missingWeb&&manifests.length===heads.length,
       emptyKinds:[],expected,manifests:combined,
+      ...(partialApplication?{partialApplication}:{}),
       ...(display?{applicationHours:(appDay as {displayHours?:unknown}|null)?.displayHours,
         members:new Map(await Promise.all(heads.map(async head=>[head.manifest_id,
           (await publication(head)).proof?.members] as const)))}:{})});

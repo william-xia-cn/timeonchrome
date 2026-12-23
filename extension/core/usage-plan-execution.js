@@ -5,6 +5,8 @@ const PLAN_FIELDS = ['schemaVersion', 'childId', 'bindingId', 'policyVersion', '
 const DAY_FIELDS = ['composite', 'rest', 'compositeSeconds', 'restSeconds', 'weekRestSeconds'];
 const BALANCE_FIELDS = ['date', 'confirmed', 'dayRemainingSeconds', 'weekRemainingSeconds',
   'usedRestSeconds', 'compositeRemainingSeconds', 'weekUsedRestSeconds'];
+const PROOF_LIMITS = ['dayRestFloorSeconds', 'weekRestFloorSeconds', 'compositeFloorSeconds'];
+const PROOF_FIELDS = ['planDigest', 'date', ...PROOF_LIMITS, 'digest'];
 const sameFields = (value, fields) => value !== null && typeof value === 'object'
   && !Array.isArray(value) && Object.keys(value).length === fields.length
   && fields.every(key => Object.hasOwn(value, key));
@@ -70,6 +72,29 @@ function validPlan(plan) {
       balance.confirmed ? seconds(balance[key]) : balance[key] === null);
 }
 
+export function unwrapUsagePlanExecution(value) {
+  return sameFields(value, ['plan', 'proof']) ? value : { plan: value, proof: null };
+}
+
+export async function validateUsagePlanBudgetProof(proof, plan) {
+  if (!sameFields(proof, PROOF_FIELDS) || !validPlan(plan) || proof.planDigest !== plan.digest
+    || proof.date !== plan.balance.date || typeof proof.digest !== 'string'
+    || !/^[a-f0-9]{64}$/.test(proof.digest) || !PROOF_LIMITS.every(key => seconds(proof[key]))) return null;
+  const offset = (parseDate(proof.date) - parseDate(plan.weekStart)) / DAY;
+  const day = plan.days[offset];
+  if (!day || await digestPlan(proof) !== proof.digest) return null;
+  const balance = plan.balance;
+  const consistent = (floor, used) => !natural(floor) || !natural(used) || floor <= used;
+  const usedBelowLimit = (limit, remaining) => natural(limit) && remaining > 0 ? Math.max(0, limit - remaining) : null;
+  if (!consistent(proof.dayRestFloorSeconds, balance.usedRestSeconds)
+    || !consistent(proof.dayRestFloorSeconds, usedBelowLimit(day.restSeconds, balance.dayRemainingSeconds))
+    || !consistent(proof.weekRestFloorSeconds, balance.weekUsedRestSeconds)
+    || !consistent(proof.weekRestFloorSeconds, usedBelowLimit(day.weekRestSeconds, balance.weekRemainingSeconds))
+    || !consistent(proof.compositeFloorSeconds, usedBelowLimit(day.compositeSeconds,
+      balance.compositeRemainingSeconds))) return null;
+  return structuredClone(proof);
+}
+
 export function createUsagePlanExecution({ readAuthenticated, readScope, onAdopt = async () => {} }) {
   let state = null;
   let epoch = 0;
@@ -129,27 +154,34 @@ export function createUsagePlanExecution({ readAuthenticated, readScope, onAdopt
   };
 }
 
+function restReached(remaining, limit, floor) {
+  return natural(remaining) ? remaining === 0 : natural(limit) && natural(floor) && floor >= limit;
+}
+
 export function usagePlanFacts(selection, nature) {
   if (!selection || !['study', 'composite', 'rest'].includes(nature)) return null;
   const within = ranges => ranges.some(([start, end]) => start <= selection.minute && selection.minute < end);
-  const balance = selection.balance;
+  const { plan, balance, proof } = selection;
+  const compositeReached = restReached(balance?.compositeRemainingSeconds,
+    plan.compositeSeconds, proof?.compositeFloorSeconds);
   return {
     windowOpen: nature === 'study' || within(selection.plan[nature]),
-    reasons: balance && (nature === 'rest'
-      || (nature === 'composite' && balance.compositeRemainingSeconds === 0)) ? [
-      ...(balance.dayRemainingSeconds === 0 ? ['dailyRest'] : []),
-      ...(balance.weekRemainingSeconds === 0 ? ['weeklyRest'] : []),
+    reasons: nature === 'rest' || nature === 'composite' && compositeReached ? [
+      ...(restReached(balance?.dayRemainingSeconds, plan.restSeconds, proof?.dayRestFloorSeconds) ? ['dailyRest'] : []),
+      ...(restReached(balance?.weekRemainingSeconds, plan.weekRestSeconds, proof?.weekRestFloorSeconds) ? ['weeklyRest'] : []),
     ] : [],
   };
 }
 
 export function executionPlanQuotaFacts(selection, nature, overrunMinutes) {
   const facts = usagePlanFacts(selection, nature);
-  if (!facts || !selection.balance) return [];
+  if (!facts) return [];
   return facts.reasons.map(id => {
     const daily = id === 'dailyRest';
     const limitSeconds = daily ? selection.plan.restSeconds : selection.plan.weekRestSeconds;
-    const used = daily ? selection.balance.usedRestSeconds : selection.balance.weekUsedRestSeconds;
+    const confirmedUsed = daily ? selection.balance?.usedRestSeconds : selection.balance?.weekUsedRestSeconds;
+    const floor = daily ? selection.proof?.dayRestFloorSeconds : selection.proof?.weekRestFloorSeconds;
+    const used = confirmedUsed ?? floor;
     const minutes = overrunMinutes?.[id];
     if (!natural(limitSeconds) || (!natural(used) && minutes !== 0 && minutes !== null)) return null;
     return { id, limitSeconds, usedSeconds: Math.max(limitSeconds, used ?? limitSeconds),

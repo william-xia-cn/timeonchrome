@@ -177,6 +177,8 @@ export async function executeModeDecision(decision = {}, context = {}) {
   let diagnosticFailure = null;
 
   const finalize = async () => {
+    const budget = decision.planBudgetEvidence;
+    const budgetPermission = budget?.reached.some(reason => decision.forcedAdmission?.reasons?.includes(reason));
     if (typeof recordAccessDiagnostic === 'function') recordAccessDiagnostic('decision', {
       auditId: decisionAuditId, evaluationId: decision.evaluationId, phase: 'executed', source: context.event?.source,
       eventType: context.event?.type, tabId, foreground: context.event?.foreground,
@@ -193,6 +195,8 @@ export async function executeModeDecision(decision = {}, context = {}) {
       visible: result.confirmationStatus ? result.confirmationStatus === 'visible' : result.noticeVisible,
       blocked: result.blocked, confirmationPending: result.confirmationPending,
       reminderSent: result.reminderSent,
+      planBudgetEvidence: budget && { ...budget, overrunAuthorized: budgetPermission
+        && decision.access === 'allow' && result.ok && !diagnosticFailure && !result.blocked },
     });
     if (typeof recordAccessDiagnostic === 'function' && (decision.accountingEvidence || diagnosticFailure?.startsWith('forced_use_grant'))) {
       recordAccessDiagnostic('accounting', { auditId: decisionAuditId, evaluationId: decision.evaluationId, tabId,

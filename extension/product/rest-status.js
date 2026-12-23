@@ -21,12 +21,14 @@ export function restStatus(selection, config, session, now = Date.now()) {
   const {plan,balance,date,minute} = selection;
   const facts = usagePlanFacts(selection,'rest');
   if (!facts.windowOpen) return closed('当前例程未开放休息');
-  if (!balance?.confirmed || balance.date !== date) return {...unknownRest, detail:'休息预算待同步'};
   if (facts.reasons.length) {
     const reason = facts.reasons.length === 2 ? '今天和本周' :
       facts.reasons.includes('weeklyRest') ? '本周' : '今天';
-    return {state:'exhausted', label:'休息预算已用完', detail:reason+'的余额为 0'};
+    const partial = usagePlanFacts({...selection, proof:null}, 'rest').reasons.length !== facts.reasons.length;
+    return {state:'exhausted', label:'休息预算已用完',
+      detail:partial ? reason+'已核实的用量达到预算' : reason+'的余额为 0'};
   }
+  if (!balance?.confirmed || balance.date !== date) return {...unknownRest, detail:'休息预算待同步'};
   if ((plan.restSeconds !== null && !(balance.dayRemainingSeconds > 0)) ||
       (plan.weekRestSeconds !== null && !(balance.weekRemainingSeconds > 0))) {
     return {...unknownRest, detail:'休息预算待同步'};

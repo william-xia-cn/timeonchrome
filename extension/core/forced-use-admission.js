@@ -41,7 +41,7 @@ export function nextForcedUseWindow(config, quotaBucket, observedAt) {
 
 export function prepareForcedUseAdmission({ config, usage, dateKey, domain, quotaBucket, classification, observedAt,
   absoluteBlocks = [], advisoryWindow = null, reminderState = null, identityKey, ruleKey,
-  forcedUsageSeconds, executionPlan = null } = {}) {
+  forcedUsageSeconds, executionPlan = null, restrictedEntry = false } = {}) {
   const policy = readForcedUsePolicy(config);
   if (!policy.enabled) return { ok: true, action: 'legacy', reason: policy.reason || null };
   let facts = classification === 'study' ? { ok: true, quotas: [] }
@@ -58,7 +58,7 @@ export function prepareForcedUseAdmission({ config, usage, dateKey, domain, quot
   const evaluationBucket = executionPlan && quotaBucket === 'composite' ? 'rest' : quotaBucket;
   const decision = decideForcedUseAccess({ policy, quotaFacts: facts, quotaBucket: evaluationBucket,
     absoluteBlocks, advisoryWindow, reminderState, identityKey, dateKey,
-    ruleKey, forcedUsageSeconds });
+    ruleKey, forcedUsageSeconds, restrictedEntry });
   if (!decision.ok) return decision;
   if (decision.action === 'block') return decision;
   const policySignature = signature(policy, facts, evaluationBucket, advisoryWindow);

@@ -440,10 +440,12 @@ export async function readSharedAccessPolicyCloudScope() {
     : { ok: false, errorCode: 'shared_access_inactive' };
 }
 
-async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, reportHttpStatus = false } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null, weekMethod = null) {
+async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, reportHttpStatus = false, accept } = {}, path, body, acceptedErrorCodes = null, bindingAttemptId = null, weekMethod = null) {
   const statistics = path === '/device/source-statistics';
   let httpStatus = null;
   const failure = (errorCode, stage) => ({ ok: false, errorCode,
+    ...(accept && (stage === 'transport' || stage === 'timeout')
+      && (httpStatus === null || httpStatus === 200) ? { transportFailure: true } : {}),
     ...(statistics ? { stage, httpStatus } : bindingAttemptId && httpStatus !== null ? { httpStatus } : {}) });
   if (typeof deviceToken !== 'string' || !deviceToken || apiBase !== getCloudApiBase()) {
     return failure('shared_access_identity_changed', 'scope');
@@ -457,6 +459,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, repo
     const response = await fetch(`${apiBase}${path}`, {
       method: weekMethod ?? (body === undefined ? 'GET' : 'POST'),
       headers: { ...(bindingAttemptId ? { 'X-TimeOnChrome-Request-Id': bindingAttemptId } : {}),
+        ...(accept ? { Accept: accept } : {}),
         Authorization: `Bearer ${deviceToken}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal,
       redirect: 'error', cache: 'no-store',
@@ -468,8 +471,11 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, repo
       : 'shared_access_unavailable';
     if (!response.ok && !acceptedErrorCodes) return { ok: false, errorCode: httpError };
     const bindingStatus = bindingAttemptId || reportHttpStatus ? { httpStatus: response.status } : {};
+    // Gateways may return HTML or no body. Preserve the status even without a JSON error code.
+    const deviceHttpFailure = () => accept && !response.ok
+      ? { ok: false, errorCode: httpError, ...bindingStatus } : null;
     const reader = response.body?.getReader();
-    if (!reader) return statistics && !response.ok ? failure(httpError, 'http') : failure('shared_access_invalid_policy', 'format');
+    if (!reader) return deviceHttpFailure() ?? (statistics && !response.ok ? failure(httpError, 'http') : failure('shared_access_invalid_policy', 'format'));
     const cancelReader = () => { void reader.cancel().catch(() => {}); };
     controller.signal.addEventListener('abort', cancelReader, { once: true });
     let text = '', bytes = 0;
@@ -495,7 +501,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, repo
     }
     let result;
     try { result = JSON.parse(text); } catch (_) {
-      return statistics && !response.ok ? failure(httpError, 'http') : failure('shared_access_invalid_policy', 'format');
+      return deviceHttpFailure() ?? (statistics && !response.ok ? failure(httpError, 'http') : failure('shared_access_invalid_policy', 'format'));
     }
     if (statistics && !response.ok) return { ...failure(httpError, 'http'),
       publicCode: acceptedErrorCodes?.has(result?.code) ? result.code : null };
@@ -505,6 +511,7 @@ async function readCapturedSharedDeviceJson({ deviceToken, apiBase, signal, repo
     if (statistics) return failure(signal?.aborted ? 'shared_access_cancelled'
       : controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable',
       signal?.aborted ? 'cancelled' : controller.signal.aborted ? 'timeout' : 'transport');
+    if (accept && !signal?.aborted) return failure('shared_access_unavailable', 'transport');
     return { ok: false, errorCode: signal?.aborted ? 'shared_access_cancelled'
       : bindingAttemptId && controller.signal.aborted ? 'shared_access_timeout' : 'shared_access_unavailable' };
   } finally {
@@ -534,7 +541,8 @@ export async function readCloudUsagePlanExecution(options, cursor = null) {
   if (cursor) for (const field of ['childId', 'bindingId', 'policyVersion', 'revision', 'usageRevision', 'digest']) {
     query.set(field, String(cursor[field]));
   }
-  return readCapturedSharedDeviceJson({ ...options, reportHttpStatus: true }, '/device/usage-plan-execution/v1?' + query,
+  return readCapturedSharedDeviceJson({ ...options, reportHttpStatus: true,
+    accept: 'application/vnd.timeonchrome.budget-proof-v1+json' }, '/device/usage-plan-execution/v1?' + query,
     undefined, new Set(['PLAN_EXECUTION_DISABLED', 'PLAN_CONTRACT_UNSUPPORTED', 'PLAN_SCOPE_UNAVAILABLE',
       'PLAN_SCOPE_CHANGED', 'PLAN_NOT_READY', 'PLAN_EVIDENCE_UNAVAILABLE', 'PLAN_EXECUTION_UNAVAILABLE',
       'PLAN_VERSION_ROLLBACK', 'PLAN_DIGEST_CONFLICT']));

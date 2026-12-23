@@ -56,10 +56,23 @@ export function createSharedBrowserActivityV2({ enabled = false, sample = readBr
   let leaseId = null, activityId = null, key = null;
   let generation = 0, busy = false, owned = false;
   let acknowledgedAt = null;
+  let lastSharedActivity = null;
   async function release() {
     owned = false;
     try { await onOwnershipChanged(false); }
     finally { await resumeIndependent?.(); }
+  }
+  async function releaseForIndependent() {
+    const previous = lastSharedActivity;
+    lastSharedActivity = null;
+    if (previous?.leaseId === leaseId && previous.status !== 'inactive') {
+      const withdrawal = { ...previous, sequence: nextBrowserActivitySequence(), status: 'inactive',
+        quotaBucket: null, presentationEligible: false, ruleScopeKey: null, reasonCodes: [],
+        independentRoundId: null };
+      // A late withdrawal acknowledgment cannot reacquire Local ownership.
+      void Promise.resolve().then(() => send(withdrawal)).catch(() => {});
+    }
+    await release();
   }
   async function tick() {
     if (!enabled || !leaseId || busy) return { ok: true, skipped: true };
@@ -70,11 +83,16 @@ export function createSharedBrowserActivityV2({ enabled = false, sample = readBr
     try {
       const fact = await sample();
       const context = await readContext(fact);
+      if (context?.independent === true && epoch === generation) {
+        await releaseForIndependent();
+        if (epoch === generation) await context.afterRelease?.();
+        return { ok: true, skipped: 'independent_confirmation' };
+      }
       if (!context?.ok || epoch !== generation) return { ok: false, errorCode: 'shared_activity_context_changed' };
       const activityKey = fact.key || context.activityKey || null;
       if (!activityId || key !== activityKey) { activityId = uuid(); key = activityKey; }
       const round = await readRound();
-      if (!round?.ok) return { ok: false, errorCode: 'independent_round_unavailable' };
+      if (!round?.ok || epoch !== generation) return { ok: false, errorCode: 'independent_round_unavailable' };
       suspended = true;
       const retired = await retireRound(round.roundId);
       if (!retired?.ok || retired.retiredIndependentRoundId !== round.roundId || epoch !== generation) {
@@ -88,6 +106,7 @@ export function createSharedBrowserActivityV2({ enabled = false, sample = readBr
         presentationEligible: pending ? context.presentationEligible === true : active && fact.presentationEligible === true,
         policyIdentity: context.policyIdentity, ruleScopeKey: active || pending ? context.ruleScopeKey : null,
         reasonCodes: active || pending ? context.reasonCodes : [], independentRoundId: round.roundId };
+      lastSharedActivity = payload;
       const reply = await send(payload);
       const checked = reply?.ok ? checkSharedActivityAckV2(reply.receipt, payload) : null;
       if (!checked?.ok || epoch !== generation || leaseId !== lease) return { ok: false, errorCode: 'shared_activity_ownership_unconfirmed' };
@@ -107,10 +126,11 @@ export function createSharedBrowserActivityV2({ enabled = false, sample = readBr
     async setLease(value) {
       const next = typeof value === 'string' && value ? value : null;
       if (next === leaseId) return;
-      generation++; leaseId = next; activityId = null; key = null;
+      generation++; leaseId = next; activityId = null; key = null; lastSharedActivity = null;
       await release();
     },
     async invalidate() { generation++; await release(); },
+    async releaseForLocalBudget() { generation++; await releaseForIndependent(); },
     async configure(value) { enabled = value === true; generation++; await release(); },
   };
 }

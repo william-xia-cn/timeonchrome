@@ -49,6 +49,7 @@ async function summarizeDay(day, scope, basis, now, published) {
   const seen = new Map();
   let actualCompositeSeconds=0, actualRestSeconds=0, legacyBorrowSeconds=0;
   let explicitCompositeSeconds=0, strictRestSeconds=0, toleranceSeconds=0;
+  let strictCompositeSeconds=0, strictBorrowableSeconds=0, strictSources=0;
   for (const manifest of day.manifests) {
     const key = sourceKey(manifest ?? {});
     if (!validSource(manifest) || !expected.has(key) ||
@@ -72,6 +73,7 @@ async function summarizeDay(day, scope, basis, now, published) {
     seen.set(key,sourceIdentity(manifest));
     const ids = new Set();
     const sourceTolerance=excluded?.seconds??0;
+    const compositeBefore=actualCompositeSeconds, explicitBefore=explicitCompositeSeconds;
     let sourceRest=0;
     for (const row of rows) {
       const unknown=published&&manifest.kind==='web'&&row?.originalCategory===null&&
@@ -101,7 +103,13 @@ async function summarizeDay(day, scope, basis, now, published) {
     if(!duplicate){
       actualRestSeconds+=sourceRest;
       toleranceSeconds+=sourceTolerance;
-      if(!sourceTolerance)strictRestSeconds+=sourceRest;
+      if(!sourceTolerance){
+        const sourceComposite=actualCompositeSeconds-compositeBefore;
+        strictSources++;
+        strictRestSeconds+=sourceRest;
+        strictCompositeSeconds+=sourceComposite;
+        strictBorrowableSeconds+=sourceComposite-(explicitCompositeSeconds-explicitBefore);
+      }
     }
   }
   if (seen.size !== expected.size) return invalidDay('SOURCE_MISSING');
@@ -109,17 +117,21 @@ async function summarizeDay(day, scope, basis, now, published) {
   const reading=complete?{status:'confirmed',actualCompositeSeconds,actualRestSeconds,legacyBorrowSeconds,
     ...(explicitCompositeSeconds?{explicitCompositeSeconds}:{}),basis:sourceBasis}:
     {...invalidDay('SOURCE_COVERAGE_UNKNOWN'),observedRestSeconds:actualRestSeconds,basis:sourceBasis};
-  return {reading,toleranceSeconds,strictRestSeconds};
+  return {reading,toleranceSeconds,strictRestSeconds,
+    partial:seen.size?{actualRestSeconds,actualCompositeSeconds,
+      borrowableSeconds:actualCompositeSeconds-explicitCompositeSeconds}:null,
+    strictPartial:strictSources?{actualRestSeconds:strictRestSeconds,actualCompositeSeconds:strictCompositeSeconds,
+      borrowableSeconds:strictBorrowableSeconds}:null};
 }
 
 /** 内部服务固定到当前档案授权。缺证时已核验的休息秒数只作为下界。 */
-export async function normalizeUsageEvidence(input, scope, now, published=false) {
+export async function normalizeUsageEvidence(input, scope, now, published=false, includeBudgetProof=false) {
   const {accountId,profileId,weekStart,through}=scope;
   if (!input || input.accountId !== accountId || input.profileId !== profileId ||
     input.weekStart !== weekStart || input.through !== through ||
     !KEY.test(input.effectiveRevision ?? '') || !Array.isArray(input.days) || input.days.length > 7) return unavailable();
   const days = new Map();
-  const results = {}, tolerances=[];
+  const results = {}, partialDays={}, tolerances=[];
   let usedTolerance=0;
   for (const day of input.days) {
     if (typeof day?.date !== 'string' || day.date < weekStart || day.date > through || days.has(day.date))
@@ -129,19 +141,33 @@ export async function normalizeUsageEvidence(input, scope, now, published=false)
   for (let i=0;i<7;i++) {
     const date=addDays(weekStart,i);
     if (date > through) break;
-    const summary=await summarizeDay(days.get(date),scope,input.effectiveRevision,now,published);
+    const day=days.get(date);
+    const summary=await summarizeDay(day,scope,input.effectiveRevision,now,published);
     results[date]=summary.reading??summary;
+    let proofSummary=summary;
+    const app=day?.partialApplication;
+    if(includeBudgetProof&&published&&app!=null&&summary.reading?.status==='unconfirmed'){
+      proofSummary=app.kind==='application'
+        ? await summarizeDay({...day,expected:[...day.expected,app],manifests:[...day.manifests,app]},
+          scope,input.effectiveRevision,now,published)
+        : invalidDay('SOURCE_SCOPE_MISMATCH');
+    }
+    if(includeBudgetProof) partialDays[date]=proofSummary.partial??null;
     if(summary.toleranceSeconds){
-      tolerances.push({date,summary});
+      tolerances.push({date,summary,proofSummary});
       usedTolerance+=summary.toleranceSeconds;
     }
   }
   if(usedTolerance>WEB_PLAN_TOLERANCE_SECONDS){
-    for(const {date,summary} of tolerances)results[date]={...invalidDay('WEB_PLAN_TOLERANCE_EXCEEDED'),
-      observedRestSeconds:summary.strictRestSeconds,basis:summary.reading.basis};
+    for(const {date,summary,proofSummary} of tolerances){
+      results[date]={...invalidDay('WEB_PLAN_TOLERANCE_EXCEEDED'),
+        observedRestSeconds:summary.strictRestSeconds,basis:summary.reading.basis};
+      if(includeBudgetProof) partialDays[date]=proofSummary.strictPartial??null;
+    }
   }
   if (Object.keys(results).length < days.size) return unavailable();
   return {complete:Object.values(results).every(row=>row.status==='confirmed'),days:results,
+    ...(includeBudgetProof?{partialDays}:{}),
     ...(usedTolerance?{webToleranceSeconds:usedTolerance}:{}),
     fingerprint:await canonicalHash({weekStart,through,effectiveRevision:input.effectiveRevision,days:results})};
 }
@@ -155,6 +181,26 @@ export function occupancy(day, usage) {
     legacyBorrowSeconds:usage.legacyBorrowSeconds,borrowedSeconds,restSeconds,
     dailyRemainingSeconds:day.budgets.rest.standard===null
       ? null : Math.max(0,amountSeconds(day.budgets.rest.standard)-restSeconds)};
+}
+
+export async function projectBudgetProof(week, evidence, plan) {
+  const date=plan.balance.date;
+  let dayRestFloorSeconds=null, weekRestFloorSeconds=null, compositeFloorSeconds=null;
+  for (const day of week.days) {
+    if(day.date>date) break;
+    const confirmed=occupancy(day,evidence.days[day.date]);
+    const partial=evidence.partialDays?.[day.date];
+    if(!confirmed&&!partial) continue;
+    const rest=confirmed?.restSeconds ?? (partial.actualRestSeconds+
+      Math.max(0,partial.borrowableSeconds-amountSeconds(day.budgets.composite.standard)));
+    weekRestFloorSeconds=(weekRestFloorSeconds??0)+rest;
+    if(day.date===date){
+      dayRestFloorSeconds=rest;
+      compositeFloorSeconds=confirmed?.actualCompositeSeconds??partial.actualCompositeSeconds;
+    }
+  }
+  const proof={planDigest:plan.digest,date,dayRestFloorSeconds,weekRestFloorSeconds,compositeFloorSeconds};
+  return {...proof,digest:await canonicalHash(proof)};
 }
 
 export function budgetOverview(week, evidence, today, readOnlyExhaustion=false) {
