@@ -366,14 +366,186 @@ async function checkZeroCorrections(){
   assert.deepEqual(effectiveResult(await project(week,week)),effectiveResult(before));
   console.log('PASS Guardian 自动更正跳过零秒，核销匹配的旧零秒，拒绝冲突和底账摘要失配，重试不多扣借用');
 }
+async function replaceCorrectionRows(original,update){
+  const {canonicalDeviceAccountJson,hashDeviceAccountValue}=require('../../extension/core/device-account-v2.js');
+  const rows=original.rows.map(update).sort((a,b)=>canonicalDeviceAccountJson(a).localeCompare(canonicalDeviceAccountJson(b)));
+  const statsHash=await hashDeviceAccountValue(rows);
+  const manifestHash=await hashDeviceAccountValue({schemaVersion:2,date:original.date,revision:original.revision,
+    generatedAt:original.generatedAt,rowCount:rows.length,chunkCount:1,rawFactCount:original.rawFactCount,
+    rawFactHash:original.rawFactHash,statsHash,complete:true,lossCount:0});
+  raw.prepare('UPDATE device_account_chunks_v2 SET payload_json=?,chunk_hash=? WHERE manifest_id=?')
+    .run(JSON.stringify(rows),statsHash,original.manifestId);
+  raw.prepare('UPDATE device_account_manifests_v2 SET stats_hash=?,manifest_hash=? WHERE id=?')
+    .run(statsHash,manifestHash,original.manifestId);
+  return {manifestHash,statsHash};
+}
+const correctionProjection=({days,corrections})=>({days,corrections});
+async function readPlanPublication(original){
+  const {readPublishedWebPlanMembers}=load('services/usagePlanEvidenceAdapters');
+  const scope={accountId:'parent',profileId:'p',date:original.date,effectiveRevision:'fixture',now:Date.now()};
+  const manifest=await account.readManifestAccountV2(env,original.manifestId,true);
+  const raw=await readRawSegments(env,'p','a',original.date,original.generatedAt);
+  return {account:manifest,raw,proof:await readPublishedWebPlanMembers(scope,manifest,raw)};
+}
+const planCorrectionProject=original=>api.projectWeb(env,'p',week,week,'a',false,()=>readPlanPublication(original));
+async function checkCorrectionStatsMetadata(){
+  const {compareDeviceAccountAudit}=require('../../extension/core/account-reconciliation-v2.js');
+  const {applyRestrictedReattributionForRequest}=load('services/usageAccountingCorrections');
+  raw.prepare(`INSERT INTO site_classification_requests_v1(id,profile_id,client_request_id,decision,decided_at)
+    VALUES('request-metadata','p','client-metadata','reject',?)`).run(time(week));
+  segment('metadata',week,'first.test','pending_composite','composite','client-metadata');
+  await publish(week);
+  const correction=await applyRestrictedReattributionForRequest(env,'p','request-metadata');
+  assert.equal(correction.segmentCount,1);
+  const original=manifests.get(week);
+  const facts=await readRawSegments(env,'p','a',week,original.generatedAt);
+  const audit=await buildAuditDeviceAccountFromSegments(week,facts);
+  const strict=await project(week,week);
+  assert.deepEqual(strict.days[0].changes.map(({hour,seconds})=>[hour,seconds]),[[10,30],[11,30]]);
+
+  const replaceRows=update=>replaceCorrectionRows(original,update);
+  const planProject=()=>planCorrectionProject(original);
+  const view=correctionProjection;
+  const metadata=row=>({...row,segmentsCount:row.segmentsCount+1,firstSeenAt:null,lastSeenAt:null});
+  const {manifestHash,statsHash}=await replaceRows(metadata);
+  const rebuilt=await account.readManifestAccountV2(env,original.manifestId,true);
+  assert.equal(rebuilt.manifestVerified,true);
+  const diagnostic=compareDeviceAccountAudit({...rebuilt,totalSeconds:60},audit);
+  assert.deepEqual([diagnostic.matched,diagnostic.statsHashMatched,diagnostic.rawFactHashMatched,diagnostic.rowDifferenceCount],
+    [false,false,true,0],'独立严格对账仍报统计摘要不同');
+  assert.deepEqual(view(await project(week,week)),view(strict));
+  assert.deepEqual(view(await planProject()),view(strict));
+  const response=await read('stats','hourly-target-stats/v1?date='+week);
+  assert.equal(response.status,200);
+  const {stats}=await response.json();
+  assert.deepEqual(stats.map(r=>[r.hour,r.duration_seconds,r.quota_bucket]).sort(),[[10,30,'rest'],[11,30,'rest']]);
+
+  async function refused(label){
+    for(const result of [await project(week,week),await planProject()]){
+      assert.deepEqual(result.days[0].reasonCodes,['WEB_BASE_INCOMPLETE'],label);
+      assert.equal(result.corrections.length,0,label);
+    }
+  }
+  for(const [label,change] of [
+    ['目标分类',row=>row.kind.endsWith('_target')?{...row,targetClassificationAtTime:'restricted'}:row],
+    ['目标身份字段',row=>row.kind.endsWith('_target')?{...row,managedTargetValue:'wrong.test'}:row],
+    ['实际配额桶',row=>row.kind.endsWith('_target')?{...row,quotaBucket:'other'}:row],
+    ['小时逐格秒数',row=>row.kind.startsWith('hourly_')?
+      {...row,durationSeconds:row.periodKey.endsWith('T10')?31:29}:row],
+    ['小时键',row=>row.kind.startsWith('hourly_')&&row.periodKey.endsWith('T10')?{...row,periodKey:week+'T09'}:row],
+  ]){
+    await replaceRows(row=>change(metadata(row)));
+    await refused(label);
+  }
+  await replaceRows(metadata);
+  raw.prepare('UPDATE device_account_manifests_v2 SET manifest_hash=? WHERE id=?').run('0'.repeat(64),original.manifestId);
+  await refused('清单摘要');
+  raw.prepare('UPDATE device_account_manifests_v2 SET manifest_hash=NULL WHERE id=?').run(original.manifestId);
+  await refused('旧清单缺证');
+  raw.prepare('UPDATE device_account_manifests_v2 SET manifest_hash=?,revision=revision+1 WHERE id=?')
+    .run(manifestHash,original.manifestId);
+  await refused('清单版本');
+  raw.prepare('UPDATE device_account_manifests_v2 SET revision=?,stats_hash=? WHERE id=?')
+    .run(original.revision,'0'.repeat(64),original.manifestId);
+  await assert.rejects(project(week,week),/PROFILE_ACCOUNT_DEVICE_STATS_MISMATCH/);
+  await assert.rejects(planProject(),/PROFILE_ACCOUNT_DEVICE_STATS_MISMATCH/);
+  raw.prepare('UPDATE device_account_manifests_v2 SET stats_hash=? WHERE id=?').run(statsHash,original.manifestId);
+  raw.exec("UPDATE usage_segments_v1 SET settlement_reason='different' WHERE id='metadata'");
+  await refused('原段内容');
+  raw.exec("UPDATE usage_segments_v1 SET settlement_reason=NULL WHERE id='metadata'");
+  segment('unpublished',week,'second.test','study','study',null,'active',time(week,'14:00:00'));
+  assert.deepEqual((await project(week,week)).days[0].reasonCodes,['WEB_BASE_INCOMPLETE']);
+  const tolerated=await planProject();
+  assert.deepEqual(view(tolerated),view(strict),'计划保留同一份完整发布和独立单段 180 秒容差');
+  raw.exec("DELETE FROM usage_segments_v1 WHERE id='unpublished'");
+  assert.deepEqual(await readRawSegments(env,'p','a',week,original.generatedAt),facts);
+  console.log('PASS Guardian 更正统计三字段重建差异、严格对账告警、目标属性、原桶、小时、原段和计划单段容差');
+}
+async function checkCorrectionRepresentativeDomains(){
+  const {applyRestrictedReattributionForRequest}=load('services/usageAccountingCorrections');
+  raw.prepare(`INSERT INTO site_classification_requests_v1(id,profile_id,client_request_id,decision,decided_at)
+    VALUES('request-representative','p','client-representative','reject',?)`).run(time(week));
+  segment('correction',week,'corrected.test','pending_composite','composite','client-representative');
+  const target='host:shared.test';
+  function sharedFact(id,domain,at=time(week),classification='study'){
+    segment(id,week,domain,classification,'study',null,'active',at);
+    raw.prepare("UPDATE usage_segments_v1 SET managed_target_id=?,managed_target_value='shared.test' WHERE id=?").run(target,id);
+  }
+  sharedFact('a-primary','primary.test');
+  sharedFact('b-alias','alias.test');
+  sharedFact('c-other-hour','other-hour.test',time(week,'12:30:00'));
+  sharedFact('d-zero-slice','zero-slice.test',time(week,'10:59:59')+900);
+  raw.exec("UPDATE usage_segments_v1 SET duration_seconds=1,end_ms=start_ms+1000 WHERE id='d-zero-slice'");
+  sharedFact('e-zero-seconds','zero-seconds.test');
+  raw.exec("UPDATE usage_segments_v1 SET duration_seconds=0 WHERE id='e-zero-seconds'");
+  sharedFact('f-wrong-classification','wrong-classification.test',time(week),'restricted');
+  sharedFact('g-wrong-label','wrong-label.test');
+  raw.exec("UPDATE usage_segments_v1 SET managed_target_label_at_time='其他名称' WHERE id='g-wrong-label'");
+  sharedFact('h-wrong-bucket','wrong-bucket.test');
+  raw.exec("UPDATE usage_segments_v1 SET quota_bucket_at_time='rest' WHERE id='h-wrong-bucket'");
+  sharedFact('i-wrong-channel','wrong-channel.test');
+  raw.exec("UPDATE usage_segments_v1 SET channel='backgroundMedia' WHERE id='i-wrong-channel'");
+  sharedFact('j-wrong-mode','wrong-mode.test');
+  raw.exec("UPDATE usage_segments_v1 SET mode='composite' WHERE id='j-wrong-mode'");
+  segment('wrong-target',week,'wrong-target.test');
+  segment('fallback',week,'fallback.test');
+  raw.exec("UPDATE usage_segments_v1 SET managed_target_id=NULL,managed_target_type=NULL,managed_target_value=NULL WHERE id='fallback'");
+  segment('subdomain-primary',week,'primary.subdomain.test');
+  segment('subdomain-alias',week,'alias.subdomain.test');
+  raw.exec(`UPDATE usage_segments_v1 SET managed_target_id='subdomain:subdomain.test',
+    managed_target_type='subdomain',managed_target_value='subdomain.test' WHERE id LIKE 'subdomain-%'`);
+  await publish(week);
+  assert.equal((await applyRestrictedReattributionForRequest(env,'p','request-representative')).durationSeconds,60);
+  const original=manifests.get(week);
+  const strict=correctionProjection(await project(week,week));
+  assert.equal(strict.days[0].complete,true);
+  assert.equal(strict.corrections.length,1);
+  const studyCell=row=>row.targetKey===target&&row.channel==='active'&&row.mode==='study'&&row.quotaBucket==='study';
+  const firstPeriods=new Set([week,week+'T10',week+'T11']);
+  const eligible=original.rows.filter(row=>studyCell(row)&&firstPeriods.has(row.periodKey));
+  assert.equal(eligible.length,3);
+  assert.ok(eligible.every(row=>row.fallbackDomain==='primary.test'));
+  await replaceCorrectionRows(original,row=>studyCell(row)&&firstPeriods.has(row.periodKey)?
+    {...row,fallbackDomain:'alias.test',segmentsCount:row.segmentsCount+1,lastSeenAt:null}:row);
+  assert.deepEqual(correctionProjection(await project(week,week)),strict);
+  assert.deepEqual(correctionProjection(await planCorrectionProject(original)),strict);
+  // 这个域名跨入 10 时但分得 0 秒，只有 11 时可以作为代表。
+  const representativeAt=(period,domain)=>row=>studyCell(row)&&row.periodKey===period?{...row,fallbackDomain:domain}:row;
+  await replaceCorrectionRows(original,representativeAt(week+'T11','zero-slice.test'));
+  assert.deepEqual(correctionProjection(await planCorrectionProject(original)),strict);
+  async function refused(label,update){
+    await replaceCorrectionRows(original,update);
+    for(const result of [await project(week,week),await planCorrectionProject(original)]){
+      assert.deepEqual(result.days[0].reasonCodes,['WEB_BASE_INCOMPLETE'],label);
+      assert.equal(result.corrections.length,0,label);
+    }
+  }
+  for(const [period,domain] of [
+    [week,'unknown.test'],[week,'zero-seconds.test'],[week,'wrong-target.test'],[week,'wrong-classification.test'],
+    [week,'wrong-label.test'],[week,'wrong-bucket.test'],[week,'wrong-channel.test'],[week,'wrong-mode.test'],
+    [week+'T10','other-hour.test'],[week+'T10','zero-slice.test'],
+  ]) await refused(domain,representativeAt(period,domain));
+  await refused('回退目标',row=>row.targetKey==='fallback:domain:fallback.test'?{...row,fallbackDomain:'alias.test'}:row);
+  await refused('非域名类型的受管目标',row=>row.targetKey==='subdomain:subdomain.test'?
+    {...row,fallbackDomain:'primary.subdomain.test'}:row);
+  // 容差核销了额外原段，但这条未发布原段不能证明代表域名。
+  sharedFact('unpublished-representative','unpublished.test');
+  await refused('未发布的代表域名',representativeAt(week,'unpublished.test'));
+  const {proof}=await readPlanPublication(original);
+  assert.equal(proof.excluded.id,'unpublished-representative');
+  assert.equal(proof.correctionStatsMatched,false);
+  console.log('PASS Guardian 同格受管代表域名日/小时差异、错目标/类/桶/模式/通道、零秒时格、回退及未发布成员隔离');
+}
 (async()=>{
   if(process.argv.includes('--restricted-retry'))return checkRestrictedRetry();
   if(process.argv.includes('--zero-only'))return checkZeroCorrections();
+  if(process.argv.includes('--correction-stats-metadata'))return checkCorrectionStatsMetadata();
+  if(process.argv.includes('--correction-representative-domains'))return checkCorrectionRepresentativeDomains();
   if(process.argv.includes('--extension-only'))return checkExtension();
   if(process.argv.includes('--gate-only'))return checkGate();
   // 各场景均有独立内存库及真实事务，默认运行时也要覆盖归类更正。
   if(process.argv.length===2){
-    for(const flag of ['--restricted-retry','--zero-only']){
+    for(const flag of ['--restricted-retry','--zero-only','--correction-stats-metadata','--correction-representative-domains']){
       require('node:child_process').execFileSync(process.execPath,[__filename,flag],{stdio:'inherit'});
     }
   }

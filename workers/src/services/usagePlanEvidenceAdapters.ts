@@ -2,6 +2,7 @@ import { applicationQuotaBucketsSeconds } from '@timeonchrome/app-runtime-contra
 import { buildAuditDeviceAccountFromSegments, compareDeviceAccountAudit } from '../../../extension/core/account-reconciliation-v2.js';
 import { hashDeviceAccountValue, validateDeviceAccountRows } from '../../../extension/core/device-account-v2.js';
 import { hashUsageSegmentContent } from '../../../extension/core/usage-segment-integrity.js';
+import { matchesWebCorrectionStats } from './accountReconciliationV2';
 import { canonicalHash, validSeconds, WEB_PLAN_TOLERANCE_SECONDS } from './usagePlanEvidence.mjs';
 import type { DeviceAccountManifestV2 } from './profileAccountsV2';
 import type { UsageAccountingCorrection } from './usageAccountingCorrections';
@@ -14,7 +15,7 @@ const projectionId=/^[a-zA-Z0-9:_-]{1,128}$/;
 const categories=new Set(['study','composite','unclassified','rest','blocked','other']);
 const explicitBuckets=new Set(['study','composite','rest','other']);
 type ExcludedFact={id:string;seconds:number};
-export type WebMembers={members:any[];excluded?:any;strictStatsMatched:boolean};
+export type WebMembers={members:any[];excluded?:any;correctionStatsMatched:boolean};
 const hash = /^[a-f0-9]{64}$/;
 const webCategory = (value: string) => ({
   pending_composite:'unclassified',restricted:'rest',restrictedEntertainment:'rest',rejected:'rest',
@@ -79,7 +80,7 @@ export async function readPublishedWebPlanMembers(scope:Scope,account:DeviceAcco
     const compared=compareDeviceAccountAudit({...account,totalSeconds:stats.totalSeconds},audit);
     if(!compared.rawFactHashMatched||compared.rawFactCountDelta!==0||compared.totalSecondsDelta!==0||
       compared.rowDifferenceCount!==0)return null;
-    return {members,excluded,strictStatsMatched:compared.matched};
+    return {members,excluded,correctionStatsMatched:matchesWebCorrectionStats(account,audit,compared,members)};
   } catch {return null;}
 }
 

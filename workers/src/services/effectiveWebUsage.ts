@@ -3,7 +3,7 @@ import {resolveEffectiveBucket,validateEffectiveUsageWeek,type EffectiveDay,type
 import {buildAuditDeviceAccountFromSegments,compareDeviceAccountAudit} from '../../../extension/core/account-reconciliation-v2.js';
 import {validateDeviceAccountRows} from '../../../extension/core/device-account-v2.js';
 import {splitSegmentByLocalHour} from '../../../extension/core/usage-segments.js';
-import {readRawSegments} from './accountReconciliationV2';
+import {matchesWebCorrectionStats,readRawSegments} from './accountReconciliationV2';
 import type {WebMembers} from './usagePlanEvidenceAdapters';
 import {readManifestAccountV2,type DeviceAccountManifestV2} from './profileAccountsV2';
 import {AUTO_RESTRICTED_REASON,correctionHourSlices,getBeijingWeekForTimestamp,listUsageAccountingCorrections,type UsageAccountingCorrection} from './usageAccountingCorrections';
@@ -208,7 +208,7 @@ export async function projectWeb(env:Env,childId:string,from:string,to:string,so
       const old=prior.filter(c=>c.date===h.date&&c.deviceId===h.device_id);
       if(!relevant.length&&!old.length)continue;
       const prepared=await planRead?.(h);
-      const account=prepared?prepared.account:await readManifestAccountV2(env,h.manifest_id);
+      const account=prepared?prepared.account:await readManifestAccountV2(env,h.manifest_id,true);
       if(!account||account.profileId!==childId||account.deviceId!==h.device_id||account.date!==h.date)throw new Error('WEB_HEAD_MISMATCH');
       const raw=prepared?prepared.proof?.members??prepared.raw:await readRawSegments(env,childId,h.device_id,h.date,account.generatedAt);
       const touches=(s:any)=>s.channel==='active'&&relevant.some(r=>applies(r,s));
@@ -217,13 +217,13 @@ export async function projectWeb(env:Env,childId:string,from:string,to:string,so
       if(prepared){
         const excluded=prepared.proof?.excluded;
         // 若被排除的账有更正规则或更正记录，不能把争议从计划中静默拿掉。
-        matched=!!prepared.proof&&(excluded
-          ?!touches(excluded)&&!old.some(change=>change.segmentId===excluded.id)
-          :prepared.proof.strictStatsMatched);
+        matched=!!prepared.proof?.correctionStatsMatched&&(!excluded||
+          !touches(excluded)&&!old.some(change=>change.segmentId===excluded.id));
       }else{
         const audit=await buildAuditDeviceAccountFromSegments(h.date,raw);
-        matched=compareDeviceAccountAudit({rows:account.rows,rawFactCount:account.rawFactCount,rawFactHash:account.rawFactHash,
-          statsHash:account.statsHash,totalSeconds:validateDeviceAccountRows(account.rows,h.date).totalSeconds},audit).matched;
+        const compared=compareDeviceAccountAudit({...account,
+          totalSeconds:validateDeviceAccountRows(account.rows,h.date).totalSeconds},audit);
+        matched=matchesWebCorrectionStats(account,audit,compared,raw);
       }
       if(!hit&&matched)continue;
       const result=deriveWebDay(matched?account:{...account,complete:false},raw,relevant,old);
