@@ -81,7 +81,7 @@ import { evaluateForcedUseReminderProgress } from './forced-use-reminder-progres
 
 export function decideForcedUseAccess({ policy, quotaFacts, quotaBucket, absoluteBlocks = [],
   advisoryWindow = null, reminderState = null, identityKey, dateKey, ruleKey,
-  forcedUsageSeconds } = {}) {
+  forcedUsageSeconds, restrictedEntry = false } = {}) {
   if (!policy?.enabled || !Array.isArray(absoluteBlocks)
     || absoluteBlocks.some(reason => typeof reason !== 'string' || !reason)
     || !Number.isInteger(policy.reminderIntervalMinutes)
@@ -107,15 +107,16 @@ export function decideForcedUseAccess({ policy, quotaFacts, quotaBucket, absolut
   const evaluated = evaluateForcedUsePolicy({ absoluteBlocks, quotas: selected.quotas,
     advisoryWindow, forcedUsageSeconds, reminderIntervalMinutes: policy.reminderIntervalMinutes });
   if (evaluated.action === 'block') return { ok: true, ...evaluated };
-  if (!evaluated.reasons.length) return { ok: true, action: 'allow', reasons: [] };
+  const reasons = restrictedEntry ? [...evaluated.reasons, 'restrictedEntry'] : evaluated.reasons;
+  if (!reasons.length) return { ok: true, action: 'allow', reasons: [] };
   if (!Number.isSafeInteger(forcedUsageSeconds) || forcedUsageSeconds < 0) {
     return { ok: false, action: 'block', reasons: ['forced_use_evidence_unavailable'] };
   }
   const progress = evaluateForcedUseReminderProgress({ state: reminderState, identityKey,
-    dateKey, ruleKey, reasons: evaluated.reasons, forcedUsageSeconds,
+    dateKey, ruleKey, reasons, forcedUsageSeconds,
     intervalMinutes: policy.reminderIntervalMinutes });
   if (!progress.ok) return { ok: false, action: 'block', reasons: [progress.reason] };
   return { ok: true, action: progress.action === 'none' ? 'allow' : 'confirm',
     kind: progress.action === 'none' ? null : progress.action,
-    reasons: evaluated.reasons, progress };
+    reasons, progress };
 }

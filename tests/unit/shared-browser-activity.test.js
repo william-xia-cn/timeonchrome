@@ -97,20 +97,36 @@ async function run() {
   const admission = { ok: true, sharedRuntimeV2: true, identityKey: 'fixture-child-device',
     dateKey: '2026-10-16', ruleKey: 'b'.repeat(64), policyIdentity: identity,
     action: 'confirm', reasons: ['timeWindow'], quotaBucket: 'rest' };
-  let bridgeOptions;
+  let bridgeOptions, local = false, independentSuspended = false, retireCount = 0, holdCoordinatorAck = null;
+  const coordinatorMessages = [];
+  let localChecks = 0, eligible = true, localAction = 'confirm', url = 'https://example.test/';
   const coordinator = createCoordinator({ enabled: true, readLease: () => 'scope-lease',
     request: async () => ({ ok: false }),
     tabs: { query: async () => [{ id: 1, windowId: 2, active: true, url: 'https://example.test/' }] },
     windows: { get: async () => ({ focused: true, state: 'normal' }) },
-    sample: async () => ({ active: true, key: 'scope-page', quotaBucket: 'rest' }),
-    readDecision: async () => ({ forcedAdmission: admission }),
+    sample: async () => ({ active: true, key: 'scope-page', quotaBucket: 'rest',
+      tabId: 1, windowId: 2, url, presentationEligible: eligible }),
+    onLocalConfirmation: async tab => { assert.equal(tab.id, 1); assert.equal(independentSuspended, false); localChecks++; },
+    readDecision: async () => ({ access: localAction === 'confirm' ? 'forced_confirmation' : 'allow', forcedAdmission: local
+      ? { ...admission, action: localAction, sharedRuntimeV2: false, localBudgetConfirmation: true, reasons: ['dailyRest', 'timeWindow'] }
+      : admission }),
     readModel: async () => ({ ok: true, policyIdentity: identity }),
     readRound: async () => ({ ok: true, roundId: null }),
-    retireRound: async () => ({ ok: true, retiredIndependentRoundId: null }),
-    resumeIndependent: async () => {},
-    sendActivity: async payload => ({ ok: true, receipt: { schemaVersion: 2, leaseId: payload.leaseId,
+    retireRound: async () => {
+      retireCount++;
+      independentSuspended = true;
+      return { ok: true, retiredIndependentRoundId: null };
+    },
+    resumeIndependent: async () => { independentSuspended = false; },
+    sendActivity: async payload => {
+      coordinatorMessages.push(payload);
+      if (holdCoordinatorAck && payload.status !== 'inactive') {
+        await new Promise(resolve => { holdCoordinatorAck.resolve = resolve; });
+      }
+      return { ok: true, receipt: { schemaVersion: 2, leaseId: payload.leaseId,
       acceptedSequence: payload.sequence, duplicate: false, stale: false, ownership: 'accepted',
-      retiredIndependentRoundId: payload.independentRoundId } }),
+      retiredIndependentRoundId: payload.independentRoundId } };
+    },
     createBridge: options => { bridgeOptions = options; return { inspect: () => ({ displayed: false }),
       poll: async () => ({ ok: true }), invalidate: async () => {} }; },
   });
@@ -122,6 +138,40 @@ async function run() {
   assert.equal(coordinator.hasConfirmation({ ...admission, ruleKey: 'c'.repeat(64) }), false, 'another rule needs confirmation');
   assert.equal(coordinator.hasConfirmation({ ...admission, reasons: ['timeWindow', 'dailyRest'] }), false,
     'new quota reason cannot reuse an earlier time-window-only grant');
+  assert.equal(independentSuspended, true);
+  local = true;
+  assert.equal((await coordinator.tick()).skipped, 'independent_confirmation');
+  assert.equal(localChecks, 1, 'an active page receives the local confirmation after handoff');
+  localAction = 'allow';
+  await coordinator.tick();
+  localAction = 'confirm';
+  eligible = false;
+  await coordinator.tick();
+  eligible = true;
+  url = 'https://example.test/old';
+  await coordinator.tick();
+  assert.equal(localChecks, 1, 'no confirmation for a grant, background page or changed URL');
+  url = 'https://example.test/';
+  assert.equal(independentSuspended, false, 'proof-only decision resumes the existing local prompt runtime');
+  assert.equal(coordinator.hasConfirmation(admission), false, 'the old shared confirmation is revoked');
+  assert.equal(coordinator.inspect().current, null, 'the old shared target cannot execute');
+  assert.equal(coordinatorMessages.at(-1).status, 'inactive', 'withdraws the previous receipt from the host');
+  assert.deepEqual(coordinatorMessages.at(-1).reasonCodes, [], 'a proof-only quota must never be sent to the old host');
+  await coordinator.tick();
+  assert.equal(retireCount, 1, 'polling again never retires a local confirmation');
+  assert.equal(localChecks, 2, 'repeat is rechecked on the same foreground page');
+  assert.equal(coordinatorMessages.length, 2, 'withdrawal is sent once');
+  local = false;
+  holdCoordinatorAck = {};
+  const inFlightCoordinator = coordinator.tick();
+  while (!holdCoordinatorAck.resolve) await new Promise(resolve => setImmediate(resolve));
+  await coordinator.releaseForLocalBudget();
+  holdCoordinatorAck.resolve();
+  assert.equal((await inFlightCoordinator).ok, false, 'in-flight shared ACK cannot regain control after local routing');
+  assert.equal(independentSuspended, false);
+  assert.equal(coordinator.inspect().activity.owned, false);
+  assert.equal(coordinatorMessages.at(-1).status, 'inactive');
+  assert(coordinatorMessages.at(-1).sequence > coordinatorMessages.at(-2).sequence);
   assert(!/closeCurrentSession|updateSession|storage\.(?:local|session)\.set|budgetedLocalSet/.test(source), 'observer cannot mutate accounting');
   console.log('[Shared Browser Activity] current V2 handoff, lease/late ACK, sampler and coordinator scope checks passed');
 }

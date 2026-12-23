@@ -1469,6 +1469,8 @@ this.__modeService = {
   {
     const sharedCore = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../extension/core/shared-forced-use-admission.js')).href);
     const forcedCore = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../extension/core/forced-use-policy.js')).href);
+    const localCore = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../extension/core/forced-use-admission.js')).href);
+    const planCore = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../extension/core/usage-plan-execution.js')).href);
     const days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
     const cfg = { enabled: true, mode: 'study', restrictedEntertainmentList: ['fixture.test'],
       autonomyConfig: { restrictedEntryConfirmationRequired: true, quotaOverrunConfirmationRequired: true },
@@ -1479,14 +1481,31 @@ this.__modeService = {
         advisoryWindowDailyMaxMinutes: null } };
     let confirmed = false;
     let sharedUsage = { ok: false };
-    const svc = loadModeService({ getConfig: async () => cfg, isSharedAccessRuntimeEnabled: () => true,
+    let selection = null;
+    let progress = null;
+    let localUsedSeconds = 0;
+    let independentProgressUnavailable = false;
+    let useShared = true;
+    const svc = loadModeService({ getConfig: async () => cfg, isSharedAccessRuntimeEnabled: () => useShared,
+      selectUsagePlanExecution: async () => selection,
+      usagePlanFacts: planCore.usagePlanFacts,
+      executionPlanQuotaFacts: planCore.executionPlanQuotaFacts,
       readForcedUsePolicy: forcedCore.readForcedUsePolicy,
       prepareSharedForcedUseAdmission: sharedCore.prepareSharedForcedUseAdmission,
+      prepareForcedUseAdmission: localCore.prepareForcedUseAdmission,
       hasApplicableSharedQuota: sharedCore.hasApplicableSharedQuota,
       hasSharedForcedUseConfirmation: () => confirmed,
-      ensureForcedUseContributions: async () => { throw Error('shared runtime cannot read an independent reminder counter'); },
-      evaluateQuotaState: async () => ({ ok: true, accountingVersion: 2, sharedRuntime: true,
-        sharedModel: { policy: { schemaVersion: 2 }, policyIdentity: { schemaVersion: 2, policyHash: 'a'.repeat(64) } },
+      ensureForcedUseContributions: async () => {
+        if (!selection?.proof) throw Error('ordinary shared runtime cannot read an independent reminder counter');
+        return { ok: true };
+      },
+      readForcedUseDay: async () => ({ ok: true, seconds: localUsedSeconds, byCauseSeconds: {} }),
+      readForcedUsePromptProgress: async () => {
+        if (independentProgressUnavailable) throw Error('session state unavailable');
+        return progress;
+      },
+      evaluateQuotaState: async () => ({ ok: true, accountingVersion: 2, sharedRuntime: useShared,
+        sharedModel: useShared ? { policy: { schemaVersion: 2 }, policyIdentity: { schemaVersion: 2, policyHash: 'a'.repeat(64) } } : null,
         config: cfg, calendar: { date: '2026-10-16' }, newState: {}, accountingUnavailable: true, usage: sharedUsage }) });
     const event = { type: 'ACCESS_OBSERVED', tabId: 8, windowId: 9, foreground: true,
       url: 'https://fixture.test/page', nowMs: Date.parse('2026-10-16T12:15:00+08:00') };
@@ -1509,6 +1528,49 @@ this.__modeService = {
       (await svc.handleModeEvent(event)).modeChange?.toMode, 'rest');
     cfg.unsafeList = ['fixture.test'];
     expect('blacklist remains enforceable with unknown statistics', (await svc.handleModeEvent(event)).reminder?.reason, 'unsafe');
+    cfg.unsafeList = [];
+    cfg.autonomyConfig.timeWindowAdvisoryEnabled = true;
+    cfg.forcedUsePolicyV1.quotaOverrunMinutes.dailyRest = 10;
+    selection = { date: '2026-10-16', revision: 17, minute: 735, fallback: false,
+      plan: { rest: [[800, 900]], composite: [], restSeconds: 300, weekRestSeconds: null },
+      balance: null, proof: { dayRestFloorSeconds: 300 } };
+    const local = await svc.handleModeEvent(event);
+    expect('proof-only reason routes to local confirmation despite shared grant', local.access, 'forced_confirmation');
+    expect('local confirmation does not delegate to shared ownership', local.forcedAdmission?.sharedRuntimeV2, undefined);
+    expect('proof-only, closed advisory window, and restricted entry confirm together',
+      local.forcedAdmission?.reasons, ['dailyRest', 'timeWindow', 'restrictedEntry']);
+    progress = localCore.confirmForcedUseAdmission(local.forcedAdmission, local.forcedAdmission, null).state;
+    expect('same local observation retains the grant', (await svc.handleModeEvent(event)).access, 'allow');
+    confirmed = false;
+    const originalPartial = selection;
+    selection = { ...selection, balance: { dayRemainingSeconds: 0, usedRestSeconds: 305 } };
+    const recovered = await svc.handleModeEvent(event);
+    expect('same local grant survives complete evidence without another Native entry',
+      [recovered.access, recovered.forcedAdmission.localBudgetConfirmation], ['allow', true]);
+    selection = { ...selection, revision: 18 };
+    expect('new plan cannot reuse the local grant after recovery',
+      (await svc.handleModeEvent(event)).access, 'forced_confirmation');
+    selection = originalPartial;
+    confirmed = true;
+    localUsedSeconds = 1800;
+    expect('local forced use repeats after the existing interval', (await svc.handleModeEvent(event)).forcedAdmission?.kind, 'repeat');
+    independentProgressUnavailable = true;
+    expect('progress read failure keeps ordinary shared restrictions without shipping the proof',
+      (await svc.handleModeEvent(event)).forcedAdmission?.reasons, ['timeWindow', 'restrictedEntry']);
+    selection = { ...selection, proof: { dayRestFloorSeconds: 900 } };
+    expect('the proved final limit blocks without reminder-progress lookup',
+      (await svc.handleModeEvent(event)).reminder?.reason, 'daily_rest_locked');
+    selection = { ...selection, proof: null };
+    expect('missing proof returns only independent shared reasons',
+      (await svc.handleModeEvent(event)).forcedAdmission?.reasons, ['timeWindow', 'restrictedEntry']);
+    useShared = false;
+    selection = { ...originalPartial, proof: { dayRestFloorSeconds: 900 } };
+    expect('standalone final limit survives unavailable reminder progress',
+      (await svc.handleModeEvent(event)).reminder?.reason, 'daily_rest_locked');
+    cfg.forcedUsePolicyV1.enabled = false;
+    selection = originalPartial;
+    expect('when forced use is disabled the first proven limit is final',
+      (await svc.handleModeEvent(event)).reminder?.reason, 'daily_rest_locked');
   }
   if (failed > 0) {
     console.error(`\n${failed} failed, ${passed} passed`);

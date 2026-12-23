@@ -53,7 +53,8 @@ import { recordAccessDiagnostic } from './infra/access-diagnostics.js';
 import { readForcedUsePolicy } from './core/forced-use-policy.js';
 import { isSharedAccessRuntimeEnabled, isSharedAccessRuntimeV2Enabled, readSharedAccessRuntime } from './product/shared-access-runtime.js';
 import { requestSharedForcedUseConfirmation, ensureSharedForcedUseConfirmation, clearSharedForcedUseContext,
-  configureSharedForcedUseCoordinatorV2, pollSharedForcedUseV2 } from './product/shared-forced-use-v2.js';
+  configureSharedForcedUseCoordinatorV2, pollSharedForcedUseV2,
+  releaseSharedForcedUseForLocalBudget } from './product/shared-forced-use-v2.js';
 import { hasSharedForcedUseRuntimeV2Capability, readNativeHostDiagnosticState, getDailyRestActivityLease,
   reportSharedBrowserActivity } from './infra/native-host-client.js';
 import { createDailyRestReminder } from './product/daily-rest-reminder.js';
@@ -154,6 +155,13 @@ const forcedUsePrompt = createForcedUsePromptRuntime({
     if (decision?.accountingUnavailable === true && decision.access === 'allow') {
       return { accountingUnavailable: true };
     }
+    if (prompt.admission.localBudgetConfirmation === true && (decision?.access === 'allow'
+      || decision?.access === 'confirmation'
+      || decision?.access === 'forced_confirmation' && (!decision.forcedAdmission?.localBudgetConfirmation
+        || decision.forcedAdmission.ruleKey !== prompt.admission.ruleKey
+        || JSON.stringify(decision.forcedAdmission.reasons) !== JSON.stringify(prompt.admission.reasons)))) {
+      return { accountingUnavailable: true };
+    }
     return decision?.access === 'forced_confirmation' ? decision.forcedAdmission : { action: 'block' };
   },
   onAccepted: async () => ({ ok: true }),
@@ -169,13 +177,18 @@ const forcedUsePrompt = createForcedUsePromptRuntime({
   },
 });
 const retireForcedUseGrants = async host => {
-  if (isSharedAccessRuntimeV2Enabled()) return clearSharedForcedUseContext(host);
+  const shared = isSharedAccessRuntimeV2Enabled();
+  if (shared) await clearSharedForcedUseContext(host);
   const result = await forcedUsePrompt.retireGrantsForHost(host).catch(() => ({ ok: false }));
-  if (result?.ok !== true) await markDerivedIncomplete({ irrecoverable: true });
+  if (!shared && result?.ok !== true) await markDerivedIncomplete({ irrecoverable: true });
   return result;
 };
-const requestAutonomyPrompt = input => input?.admission?.sharedRuntimeV2
-  ? requestSharedForcedUseConfirmation(input) : forcedUsePrompt.request(input);
+const requestAutonomyPrompt = async input => {
+  if (input?.admission?.sharedRuntimeV2) return requestSharedForcedUseConfirmation(input);
+  if (input?.admission?.localBudgetConfirmation === true && !await releaseSharedForcedUseForLocalBudget())
+    await forcedUsePrompt.resumeIndependent();
+  return forcedUsePrompt.request(input);
+};
 const ensureAutonomyGrant = (admission, host) => admission?.sharedRuntimeV2
   ? ensureSharedForcedUseConfirmation(admission) : forcedUsePrompt.ensureGrantForHost(admission, host);
 configureForcedUsePromptRequester(requestAutonomyPrompt, ensureAutonomyGrant, retireForcedUseGrants);
@@ -336,6 +349,8 @@ async function bootstrapServiceWorker(reason) {
           readDecision: tab => handleModeEvent({ type: 'ACCESS_OBSERVED', url: tab.url, domain: extractDomain(tab.url),
             tabId: tab.id, windowId: tab.windowId, foreground: true, monitoringEnabled: getSyncState().monitoringEnabled }),
           onAccepted: id => reevaluateTabById(id, { source: 'shared_forced_use_confirmed' }),
+          onLocalConfirmation: tab => reevaluateTabById(tab.id, { source: 'forced_use_periodic_review',
+            expectedUrl: tab.url, expectedWindowId: tab.windowId, requireForeground: true }),
           onBlocked: tab => reevaluateTabById(tab.id, { source: 'shared_forced_use_blocked' }) }) },
       allowed: async () => {
       const activation = await resolveActivationState();
@@ -1342,6 +1357,7 @@ async function reevaluateTabById(tabId, options = {}) {
   let targetUrl = tab.url;
 
   const foreground = await isForegroundTab(tab);
+  if (options.requireForeground && !foreground) return;
   const result = await dispatchModeEvent({
     type: 'ACCESS_OBSERVED',
     source: options.source || 'tabReevaluate',

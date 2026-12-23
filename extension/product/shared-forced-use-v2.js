@@ -14,11 +14,17 @@ export function ensureSharedForcedUseConfirmation(admission) {
   return Promise.resolve({ ok: hasSharedForcedUseConfirmation(admission) });
 }
 export function clearSharedForcedUseContext(host) { return coordinator?.clearHost(host) || Promise.resolve({ ok: true }); }
+export async function releaseSharedForcedUseForLocalBudget() {
+  if (!coordinator) return false;
+  await coordinator.releaseForLocalBudget();
+  return true;
+}
 
 export function createSharedForcedUseCoordinatorV2({ enabled = false, readDecision, readModel, readRound, retireRound,
   resumeIndependent, tabs = chrome.tabs, windows = chrome.windows, sample = readBrowserActiveActivity,
   sendActivity = reportSharedBrowserActivity, request = requestSharedReminderLifecycle,
   readLease = getSharedBrowserActivityLease, onAccepted = async () => {}, onBlocked = async () => {},
+  onLocalConfirmation = async () => {},
   createBridge = options => { const result = configureSharedReminderContentBridge(options);
     if (!result.ok) throw Error(result.errorCode); return result.bridge; }, effectsEnabled = false,
   readExecutionContext, readCloseCapability, executor } = {}) {
@@ -34,6 +40,14 @@ export function createSharedForcedUseCoordinatorV2({ enabled = false, readDecisi
       if (!tab || !/^https?:\/\//.test(tab.url || '')) return { ok: false };
       const decision = await readDecision(tab);
       const admission = decision?.forcedAdmission;
+      if (admission?.localBudgetConfirmation === true) {
+        current = null;
+        const prompt = decision.access === 'forced_confirmation' && admission.action === 'confirm'
+          && fact.active === true && fact.presentationEligible === true && fact.tabId === tab.id
+          && fact.windowId === tab.windowId && fact.url === tab.url;
+        return { independent: true, afterRelease: decision.access === 'reminder'
+          ? () => onBlocked(tab, decision) : prompt ? () => onLocalConfirmation(tab) : undefined };
+      }
       if (!admission?.ok || admission.sharedRuntimeV2 !== true || admission.action === 'block') {
         if (decision?.access === 'reminder') await onBlocked(tab, decision);
         return { ok: false };
@@ -126,6 +140,10 @@ export function createSharedForcedUseCoordinatorV2({ enabled = false, readDecisi
     async clearHost(host) {
       if (current?.tab?.url && new URL(current.tab.url).hostname === host) current = null;
       return { ok: true };
+    },
+    async releaseForLocalBudget() {
+      current = null;
+      await activity.releaseForLocalBudget();
     },
     async stop() { enabled = false; await activity.configure(false); await bridge.invalidate(); },
     inspect: () => ({ owned, current, activity: activity.inspect(), reminder: bridge.inspect() }),
