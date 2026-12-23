@@ -183,24 +183,52 @@ export function occupancy(day, usage) {
       ? null : Math.max(0,amountSeconds(day.budgets.rest.standard)-restSeconds)};
 }
 
+function verifiedBudgetConsumption(day,evidence) {
+  const confirmed=occupancy(day,evidence?.days?.[day.date]);
+  if(confirmed) return {restSeconds:confirmed.restSeconds,compositeSeconds:confirmed.actualCompositeSeconds};
+  const partial=evidence?.partialDays?.[day.date];
+  if(!partial) return null;
+  return {
+    restSeconds:partial.actualRestSeconds+Math.max(0,partial.borrowableSeconds-amountSeconds(day.budgets.composite.standard)),
+    compositeSeconds:partial.actualCompositeSeconds,
+  };
+}
+
 export async function projectBudgetProof(week, evidence, plan) {
   const date=plan.balance.date;
   let dayRestFloorSeconds=null, weekRestFloorSeconds=null, compositeFloorSeconds=null;
   for (const day of week.days) {
     if(day.date>date) break;
-    const confirmed=occupancy(day,evidence.days[day.date]);
-    const partial=evidence.partialDays?.[day.date];
-    if(!confirmed&&!partial) continue;
-    const rest=confirmed?.restSeconds ?? (partial.actualRestSeconds+
-      Math.max(0,partial.borrowableSeconds-amountSeconds(day.budgets.composite.standard)));
-    weekRestFloorSeconds=(weekRestFloorSeconds??0)+rest;
+    const verified=verifiedBudgetConsumption(day,evidence);
+    if(!verified) continue;
+    weekRestFloorSeconds=(weekRestFloorSeconds??0)+verified.restSeconds;
     if(day.date===date){
-      dayRestFloorSeconds=rest;
-      compositeFloorSeconds=confirmed?.actualCompositeSeconds??partial.actualCompositeSeconds;
+      dayRestFloorSeconds=verified.restSeconds;
+      compositeFloorSeconds=verified.compositeSeconds;
     }
   }
   const proof={planDigest:plan.digest,date,dayRestFloorSeconds,weekRestFloorSeconds,compositeFloorSeconds};
   return {...proof,digest:await canonicalHash(proof)};
+}
+
+export function budgetDisplayBounds(week,evidence,today) {
+  const days={};
+  let weekUsedSecondsLowerBound=null;
+  const remainingUpperBound=(cap,used)=>cap===null||used===null?null:Math.max(0,amountSeconds(cap)-used);
+  for(const day of week.days){
+    if(day.date>today) break;
+    const usedSecondsLowerBound=verifiedBudgetConsumption(day,evidence)?.restSeconds??null;
+    days[day.date]={usedSecondsLowerBound,
+      remainingSecondsUpperBound:remainingUpperBound(day.budgets.rest.standard,usedSecondsLowerBound)};
+    if(usedSecondsLowerBound!==null) weekUsedSecondsLowerBound=(weekUsedSecondsLowerBound??0)+usedSecondsLowerBound;
+  }
+  const weekRemainingSecondsUpperBound=remainingUpperBound(week.weekRest,weekUsedSecondsLowerBound);
+  const todayUpperBound=days[today]?.remainingSecondsUpperBound??null;
+  const todayUnlimited=week.days.find(day=>day.date===today)?.budgets.rest.standard===null;
+  const combined=Math.min(todayUpperBound??Infinity,weekRemainingSecondsUpperBound??Infinity);
+  return {days,weekUsedSecondsLowerBound,weekRemainingSecondsUpperBound,
+    todayAvailableSecondsUpperBound:days[today]&&Number.isFinite(combined)&&
+      (todayUpperBound!==null||todayUnlimited||combined===0)?combined:null};
 }
 
 export function budgetOverview(week, evidence, today, readOnlyExhaustion=false) {

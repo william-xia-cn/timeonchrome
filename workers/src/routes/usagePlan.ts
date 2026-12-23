@@ -2,7 +2,7 @@ import { json, verifyAccountToken, type Env } from '../db/middleware';
 import { migrateLegacyTimeWindows } from './profiles';
 import { initialTemplates, clock, addDays, monday, generatedWeek, legacyComparison, applies, PlanError, requirePlan, same } from '../services/usagePlanCalendar.mjs';
 import { assessBudgets, dayRules, materialize, planOperation, templateLibrary } from '../services/usagePlan.mjs';
-import { budgetOverview, canonicalHash, normalizeUsageEvidence, unavailable } from '../services/usagePlanEvidence.mjs';
+import { budgetDisplayBounds, budgetOverview, canonicalHash, normalizeUsageEvidence, unavailable } from '../services/usagePlanEvidence.mjs';
 import { applyBudgetDayEnd, decideBudgetRequest } from '../services/usagePlanLifecycle.mjs';
 
 import { readPublishedUsagePlanEvidence, type PublishedEvidenceEnv } from '../services/usagePlanPublishedEvidence';
@@ -127,11 +127,16 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
     if(budgetPreview) {
       const keys=request.method==='GET'&&weekKey<time.week?[time.week,weekKey]:[time.week];
       await Promise.all(keys.map(async key=>{
-        evidence[key]=await readPlanEvidence(env,accountId,profileId,key,time.today,now);
+        evidence[key]=await readPlanEvidence(env,accountId,profileId,key,time.today,now,
+          'available',false,undefined,false,request.method==='GET');
       }));
     }
     const snapshot = (state: typeof initial, rev: number, persisted: boolean) => {
       const decorate=(week: typeof initial.weeks[string])=>({...week,days:week.days.map(day=>({...day,...dayRules(state.templates,day)}))});
+      const occupancyFor=(key:string)=>({
+        ...budgetOverview(state.weeks[key],evidence[key],time.today,request.method==='GET'),
+        ...(request.method==='GET'?{displayBounds:budgetDisplayBounds(state.weeks[key],evidence[key],time.today)}:{}),
+      });
       return ({
       revision:rev, today:time.today, minute:time.minute, weekStart:time.week, selectedWeek:weekKey,
       week:decorate(state.weeks[weekKey]), weeks:[time.week,nextWeek].map(key => decorate(state.weeks[key])),
@@ -140,9 +145,9 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
       routineTemplate:applies(state.templates.routines,time.today),
       budgetTemplate:applies(state.templates.budgets,time.week),
       legacy:state.weeks[weekKey] ? legacyComparison(state.weeks[weekKey],config) : null,
-      occupancy:budgetPreview?budgetOverview(state.weeks[weekKey],evidence[weekKey],time.today,request.method==='GET'):'unconfirmed',
+      occupancy:budgetPreview?occupancyFor(weekKey):'unconfirmed',
       occupancyByWeek:budgetPreview?Object.fromEntries([...new Set([time.week,nextWeek,weekKey])].map(key=>
-        [key,budgetOverview(state.weeks[key],evidence[key],time.today,request.method==='GET')])):undefined,
+        [key,occupancyFor(key)])):undefined,
       budgetPreview,
       });
     };

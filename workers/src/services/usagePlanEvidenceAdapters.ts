@@ -46,6 +46,7 @@ export async function readPublishedWebPlanMembers(scope:Scope,account:DeviceAcco
     account.committedAt>scope.now||!validSeconds(account.rawFactCount)||raw.length>20000||
     raw.length<account.rawFactCount||raw.length>account.rawFactCount+1||
     new Set(raw.map(row=>row?.id)).size!==raw.length||raw.some(row=>!validFact(row,scope,account)))return null;
+  if(account.rawFactCount===0&&(!account.manifestVerified||raw.length!==0))return null;
   const stats=validateDeviceAccountRows(account.rows,account.date);
   if(!stats.ok||await hashDeviceAccountValue(account.rows)!==account.statsHash)return null;
 
