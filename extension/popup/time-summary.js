@@ -3,6 +3,7 @@ const duration = minutes => minutes<60 ? minutes+' 分钟' : Math.floor(minutes/
 const range = row => clock(row.start)+'–'+clock(row.end);
 const fmt = seconds => seconds===Infinity ? '不限' : !Number.isFinite(seconds) ? '待同步' :
   Math.floor(seconds/60)+(seconds%60?' 分 '+seconds%60+' 秒':' 分钟');
+const hasBound = seconds => Number.isSafeInteger(seconds) && seconds>=0;
 const isFree = row => !!row?.open?.includes('rest');
 
 export function readSlots(snapshot, following=[]) {
@@ -43,8 +44,9 @@ function line(parent,label,value,cls) {
   node(row,'strong',value);
   return row;
 }
-function meter(parent,name,used,limit) {
-  line(parent,name,fmt(used)+' / '+(limit===null?'不限':fmt(limit*60)));
+function meter(parent,name,used,limit,lowerBound) {
+  const usedText=used==null && hasBound(lowerBound) ? '至少 '+fmt(lowerBound)+' · 待核' : fmt(used);
+  line(parent,name,usedText+' / '+(limit===null?'不限':fmt(limit*60)));
   if(limit>0 && used!=null) {
     const progress=node(parent,'progress');
     progress.max=limit*60;
@@ -79,8 +81,11 @@ function render(data,slots) {
   const day=data.days.find(day=>day.date===today);
   const actual=usage?.[today], spent=occupancy.days[today];
   renderSlots(data,slots);
+  const bounds=occupancy.displayBounds;
   renderBudget(availableBudget(data),spent.dailyRemainingSeconds,occupancy.weekRemainingSeconds,
-    spent.restSeconds,day.budgets.rest.standard,occupancy.weekUsedSeconds,week.weekRest);
+    spent.restSeconds,day.budgets.rest.standard,occupancy.weekUsedSeconds,week.weekRest,
+    {available:bounds?.todayAvailableSecondsUpperBound,dayUsed:bounds?.days?.[today]?.usedSecondsLowerBound,
+      weekUsed:bounds?.weekUsedSecondsLowerBound});
   renderActual({...spent,computerStudySeconds:actual?.computerStudySeconds});
 }
 
@@ -100,15 +105,17 @@ function renderActual(actual) {
   }
 }
 
-function renderBudget(remaining,daily,weekly,dayUsed,dayLimit,weekUsed,weekLimit) {
+function renderBudget(remaining,daily,weekly,dayUsed,dayLimit,weekUsed,weekLimit,bounds={}) {
   const budget=byId('time-balance');
   budget.className='';
   budget.replaceChildren();
-  line(budget,'今天还可支配的休息预算',fmt(remaining),'budget-hero');
+  const pending=remaining==null && hasBound(bounds.available);
+  line(budget,pending?'今日休息余额上限':'今天还可支配的休息预算',
+    pending?'最多 '+fmt(bounds.available)+' · 待核':fmt(remaining),'budget-hero');
   if(remaining!=null && weekly===remaining && daily>remaining)
     node(budget,'small','受本周休息预算限制');
-  meter(budget,'今日已消费',dayUsed,dayLimit);
-  meter(budget,'本周已消费',weekUsed,weekLimit);
+  meter(budget,'今日已消费',dayUsed,dayLimit,bounds.dayUsed);
+  meter(budget,'本周已消费',weekUsed,weekLimit,bounds.weekUsed);
 }
 
 function pendingSection(id,title) {

@@ -19,6 +19,10 @@
     if (!Number.isFinite(value)) return '待核';
     return Math.floor(value / 60) + ' 分钟' + (value % 60 ? ' ' + value % 60 + ' 秒' : '');
   }
+  function budgetDisplay(value, bound, direction) {
+    if (Number.isFinite(value) || !Number.isSafeInteger(bound) || bound < 0) return seconds(value);
+    return direction + ' ' + seconds(bound) + ' · 待核';
+  }
   function parseTime(value) {
     const parsed = /^(\d{1,2}):([0-5]\d)$/.exec(value);
     const result = parsed ? Number(parsed[1]) * 60 + Number(parsed[2]) : NaN;
@@ -1197,8 +1201,10 @@
       if (category === 'rest') rows.push(
         ['实际休息', ...items.map(view => count(view, 'actualRestSeconds'))],
         ['复合借用', ...items.map(view => count(view, 'borrowedSeconds'))],
-        ['休息预算已用', ...items.map(view => count(view, 'restSeconds'))],
-        ['当日预算剩余', ...items.map((view, i) => bands[i].standard === null ? '不限' : count(view, 'dailyRemainingSeconds'))]);
+        ['休息预算已用', ...items.map((view, i) => view?.status === 'future' ? '未开始' :
+          budgetDisplay(view?.restSeconds, evidence?.displayBounds?.days?.[planDays[i].date]?.usedSecondsLowerBound, '至少'))],
+        ['当日预算剩余', ...items.map((view, i) => bands[i].standard === null ? '不限' : view?.status === 'future' ? '未开始' :
+          budgetDisplay(view?.dailyRemainingSeconds, evidence?.displayBounds?.days?.[planDays[i].date]?.remainingSecondsUpperBound, '最多'))]);
       else rows.push(['复合已用', ...items.map(view => count(view, 'actualCompositeSeconds'))]);
     }
     if (category === 'composite') rows.push(['操作', ...planDays.map((day, i) => editable(day.date)
@@ -1218,13 +1224,18 @@
     const weekSource = versionList('budget').findLast(version => version.start <= week);
     section.append(periodHeader('实际周预算', weekSource?.templateName || '当前预算'));
     const stats = node('div', undefined, 'tm-metrics');
-    stats.append(metric('已确认周占用', seconds(evidence?.weekUsedSeconds)),
-      metric('周余额', model.week.weekRest === null ? '不限' : seconds(evidence?.weekRemainingSeconds)));
+    const bounds = evidence?.displayBounds;
+    const weekUsed = budgetDisplay(evidence?.weekUsedSeconds, bounds?.weekUsedSecondsLowerBound, '至少');
+    stats.append(metric(weekUsed.startsWith('至少') ? '周占用' : '已确认周占用', weekUsed),
+      metric('周余额', model.week.weekRest === null ? '不限' :
+        budgetDisplay(evidence?.weekRemainingSeconds, bounds?.weekRemainingSecondsUpperBound, '最多')));
     if (week === model.weekStart) {
       const today = model.week.days.find(day => day.date === model.today);
       const unlimited = evidence?.days?.[model.today]?.status === 'confirmed' &&
         today?.budgets?.rest?.standard === null && model.week.weekRest === null;
-      stats.append(metric('今天还能用', unlimited ? '不限' : seconds(evidence?.todayAvailableSeconds)));
+      const todayAvailable = budgetDisplay(evidence?.todayAvailableSeconds, bounds?.todayAvailableSecondsUpperBound, '最多');
+      stats.append(metric(todayAvailable.startsWith('最多') ? '今日休息余额上限' : '今天还能用',
+        unlimited ? '不限' : todayAvailable));
     }
     if (week < model.weekStart) {
       stats.prepend(metric('整周休息预算', minutes(model.week.weekRest)));

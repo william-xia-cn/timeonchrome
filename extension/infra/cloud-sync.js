@@ -66,7 +66,7 @@ import { resolveActivationState } from '../core/activation-gate.js';
 import { runV1StorageMaintenance } from './storage-maintenance.js';
 import { drainUsageSettlementJournal, reconcileUsageLedger } from '../core/usage-segments.js';
 import { budgetedLocalSet, runStorageMutation, withoutStorageMaintenance } from './storage-budget.js';
-import { createLedgerBindingIsolation } from './ledger-binding.js';
+import { createLedgerBindingIsolation, sameLedgerBinding } from './ledger-binding.js';
 import { closeCurrentSession, getSession as getTimingSession, runSessionCommit, recordBindingCutover } from '../runtime/session.js';
 import { closeMediaSession, getMediaSessions, runMediaBindingChange } from '../runtime/media-session.js';
 import { isSyncRetryCandidate } from './sync-retry-policy.js';
@@ -2868,12 +2868,69 @@ async function runExclusiveSegmentUpload(lane, task, resultForSkip = makeUploadP
 }
 
 async function uploadDeviceAccountV2Shadow(pkg, options = {}) {
-  return runBindingScopedUpload(() => uploadDeviceAccountV2ForBinding(pkg, options));
+  return runBindingScopedUpload(scope => uploadDeviceAccountV2ForBinding(pkg, { ...options, scope }));
+}
+
+function isEmptyUsageDatePackage(pkg) {
+  const source = pkg.deviceAccountSnapshot || pkg;
+  return pkg.summary && !source.segmentPayloads?.length && buildDeviceAccountRows(source).length === 0;
+}
+
+async function readEmptyUsageDay(date, scope) {
+  // A positive account may be published later in the same day.  This proves
+  // only the state at capture, using the same date as the ledger and Guardian.
+  if (date !== getDateKey()) return null;
+  const [snapshot, session] = await Promise.all([
+    buildUsageDateSyncSnapshot(date, { checkEmptyDay: true }),
+    chrome.storage.session.get('session_v1'),
+  ]);
+  const prior = snapshot.priorAccount;
+  if (date !== getDateKey() || date !== new Date(snapshot.capturedAt + 8 * 3600000).toISOString().slice(0, 10) ||
+      !sameLedgerBinding(snapshot.repairBindingScope, scope) ||
+      !snapshot.rawIndexComplete || snapshot.evidenceLoss || snapshot.emptyDayBlocked || snapshot.hasMaterializedStats ||
+      session.session_v1?.state === 'ACTIVE' ||
+      snapshot.compactedFactCount !== 0 || snapshot.segmentIds.length ||
+      snapshot.dailyPayload?.domains?.length || snapshot.targetPayload?.targets?.length ||
+      snapshot.hourlyPayloads.some(payload => payload?.domains?.length) ||
+      snapshot.hourlyTargetPayloads.some(payload => payload?.targets?.length) ||
+      prior && (prior.rowCount !== 0 || prior.rawFactCount !== 0 || prior.lossCount !== 0 || prior.complete !== true)) return null;
+  return snapshot;
+}
+
+async function prepareEmptyUsageDay(pkg, scope) {
+  if (pkg.hadMaterializedStats) return null;
+  const before = await readEmptyUsageDay(pkg.date, scope);
+  if (!before || before.priorAccount?.status === 'published') return null;
+
+  const query = '?date=' + encodeURIComponent(pkg.date);
+  const [remote, integrity] = await Promise.all([
+    cloudRequest('GET', '/device/accounts/v2/status' + query, null, 1),
+    getRemoteUsageDateIntegrity(pkg.date),
+  ]);
+  const prior = before.priorAccount;
+  const matchingRetry = prior && remote?.found === true && remote.revision === prior.revision &&
+    remote.manifestHash === prior.manifestHash && remote.statsHash === prior.statsHash &&
+    remote.rawFactHash === prior.rawFactHash && remote.complete === true && remote.lossCount === 0 &&
+    (remote.publishedRevision === null || remote.publishedRevision === remote.revision);
+  if (remote?.success !== true || remote.date !== pkg.date || !(remote.found === false || matchingRetry) ||
+      integrity?.date !== pkg.date || integrity.profileId !== scope.profileId || integrity.deviceId !== scope.deviceId ||
+      !Object.keys(pkg.summary).every(key => integrity[key]?.count === 0 && integrity[key]?.seconds === 0)) return null;
+
+  // The network checks can overlap foreground settlement. Re-read inside its
+  // existing serialization boundary before reserving the zero revision.
+  const prepared = await runSessionCommit(async () => {
+    const current = await readEmptyUsageDay(pkg.date, scope);
+    if (!current || current.priorAccountRevision !== before.priorAccountRevision ||
+        current.priorAccountManifestHash !== before.priorAccountManifestHash) return null;
+    return prepareDeviceAccountV2Upload(current);
+  });
+  return prepared?.manifest ? prepared : null;
 }
 
 let deviceAccountPreparationTail = Promise.resolve();
-function prepareDeviceAccountWithRepairGuard(pkg) {
+function prepareDeviceAccountWithRepairGuard(pkg, uploadScope) {
   const task = deviceAccountPreparationTail.then(async () => {
+    if (uploadScope && isEmptyUsageDatePackage(pkg)) return prepareEmptyUsageDay(pkg, uploadScope);
     const repair = pkg.deviceAccountSnapshot;
     if (!repair) return prepareDeviceAccountV2Upload(pkg, rebuildFrozenUsageDatePayloads);
     const keys = ['device_account_v2_state', 'ledger_binding_scope_v1'];
@@ -2898,7 +2955,7 @@ function prepareDeviceAccountWithRepairGuard(pkg) {
   return task;
 }
 
-async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false } = {}) {
+async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false, scope } = {}) {
   const result = { date: pkg?.date || null, uploaded: 0, skipped: !enabled, failed: 0, error: null };
   if (!enabled || !pkg?.date) return result;
   let prepared = null;
@@ -2907,8 +2964,12 @@ async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false } = {}) {
       return { ...result, skipped: true, reason: 'published_evidence_reclaimed' };
     if (pkg.evidenceLoss) return { ...result, skipped: true, reason: 'DEVICE_ACCOUNT_REBUILD_EVIDENCE_LOST' };
     if (pkg.deviceAccountRepairBlocked) throw new Error('DEVICE_ACCOUNT_FROZEN_REPAIR_UNVERIFIED');
-    prepared = await prepareDeviceAccountWithRepairGuard(pkg);
-    if (!prepared) return { ...result, skipped: true, reason: 'stale_device_account_repair' };
+    prepared = await prepareDeviceAccountWithRepairGuard(pkg, scope);
+    if (!prepared) {
+      const reason = scope && isEmptyUsageDatePackage(pkg)
+        ? 'empty_usage_day_not_publishable' : 'stale_device_account_repair';
+      return { ...result, skipped: true, reason };
+    }
     result.revision = prepared.manifest.revision;
     result.complete = prepared.manifest.complete;
     if (prepared.skipped) {
@@ -2997,6 +3058,7 @@ async function buildUsageDateUploadPackage(date) {
     });
     throw error;
   });
+  const hadMaterializedStats = snapshot.hasMaterializedStats;
   const hoursNeedingRepair = snapshot.hourKeys.filter((hourKey, index) =>
     sumStatsDomainsSeconds(snapshot.hourlyPayloads[index]?.domains) <= 0 ||
     sumTargetPayloadSeconds(snapshot.hourlyTargetPayloads[index]?.targets) <= 0
@@ -3031,6 +3093,7 @@ async function buildUsageDateUploadPackage(date) {
 
   return {
     date,
+    hadMaterializedStats,
     segments,
     segmentIds,
     pendingSegmentIds,
@@ -3551,6 +3614,9 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
     for (const part of ['segments', 'stats', 'hourlyStats', 'targetStats', 'hourlyTargetStats']) {
       result[part].skipped = true;
     }
+    if (!fullSegmentRepair && isEmptyUsageDatePackage(pkg)) {
+      result.deviceAccountV2 = await uploadDeviceAccountV2Shadow(pkg, { enabled });
+    }
     return result;
   }
 
@@ -3742,11 +3808,13 @@ async function retryPendingDeviceAccountsV2Shadow({ enabled = false } = {}) {
   if (!enabled || !syncState.deviceToken || syncState.monitoringEnabled === 0) {
     return { attempted: 0, uploaded: 0, failed: 0, skipped: true, results: [] };
   }
-  const dates = (await getPendingDeviceAccountV2Dates()).slice(0, 2);
-  const result = { attempted: dates.length, uploaded: 0, failed: 0, skipped: dates.length === 0, results: [] };
+  const dates = await getPendingDeviceAccountV2Dates();
+  const result = { attempted: 0, uploaded: 0, failed: 0, skipped: true, results: [] };
   for (const date of dates) {
+    if (result.attempted >= 2) break;
     try {
       const pkg = await buildUsageDateUploadPackage(date);
+      if (date !== getDateKey() && isEmptyUsageDatePackage(pkg)) continue;
       const attempt = await uploadDeviceAccountV2Shadow(pkg, { enabled: true });
       result.results.push(attempt);
       result.uploaded += attempt.uploaded;
@@ -3755,6 +3823,8 @@ async function retryPendingDeviceAccountsV2Shadow({ enabled = false } = {}) {
       result.failed++;
       result.results.push({ date, uploaded: 0, failed: 1, error: normalizeUploadErrorCode(error) });
     }
+    result.attempted++;
+    result.skipped = false;
   }
   return result;
 }

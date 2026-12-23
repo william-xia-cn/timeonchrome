@@ -281,6 +281,15 @@ export async function publishCommittedDeviceAccountV2(
   return publishDeviceAccountWithEvidenceV2(env,candidate);
 }
 
+function zeroPublicationConflict(profile:string,date:string,device:string) {
+  return `EXISTS (SELECT 1 FROM usage_segments_v1
+    WHERE profile_id=${profile} AND date=${date} AND device_id=${device})
+    OR EXISTS (SELECT 1 FROM device_account_heads_v2 h
+      LEFT JOIN device_account_manifests_v2 m ON m.id=h.manifest_id
+      WHERE h.profile_id=${profile} AND h.date=${date} AND h.device_id=${device}
+      AND (m.id IS NULL OR m.raw_fact_count>0 OR m.row_count>0))`;
+}
+
 /** 受控补救证据与发布共用 D1 批次。普通上传仍以已提交的清单进入。 */
 export async function publishDeviceAccountWithEvidenceV2(
   env:Env,candidate:DeviceAccountManifestV2,prelude:D1PreparedStatement[]=[]
@@ -300,6 +309,15 @@ export async function publishDeviceAccountWithEvidenceV2(
       publishedRevision: existingHead.revision,
       publishedAt: existingHead.publishedAt,
     };
+  }
+
+  const zeroPublication=candidate.rawFactCount===0&&candidate.rows.length===0;
+  if(zeroPublication){
+    if(!candidate.complete||candidate.lossCount!==0||candidate.rawFactHash!==await hashDeviceAccountValue([]))
+      throw new Error('DEVICE_ACCOUNT_ZERO_INCOMPLETE');
+    const conflict=await env.DB.prepare(`SELECT (${zeroPublicationConflict('?1','?2','?3')}) AS present`)
+      .bind(profileId,candidate.date,deviceId).first<number>('present');
+    if(conflict!==0)throw new Error('DEVICE_ACCOUNT_ZERO_CONFLICT');
   }
 
   const headRows = await readDeviceHeadsForDate(env, profileId, candidate.date);
@@ -338,6 +356,11 @@ export async function publishDeviceAccountWithEvidenceV2(
   const eventId = crypto.randomUUID();
   const dayChunks = await splitDeviceAccountRows(dayAccount.rows);
 
+  // 再在写批次中复核零发布。若冲突，不创建日代际，后续日头外键使整批回滚。
+  const dayGenerationValues=zeroPublication
+    ?`SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16
+      WHERE NOT (${zeroPublicationConflict('?2','?3','?17')})`
+    :'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
   await env.DB.batch([
     ...prelude,
     env.DB.prepare(
@@ -345,13 +368,14 @@ export async function publishDeviceAccountWithEvidenceV2(
         (id, profile_id, date, week_start, generation, as_of, device_count,
          device_version_vector_json, row_count, chunk_count, rows_hash, total_seconds,
          total_hash, complete, incomplete_devices_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       ${dayGenerationValues}`
     ).bind(
       dayGenerationId, profileId, candidate.date, weekStart, dayGeneration, dayAccount.asOf,
       dayAccount.deviceVersionVector.length, canonicalDeviceAccountJson(dayAccount.deviceVersionVector),
       dayAccount.rows.length, dayChunks.length, await hashDeviceAccountValue(dayAccount.rows),
       dayAccount.totalSeconds, dayAccount.totalHash,
-      dayAccount.complete ? 1 : 0, canonicalDeviceAccountJson(dayAccount.incompleteDevices), now
+      dayAccount.complete ? 1 : 0, canonicalDeviceAccountJson(dayAccount.incompleteDevices), now,
+      ...(zeroPublication?[deviceId]:[])
     ),
     ...dayChunks.map((chunk) => env.DB.prepare(
       `INSERT INTO profile_account_day_chunks_v2

@@ -3,7 +3,7 @@ import { readBody, readPlanEvidence, reply } from './usagePlan';
 import { readScope, saveBoundWeek, type Binding, type ExecutionEnv, usagePlanTransport } from './usagePlanExecution';
 import { addDays, clock, monday, PlanError, requirePlan, same } from '../services/usagePlanCalendar.mjs';
 import { dayRules } from '../services/usagePlan.mjs';
-import { budgetOverview, canonicalHash, validSeconds } from '../services/usagePlanEvidence.mjs';
+import { budgetDisplayBounds, budgetOverview, canonicalHash, validSeconds } from '../services/usagePlanEvidence.mjs';
 import { CONTRACT, projectUsagePlanExecution } from '../services/usagePlanExecution.mjs';
 import { usagePlanExecutionProfiles } from '../services/usagePlanTarget';
 import { adjustUsagePlanWeek } from '../services/usagePlanWeek.mjs';
@@ -46,9 +46,9 @@ export async function handleUsagePlanWeek(request:Request,env:ExecutionEnv,now=D
     const state={templates:JSON.parse(owner.templates),
       weeks:Object.fromEntries(rows.map(row=>[row.week_start,JSON.parse(row.data_json)]))};
     const source=transport==='https'?'published':'available';
-    const evidenceFor=(key:string,display=false)=>readPlanEvidence(env,owner.account_id,binding.profileId,key,time.today,now,
-      source,false,undefined,display);
-    const evidence=await evidenceFor(weekStart,true);
+    const evidenceFor=(key:string,display=false,displayBounds=false)=>readPlanEvidence(env,owner.account_id,binding.profileId,key,time.today,now,
+      source,false,undefined,display,displayBounds);
+    const evidence=await evidenceFor(weekStart,true,request.method==='GET');
     const currentEvidence=weekStart===time.week?evidence:await evidenceFor(time.week);
     const identityScope={childId:binding.profileId,bindingId:binding.deviceId};
     const basis=(input: typeof evidence)=>[input.fingerprint,input.executionSequence??null,input.writeGuard??null];
@@ -72,7 +72,9 @@ export async function handleUsagePlanWeek(request:Request,env:ExecutionEnv,now=D
         await projectUsagePlanExecution({scope:identityScope,policyVersion:owner.policy_version,storedRevision:rev,
           state:next,time,evidence:currentEvidence}):null;
       return {cursor:viewCursor,today:time.today,minute:time.minute,weekStart,week:{...week,days},days,
-        defaultRoutine:days[0].defaultRoutine,occupancy,balance:execution?.balance??null,
+        defaultRoutine:days[0].defaultRoutine,
+        occupancy:body?occupancy:{...occupancy,displayBounds:budgetDisplayBounds(week,evidence,time.today)},
+        balance:execution?.balance??null,
         executionRevision:body&&request.method==='POST'?null:execution?.revision??null,usage:evidence.displayUsage??{}};
     };
     const readAgain=()=>readScope(env,binding,time.week,weekStart);

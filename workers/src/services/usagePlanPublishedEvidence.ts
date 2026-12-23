@@ -12,7 +12,7 @@ export type PublishedEvidenceEnv=Env & {
   RUNTIME_COMPUTER_USAGE?:{fetch?(request:Request):Promise<Response>};
 };
 type Scope={accountId:string;profileId:string;weekStart:string;through:string};
-type Head={date:string;device_id:string;manifest_id:string;revision:number;raw_fact_hash:string;stats_hash:string;generated_at:number};
+type Head={date:string;device_id:string;manifest_id:string;revision:number;raw_fact_hash:string;stats_hash:string;generated_at:number;zero_has_raw:number};
 type Device={id:string;created_at:number;unbound_at:number|null;last_seen:number|null};
 type Limits={signal:AbortSignal;deadline:number};
 type Sequence={through_date:string;fingerprint:string;sequence:number};
@@ -31,8 +31,12 @@ async function readWebBasis(env:PublishedEvidenceEnv,scope:Scope,withSequence=fa
       LEFT JOIN effective_web_clock_v1 k ON k.profile_id=p.id
       LEFT JOIN effective_web_week_v1 w ON w.profile_id=p.id AND w.week=?3
       WHERE p.account_id=?1 AND p.id=?2`).bind(accountId,profileId,weekStart),
-    env.DB.prepare(`SELECT date,device_id,manifest_id,revision,raw_fact_hash,stats_hash,generated_at FROM device_account_heads_v2
-      WHERE profile_id=? AND date BETWEEN ? AND ? ORDER BY date,device_id LIMIT 65`).bind(profileId,weekStart,through),
+    env.DB.prepare(`SELECT h.date,h.device_id,h.manifest_id,h.revision,h.raw_fact_hash,h.stats_hash,h.generated_at,
+      CASE WHEN m.raw_fact_count=0 THEN EXISTS (
+        SELECT 1 FROM usage_segments_v1 s WHERE s.profile_id=h.profile_id AND s.device_id=h.device_id AND s.date=h.date
+      ) ELSE 0 END AS zero_has_raw
+      FROM device_account_heads_v2 h LEFT JOIN device_account_manifests_v2 m ON m.id=h.manifest_id
+      WHERE h.profile_id=? AND h.date BETWEEN ? AND ? ORDER BY h.date,h.device_id LIMIT 65`).bind(profileId,weekStart,through),
     env.DB.prepare(`SELECT id,created_at,unbound_at,last_seen FROM devices
       WHERE profile_id=? AND (created_at IS NULL OR created_at<?) ORDER BY id LIMIT 129`)
       .bind(profileId,dayStart(through)+DAY),
@@ -135,7 +139,7 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
       await Promise.all(web.heads.slice(offset,offset+6).map(publication));
   }
   const [app,effective]=await Promise.all([
-    application(env,scope,webActivated,undefined,limits,display,forExecution&&includeBudgetProof),
+    application(env,scope,webActivated,undefined,limits,display,includeBudgetProof),
     projectWeb(env,scope.profileId,scope.weekStart,scope.through,undefined,false,publication),
     prefetch(),
   ]);
@@ -155,7 +159,9 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
     if(account.generatedAt!==head.generated_at)throw Error('PLAN_WEB_PUBLICATION_UNAVAILABLE');
     const corrections=effective.corrections.filter(row=>row.date===head.date&&row.deviceId===head.device_id);
     const dayScope={accountId:scope.accountId,profileId:scope.profileId,date:head.date,effectiveRevision,now};
-    const blocked=[...effective.affected].some(([source,day])=>source.manifestId===head.manifest_id&&!day.complete);
+    // 空发布覆盖的同设备日有任何后到原段，就必须等新发布重新核定。
+    const blocked=head.zero_has_raw!==0||
+      [...effective.affected].some(([source,day])=>source.manifestId===head.manifest_id&&!day.complete);
     const data=blocked?null:await adaptPublishedWebPlanFacts(dayScope,{account,head:{manifestId:head.manifest_id,revision:head.revision,
       rawFactHash:head.raw_fact_hash,statsHash:head.stats_hash},raw,proof,corrections,effectiveRevision,coverageVerified:true});
     webManifests.set(head.manifest_id,data);
@@ -182,7 +188,7 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
     const appManifest=appDay&&await adaptPublishedApplicationPlanFacts(dayScope,{snapshot:appDay,accountId:scope.accountId,
       profileId:scope.profileId,date,scope:'all',effectiveRevision,authorityVerified:true});
     // 缺其他分配的发布时只提供独立下限，不能提升整日覆盖或进入原有的摘要、统计和预览。
-    const partial=forExecution&&includeBudgetProof&&appDay===null?app.days[index].lowerBoundSnapshot:null;
+    const partial=includeBudgetProof&&appDay===null?app.days[index].lowerBoundSnapshot:null;
     const partialApplication=partial&&await adaptPublishedApplicationPlanFacts(dayScope,{snapshot:partial,accountId:scope.accountId,
       profileId:scope.profileId,date,scope:'all',effectiveRevision,authorityVerified:true});
     const manifests=heads.map(head=>webManifests.get(head.manifest_id)).filter(item=>item!=null);

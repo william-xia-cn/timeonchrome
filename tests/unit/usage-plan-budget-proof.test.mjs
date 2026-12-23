@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { canonicalHash, normalizeUsageEvidence, projectBudgetProof } from '../../workers/src/services/usagePlanEvidence.mjs';
+import { budgetDisplayBounds, budgetOverview, canonicalHash, normalizeUsageEvidence, projectBudgetProof } from '../../workers/src/services/usagePlanEvidence.mjs';
 
 const first='2026-12-21', today='2026-12-22';
 const now=Date.parse(today+'T13:00:00+08:00');
@@ -78,5 +78,48 @@ assert.deepEqual(await project([sourceDay(first,[moreTolerance]),sourceDay(today
 assert.deepEqual(await project([sourceDay(first,[moreTolerance]),sourceDay(today,[tolerance],{partialApplication:app})]),[0,0,6]);
 assert.deepEqual(await project([sourceDay(today,[web])],{...week,days:[dayPlan(first),dayPlan(today,0)]}),[9486,9486,7955]);
 assert.deepEqual(await project([sourceDay(today,[web])],{...week,days:[dayPlan(first),dayPlan(today,null)]}),[1531,1531,7955]);
+
+const zeroWeb=await manifest(today,'device',[]);
+const zeroApp=await manifest(today,'application-all',[],{kind:'application'});
+const completePrior=await manifest(first,'device',[row('prior',205,'rest')]);
+const completePriorApp=await manifest(first,'application-all',[],{kind:'application'});
+const priorDay=sourceDay(first,[completePrior,completePriorApp],{coverageComplete:true});
+const zeroDay=sourceDay(today,[zeroWeb,zeroApp],{coverageComplete:true});
+const onlyPrior=await normal([priorDay]);
+const empty=budgetDisplayBounds(week,await normal([]),today);
+assert.deepEqual(empty.days[today],{usedSecondsLowerBound:null,remainingSecondsUpperBound:null});
+assert.equal(empty.weekUsedSecondsLowerBound,null);
+assert.equal(empty.todayAvailableSecondsUpperBound,null);
+assert.equal(budgetOverview(week,onlyPrior,today).days[first].restSeconds,205);
+assert.equal(budgetOverview(week,onlyPrior,today).weekUsedSeconds,null);
+assert.equal(budgetDisplayBounds(week,onlyPrior,today).weekUsedSecondsLowerBound,205);
+assert.equal(budgetDisplayBounds(week,onlyPrior,today).todayAvailableSecondsUpperBound,null);
+assert.equal(budgetDisplayBounds({...week,weekRest:3},onlyPrior,today).todayAvailableSecondsUpperBound,0);
+assert.equal(budgetDisplayBounds({...week,days:[week.days[0],{
+  ...week.days[1],budgets:{...week.days[1].budgets,rest:{standard:null}},
+}]},onlyPrior,today).todayAvailableSecondsUpperBound,53795);
+const withZero=await normal([priorDay,zeroDay]);
+assert.equal(budgetOverview(week,withZero,today).weekUsedSeconds,205);
+assert.deepEqual(budgetDisplayBounds(week,withZero,today).days[today],
+  {usedSecondsLowerBound:0,remainingSecondsUpperBound:1800});
+const normalFuture=budgetDisplayBounds(week,onlyPrior,'2026-12-20');
+assert.deepEqual(normalFuture,{days:{},weekUsedSecondsLowerBound:null,weekRemainingSecondsUpperBound:null,
+  todayAvailableSecondsUpperBound:null});
+const pending=await normal([priorDay,sourceDay(today,[web,web])]);
+assert.equal(budgetOverview(week,pending,today).days[today].dailyRemainingSeconds,undefined);
+assert.deepEqual(budgetDisplayBounds(week,pending,today),{days:{
+  [first]:{usedSecondsLowerBound:205,remainingSecondsUpperBound:1595},
+  [today]:{usedSecondsLowerBound:5886,remainingSecondsUpperBound:0}},
+  weekUsedSecondsLowerBound:6091,weekRemainingSecondsUpperBound:47909,todayAvailableSecondsUpperBound:0});
+const fulfilled=await normal([priorDay,sourceDay(today,[web,app],{coverageComplete:true})]);
+assert.equal(budgetOverview(week,fulfilled,today).weekUsedSeconds,6097);
+assert.equal(budgetDisplayBounds(week,fulfilled,today).weekUsedSecondsLowerBound,6097);
+const unlimited={...week,weekRest:null,days:week.days.map(day=>({...day,budgets:{...day.budgets,rest:{standard:null}}}))};
+assert.deepEqual(budgetDisplayBounds(unlimited,withZero,today).days[today],
+  {usedSecondsLowerBound:0,remainingSecondsUpperBound:null});
+assert.equal(budgetDisplayBounds(unlimited,withZero,today).weekRemainingSecondsUpperBound,null);
+assert.equal(budgetDisplayBounds(unlimited,withZero,today).todayAvailableSecondsUpperBound,null);
+const beyondTolerance=await normal([sourceDay(first,[moreTolerance]),sourceDay(today,[combined,tolerance])]);
+assert.equal(budgetDisplayBounds(week,beyondTolerance,today).weekUsedSecondsLowerBound,122);
 
 console.log('usage-plan budget proof PASS · 现场数字、修正、周逐日、源去重、容差、缺证、旧指纹');
