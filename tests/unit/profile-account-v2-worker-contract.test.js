@@ -23,7 +23,26 @@ function check(label, condition) { if (!condition) throw new Error(label); passe
   const publisher = read('workers', 'src', 'services', 'profileAccountsV2.ts');
   check('publisher atomically batches device day and week heads', publisher.includes('await env.DB.batch([') && publisher.includes('device_account_heads_v2') && publisher.includes('profile_account_day_heads_v2') && publisher.includes('profile_account_week_heads_v2'));
   check('publisher reads committed immutable manifests', publisher.includes("manifest.status !== 'committed'"));
-  check('publisher does not read raw usage facts', !publisher.includes('usage_segments_v1'));
+  // 只允许零快照防覆盖所需的存在性检查，不允许读出原段或从原段计算消费。
+  const zeroGuard = [
+    'function zeroPublicationConflict(profile:string,date:string,device:string) {',
+    'return `EXISTS (SELECT 1 FROM usage_segments_v1',
+    'WHERE profile_id=${profile} AND date=${date} AND device_id=${device})',
+  ].join(' ');
+  const onlyScopedExistence = source => {
+    const sql = source.replace(/\s+/g, ' ');
+    return sql.includes(zeroGuard) && !/usage_segments_v1/i.test(sql.replace(zeroGuard, ''));
+  };
+  check('publisher does not read raw usage facts', onlyScopedExistence(publisher));
+  check('zero guard is scoped to the precheck and atomic publication',
+    (publisher.match(/\bzeroPublicationConflict\s*\(/g) || []).length === 3
+    && publisher.includes("zeroPublicationConflict('?1','?2','?3')")
+    && publisher.includes("zeroPublicationConflict('?2','?3','?17')"));
+  check('reject raw reads, incomplete scope and ledger writes',
+    !onlyScopedExistence(publisher.replace('SELECT 1 FROM usage_segments_v1', 'SELECT * FROM usage_segments_v1'))
+    && !onlyScopedExistence(publisher.replace(' AND device_id=${device}', ''))
+    && !onlyScopedExistence(publisher + ' SELECT SUM(seconds) FROM usage_segments_v1')
+    && !onlyScopedExistence(publisher + ' DELETE FROM usage_segments_v1'));
 
   const reconciliation = read('workers', 'src', 'services', 'accountReconciliationV2.ts');
   check('reconciliation reads fixed raw cutoff', reconciliation.includes('created_at <= ?') && reconciliation.includes('rawCutoff'));
