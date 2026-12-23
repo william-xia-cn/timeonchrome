@@ -120,7 +120,7 @@ export function applicationDisplayHours(rows:ReadonlyArray<{kind:string;hour:num
   return hours.filter(row=>row.compositeSeconds||row.restSeconds);
 }
 
-export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now:number,signal?:AbortSignal,display=false) {
+export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now:number,signal?:AbortSignal,display=false,includeBudgetProof=false) {
   signal?.throwIfAborted();
   const initial=await readBasis(db,scope,now);
   if(scope.basis!==undefined) {
@@ -140,8 +140,9 @@ export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now
   for(let start=startWeek;start<=Date.parse(scope.toDate+'T00:00:00+08:00');start+=DAY){
     const date=new Date(start+OFFSET).toISOString().slice(0,10);
     const heads=initial.heads.filter(head=>head.date===date);
-    let snapshot=null;
-    if(heads.length&&!initial.activityDates.includes(date)){
+    let snapshot=null, lowerBoundSnapshot=null;
+    const pendingActivity=initial.activityDates.includes(date);
+    if(heads.length&&(!pendingActivity||includeBudgetProof)){
       const value=native.days.get(date);
       if(value?.complete&&value.applicationUsage?.complete&&value.references.length===heads.length&&
         new Set(value.references.map(ref=>ref.manifestId)).size===heads.length&&value.references.every(ref=>
@@ -150,7 +151,9 @@ export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now
           ref.settledThroughMs>=start&&ref.settledThroughMs<=Math.min(now,start+DAY))){
         const through=Math.max(...value.references.map(ref=>ref.settledThroughMs!));
         const published=new Set(heads.map(sourceKey));
-        if(initial.assignments.every(row=>{
+        const {complete,reasonCodes,references,applicationUsage}=value;
+        const verified={complete,reasonCodes,references,applicationUsage};
+        if(!pendingActivity&&initial.assignments.every(row=>{
           const key=sourceKey(row);
           if(published.has(key))return true;
           if(row.starts>=through||(row.ends!==null&&row.ends<=start)||
@@ -158,13 +161,15 @@ export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now
           // 仅排除当日无发布、无观察、无其他现有活动证据的来源。
           return row.observedDays!==null&&!row.observedDays.includes(beijingDay(start));
         })){
-          const {complete,reasonCodes,references,applicationUsage}=value;
-          snapshot={complete,reasonCodes,references,applicationUsage,
+          snapshot={...verified,
             ...(display?{displayHours:applicationDisplayHours(value.rows,applicationUsage.nonSpecialCategories)}:{})};
+        }else if(includeBudgetProof){
+          // 只允许缺其他来源。上方已核实这一组发布的成员、修订、摘要、范围和结算水位。
+          lowerBoundSnapshot=verified;
         }
       }
     }
-    days.push({date,snapshot});
+    days.push({date,snapshot,...(lowerBoundSnapshot?{lowerBoundSnapshot}:{})});
   }
   signal?.throwIfAborted();
   if(initial.basis!==(await readBasis(db,scope,now)).basis)throw baseChanged();

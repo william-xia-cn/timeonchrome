@@ -86,7 +86,8 @@ export class RuntimeComputerUsageService extends WorkerEntrypoint<Env> {
         await this.requireChildScope(scope.accountId,scope.childId,signal);
         signal.throwIfAborted();
         const result=await readUsagePlanApplication(this.env.RUNTIME_DB,scope,now,signal,
-          request.headers.get('X-Usage-Plan-Display')==='1');
+          request.headers.get('X-Usage-Plan-Display')==='1',
+          request.headers.get('X-Usage-Plan-Budget-Proof')==='1');
         await this.requireChildScope(scope.accountId,scope.childId,signal);
         signal.throwIfAborted();
         return jsonResponse(result);

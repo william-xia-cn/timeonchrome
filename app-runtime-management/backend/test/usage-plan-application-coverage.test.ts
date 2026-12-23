@@ -93,6 +93,25 @@ const usage = (result: Result) => days(result).map(({ snapshot }) => snapshot?.a
 afterEach(() => vi.useRealTimers());
 
 describe('应用计划用量的逐日来源覆盖', () => {
+  it('只有协商的执行读取能使用缺其他来源的已核实并集，恢复后不叠加', async () => {
+    const f = await fixture({ publishAll: false });
+    const read = async () => days(await readUsagePlanApplication(db, f.scope, now, undefined, false, true));
+    await f.raw(weekdays[0], 2);
+    await f.clock(2267, established, now);
+    const old = days(await f.read());
+    expect(old.every(d => !('lowerBoundSnapshot' in d))).toBe(true);
+    const partial = await read();
+    expect(partial.map(d => d.snapshot)).toEqual([null, null, null]);
+    expect(partial.map(d => d.lowerBoundSnapshot?.applicationUsage.nonSpecialTotal)).toEqual([100, undefined, 300]);
+    expect(partial[0].lowerBoundSnapshot?.references.length).toBe(1);
+    await f.publish(weekdays[0], 2, 10);
+    const recovered = await read();
+    expect(recovered[0].snapshot?.applicationUsage.nonSpecialTotal).toBe(110);
+    expect(recovered[0]).not.toHaveProperty('lowerBoundSnapshot');
+    const foreign = days(await readUsagePlanApplication(db, { ...f.scope, accountId: 'foreign' }, now, undefined, false, true));
+    expect(foreign.every(d => !d.snapshot && !d.lowerBoundSnapshot)).toBe(true);
+  });
+
   it('上周最后出现但本周无活动的两个来源不阻断三天有效发布', async () => {
     const f = await fixture();
     const result = await f.read();

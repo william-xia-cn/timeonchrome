@@ -21,15 +21,16 @@ const PARENT_EDIT_OPERATIONS = new Set([
 ]);
 
 export async function readPlanEvidence(env: PlanEnv, accountId: string, profileId: string, weekStart: string, today: string, now: number,
-  source:'available'|'published'='available',forExecution=false,limits?:{signal:AbortSignal;deadline:number},includeDisplay=false) {
+  source:'available'|'published'='available',forExecution=false,limits?:{signal:AbortSignal;deadline:number},includeDisplay=false,
+  includeBudgetProof=false) {
   const injected=source==='available'?env.USAGE_PLAN_EVIDENCE:undefined;
   if ((!injected && env.USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED!=='true') || weekStart>today) return unavailable();
   const through=[addDays(weekStart,6),today].sort()[0];
   const scope={accountId,profileId,weekStart,through};
   try {
     if(!injected){
-      const input=await readPublishedUsagePlanEvidence(env,scope,now,forExecution,limits,includeDisplay);
-      const verified=await normalizeUsageEvidence(input,scope,now,true);
+      const input=await readPublishedUsagePlanEvidence(env,scope,now,forExecution,limits,includeDisplay,includeBudgetProof);
+      const verified=await normalizeUsageEvidence(input,scope,now,true,includeBudgetProof);
       return {...verified,executionSequence:input.executionSequence,writeGuard:input.writeGuard,
         ...(includeDisplay?{displayUsage:displayUsageForWeek(input,verified)}:{})};
     }
@@ -38,7 +39,7 @@ export async function readPlanEvidence(env: PlanEnv, accountId: string, profileI
     const response=await injected.fetch(new Request(url,{signal:AbortSignal.timeout(5000)}));
     if(!response.ok) return unavailable();
     const input=await response.json<{executionSequence?:unknown}>();
-    const verified=await normalizeUsageEvidence(input,scope,now);
+    const verified=await normalizeUsageEvidence(input,scope,now,false,includeBudgetProof);
     const executionSequence=typeof input?.executionSequence==='number' &&
       Number.isSafeInteger(input.executionSequence) && input.executionSequence>=0 ? input.executionSequence : null;
     return {...verified,executionSequence,...(includeDisplay?{displayUsage:displayUsageForWeek(input,verified)}:{})};

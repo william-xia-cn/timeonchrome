@@ -34,7 +34,7 @@ import { readForcedUsePromptProgress } from './forced-use-prompt.js';
 import { prepareSharedForcedUseAdmission, hasApplicableSharedQuota } from '../core/shared-forced-use-admission.js';
 import { hasSharedForcedUseConfirmation } from './shared-forced-use-v2.js';
 import { selectUsagePlanExecution } from './usage-plan-runtime.js';
-import { usagePlanFacts } from '../core/usage-plan-execution.js';
+import { executionPlanQuotaFacts, usagePlanFacts } from '../core/usage-plan-execution.js';
 
 export const REST_EXIT_GRACE_MS = 30_000;
 
@@ -815,6 +815,14 @@ async function handleAccessObserved(event = {}) {
   const natureMode = isStudyDomain ? 'study' : isRestricted ? 'rest' : isCompositeDomain ? 'composite' : null;
   const executionPlan = natureMode === 'composite' || natureMode === 'rest' ? await selectUsagePlanExecution(nowMs) : null;
   const planFacts = usagePlanFacts(executionPlan, natureMode);
+  if (planFacts && Number.isSafeInteger(executionPlan.revision)) {
+    const { balance, plan, revision, usageRevision } = executionPlan;
+    event.planBudgetEvidence = { revision, usageRevision, reached: planFacts.reasons,
+      pending: (plan.restSeconds !== null && !Number.isSafeInteger(balance?.dayRemainingSeconds))
+        || (plan.weekRestSeconds !== null && !Number.isSafeInteger(balance?.weekRemainingSeconds))
+        || (natureMode === 'composite' && plan.compositeSeconds !== null
+          && !Number.isSafeInteger(balance?.compositeRemainingSeconds)) };
+  }
   const scheduleContext = planFacts ? (!planFacts.windowOpen && advisory && Number.isInteger(tabId) ? {
     tabId, host: domain, mode: natureMode, classification: siteClassification.classification,
     key: JSON.stringify([scheduleConfirmationRuleIdentity(siteClassification, domain),
@@ -904,39 +912,80 @@ async function handleAccessObserved(event = {}) {
     const dateKey = new Date(nowMs + 28800000).toISOString().slice(0, 10);
     const quotaBucket = isStudyDomain ? 'study' : isRestricted ? 'rest'
       : isCompositeDomain ? 'composite' : 'other';
-    const identityKey = await readScheduleConfirmationScope();
-    const ruleSource = JSON.stringify([scheduleConfirmationRuleIdentity(siteClassification, domain),
-      siteClassification.classification, scheduleContext?.key || null]);
-    const ruleDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ruleSource));
-    const ruleKey = Array.from(new Uint8Array(ruleDigest), byte => byte.toString(16).padStart(2, '0')).join('');
-    if (sharedV2) {
-      const mode = await getCurrentModeSnapshot(config, monitoringEnabled);
-      forcedAdmission = prepareSharedForcedUseAdmission({ config, usage: quotaResult.usage, dateKey,
-        domain, quotaBucket, classification: siteClassification.classification, identityKey, ruleKey,
-        policyIdentity: quotaResult.sharedModel.policyIdentity, observedAt: nowMs, executionPlan,
-        advisoryWindow: scheduleContext ? { active: true, id: 'timeWindow' } : null,
-        restrictedEntry: isRestricted && config?.autonomyConfig?.restrictedEntryConfirmationRequired !== false
-          && mode.mode !== 'rest' && !isRestExitGraceActive({ restExitGraceUntilMs: mode.restExitGraceUntilMs, nowMs }) });
-      if (forcedAdmission.ok && forcedAdmission.action === 'confirm' && hasSharedForcedUseConfirmation(forcedAdmission)) {
-        forcedAdmission = { ...forcedAdmission, action: 'allow' };
-      }
-    } else {
-    const initialized = await ensureForcedUseContributions();
-    const identity = await chrome.storage.local.get(['cloud_profile_id', 'cloud_device_id']);
-    const derived = initialized.ok ? await readForcedUseDay({ profileId: identity.cloud_profile_id,
-      deviceId: identity.cloud_device_id, date: dateKey }) : initialized;
-    const progress = await readForcedUsePromptProgress();
-    event.auxiliaryEvidence = { ok: derived?.ok === true,
-      complete: derived?.complete ?? null, irrecoverable: derived?.irrecoverable ?? null,
-      progressPresent: progress !== null, forcedUsageSeconds: derived?.ok ? derived.seconds : null };
-    const windowFact = scheduleContext ? { active: true, id: 'timeWindow', key: scheduleContext.key,
-      usedSeconds: derived.ok ? derived.byCauseSeconds.timeWindow || 0 : null,
-      maxSeconds: null } : null;
-    forcedAdmission = prepareForcedUseAdmission({ config, usage: quotaResult?.usage, dateKey,
-      domain, quotaBucket, advisoryWindow: windowFact, reminderState: progress,
-      identityKey, ruleKey, forcedUsageSeconds: derived.ok ? derived.seconds : null,
-      classification: siteClassification.classification, observedAt: nowMs, executionPlan });
+    const overrun = config?.autonomyConfig?.quotaOverrunConfirmationRequired === false
+      ? { dailyRest: 0, weeklyRest: 0 } : forcedPolicy.quotaOverrunMinutes;
+    const provenQuota = executionPlan?.proof ? executionPlanQuotaFacts(executionPlan, quotaBucket, overrun) : [];
+    if (!sharedV2 && provenQuota.length) {
+      // A verified final limit is independent of reminder progress or grant storage.
+      const hard = provenQuota.filter(row => row.overrunSeconds !== null
+        && row.usedSeconds >= row.limitSeconds + row.overrunSeconds);
+      if (hard.length) return baseDecision({ access: 'reminder', domain, config,
+        reminder: { reason: hard.some(row => row.id === 'weeklyRest') ? 'weekly_rest_locked' : 'daily_rest_locked', params: {} } });
     }
+    const identityKey = await readScheduleConfirmationScope();
+    const legacyPlanQuota = sharedV2 && executionPlan?.proof
+      ? executionPlanQuotaFacts({ ...executionPlan, proof: null }, quotaBucket, overrun) : [];
+    let localBudgetConfirmation = sharedV2 && provenQuota.some(row =>
+        !legacyPlanQuota.some(legacy => legacy.id === row.id));
+    const mode = sharedV2 && isRestricted ? await getCurrentModeSnapshot(config, monitoringEnabled) : null;
+    const restrictedEntry = isRestricted && mode && config?.autonomyConfig?.restrictedEntryConfirmationRequired !== false
+      && mode.mode !== 'rest' && !isRestExitGraceActive({ restExitGraceUntilMs: mode.restExitGraceUntilMs, nowMs });
+    const ruleScope = [scheduleConfirmationRuleIdentity(siteClassification, domain),
+      siteClassification.classification, scheduleContext?.key || null];
+    const hashRule = async scope => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(scope)));
+      return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    };
+    const ruleKey = await hashRule(ruleScope);
+    const sharedInput = sharedV2 ? { config, usage: quotaResult.usage, dateKey,
+      domain, quotaBucket, classification: siteClassification.classification, identityKey, ruleKey,
+      policyIdentity: quotaResult.sharedModel.policyIdentity, observedAt: nowMs, executionPlan,
+      advisoryWindow: scheduleContext ? { active: true, id: 'timeWindow' } : null, restrictedEntry } : null;
+    if (sharedInput) forcedAdmission = prepareSharedForcedUseAdmission(sharedInput);
+    // A recovered balance must not turn the same confirmed local entry into a second Native prompt.
+    let localRuleKey, priorProgress;
+    if (sharedV2 && executionPlan?.proof && forcedAdmission.action === 'confirm' &&
+        (localBudgetConfirmation || legacyPlanQuota.length)) {
+      localRuleKey = await hashRule([...ruleScope, quotaResult.sharedModel.policyIdentity.policyHash, executionPlan.revision]);
+      if (!localBudgetConfirmation && !hasSharedForcedUseConfirmation(forcedAdmission)) {
+        priorProgress = await readForcedUsePromptProgress().catch(() => null);
+        const granted = priorProgress?.grants?.[localRuleKey];
+        localBudgetConfirmation = priorProgress?.identityKey === identityKey && priorProgress?.dateKey === dateKey
+          && Array.isArray(granted) && forcedAdmission.reasons.every(reason => granted.includes(reason));
+      }
+    }
+    if (!sharedV2 || localBudgetConfirmation && forcedAdmission.action !== 'block') {
+      try {
+        const initialized = await ensureForcedUseContributions();
+        const identity = await chrome.storage.local.get(['cloud_profile_id', 'cloud_device_id']);
+        const derived = initialized.ok ? await readForcedUseDay({ profileId: identity.cloud_profile_id,
+          deviceId: identity.cloud_device_id, date: dateKey }) : initialized;
+        const progress = priorProgress ?? await readForcedUsePromptProgress();
+        event.auxiliaryEvidence = { ok: derived?.ok === true,
+          complete: derived?.complete ?? null, irrecoverable: derived?.irrecoverable ?? null,
+          progressPresent: progress !== null, forcedUsageSeconds: derived?.ok ? derived.seconds : null };
+        const windowFact = scheduleContext ? { active: true, id: 'timeWindow', key: scheduleContext.key,
+          usedSeconds: derived.ok ? derived.byCauseSeconds.timeWindow || 0 : null,
+          maxSeconds: null } : null;
+        forcedAdmission = prepareForcedUseAdmission({ config, usage: quotaResult?.usage, dateKey,
+          domain, quotaBucket, advisoryWindow: windowFact, reminderState: progress,
+          identityKey, ruleKey: localBudgetConfirmation ? localRuleKey : ruleKey,
+          forcedUsageSeconds: derived.ok ? derived.seconds : null,
+          classification: siteClassification.classification, observedAt: nowMs, executionPlan,
+          restrictedEntry: localBudgetConfirmation && restrictedEntry });
+      } catch (error) {
+        if (!localBudgetConfirmation) throw error;
+        forcedAdmission = { ok: false };
+      }
+    }
+    if (localBudgetConfirmation && forcedAdmission.ok) {
+      forcedAdmission = { ...forcedAdmission, localBudgetConfirmation: true };
+    } else if (localBudgetConfirmation) {
+      // Degraded local reminder evidence must not waive an independent restriction.
+      forcedAdmission = prepareSharedForcedUseAdmission({ ...sharedInput, executionPlan: { ...executionPlan, proof: null } });
+    }
+    if (forcedAdmission.sharedRuntimeV2 && !forcedAdmission.localBudgetConfirmation && forcedAdmission.action === 'confirm'
+      && hasSharedForcedUseConfirmation(forcedAdmission)) forcedAdmission = { ...forcedAdmission, action: 'allow' };
     if (forcedAdmission.action === 'block' || forcedAdmission.ok === false) {
       const reasons = forcedAdmission.reasons || [];
       if (forcedAdmission.ok === false) return accountingFailure('forced_admission', reasons[0]);
@@ -947,7 +996,8 @@ async function handleAccessObserved(event = {}) {
               : reasons.includes('dailyOnline') ? 'quota_online'
                 : reasons.includes('domain') ? 'quota' : 'accounting_unavailable';
       if (reason === 'accounting_unavailable') return accountingFailure('forced_admission', reasons[0]);
-      return baseDecision({ access: 'reminder', reminder: { reason, params: {} }, domain, config });
+      return baseDecision({ access: 'reminder', reminder: { reason, params: {} }, domain, config,
+        ...(forcedAdmission.localBudgetConfirmation ? { forcedAdmission } : {}) });
     }
     if (forcedAdmission.action === 'confirm') {
       return baseDecision({ access: 'forced_confirmation', forcedAdmission, domain, config,
@@ -1449,7 +1499,7 @@ async function handleQuotaEvaluation(event = {}) {
 
 export async function handleModeEvent(event = {}) {
   event = { ...event, auditId: modeAuditId(event), evaluationId: modeAuditId({}),
-    quotaEvidence: null, accountingEvidence: null, auxiliaryEvidence: null };
+    quotaEvidence: null, accountingEvidence: null, auxiliaryEvidence: null, planBudgetEvidence: null };
   const type = event?.type;
   let decision;
   if (type === 'ACCESS_OBSERVED') decision = await handleAccessObserved(event);
@@ -1465,6 +1515,7 @@ export async function handleModeEvent(event = {}) {
     reason: 'unknown_mode_event',
   })), auditId: event.auditId, evaluationId: event.evaluationId, quotaEvidence: event.quotaEvidence,
     accountingEvidence: event.accountingEvidence, auxiliaryEvidence: event.auxiliaryEvidence,
+    planBudgetEvidence: event.planBudgetEvidence,
     classification: decision?.classification || event.classification || null };
 }
 

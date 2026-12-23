@@ -38,7 +38,6 @@ function probeD1(env,key) {
 }
 `;
 const fixtureNow=Date.parse('2026-12-17T15:00:00+08:00');
-const week='2026-12-14', next='2026-12-21';
 const childId='child', accountId='fixture-parent', deviceId='browser-fixture';
 const token='isolated-machine-plan-token-123456789';
 const browserToken='isolated-browser-plan-token-123456789';
@@ -50,6 +49,8 @@ const formalOrigin='https://guardian-api.william-xia-cn.workers.dev';
 const alternateChildId='other-plan-child';
 
 export async function createMachinePlanFixture(options={}) {
+  const week=options.weekStart??'2026-12-14';
+  const next=new Date(Date.parse(week)+7*86400000).toISOString().slice(0,10);
   const now=options.now??fixtureNow;
   const date=new Date(now+28800000).toISOString().slice(0,10);
   const measurement=typeof options.d1Probe==='function';

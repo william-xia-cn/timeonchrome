@@ -2,11 +2,12 @@ import { verifyDeviceTokenFromRequest } from './deviceIdentity';
 import { readBody, readPlanEvidence, reply, type PlanEnv } from './usagePlan';
 import { clock, addDays, END, minuteAmount, PlanError, requirePlan, same } from '../services/usagePlanCalendar.mjs';
 import { adjustUsagePlanWeek } from '../services/usagePlanWeek.mjs';
-import { validSeconds } from '../services/usagePlanEvidence.mjs';
+import { projectBudgetProof, validSeconds } from '../services/usagePlanEvidence.mjs';
 import { usagePlanExecutionProfiles } from '../services/usagePlanTarget';
 import { CONTRACT, checkUsagePlanCursor, projectUsagePlanExecution } from '../services/usagePlanExecution.mjs';
 
 export const USAGE_PLAN_DEVICE_ROUTE = '/device/usage-plan-execution/v1';
+const BUDGET_PROOF_TYPE='application/vnd.timeonchrome.budget-proof-v1+json';
 const GUARDIAN_EXECUTION_ORIGIN = 'https://guardian-api.william-xia-cn.workers.dev';
 export type ExecutionEnv = PlanEnv & {
   USAGE_PLAN_EXECUTION_ENABLED?:string;
@@ -103,6 +104,14 @@ function cursorFromQuery(query: URLSearchParams) {
     policyVersion:number('policyVersion'),revision:number('revision'),usageRevision:number('usageRevision'),digest:query.get('digest')};
 }
 
+function acceptsBudgetProof(request:Request) {
+  return request.method==='GET' && request.headers.get('Accept')?.split(',').some(entry=>{
+    const [type,...params]=entry.toLowerCase().split(';').map(value=>value.trim());
+    const quality=params.find(param=>/^q\s*=/.test(param))?.split('=')[1]?.trim();
+    return type===BUDGET_PROOF_TYPE && (quality===undefined || (Number(quality)>0&&Number(quality)<=1));
+  })===true;
+}
+
 const conflicts=new Set(['PLAN_VERSION_ROLLBACK','PLAN_DIGEST_CONFLICT','PLAN_SCOPE_CHANGED','PLAN_PREVIEW_CHANGED','PLAN_REVISION_CHANGED']);
 export function usagePlanTransport(url:URL,env:ExecutionEnv) {
   const transport=env.USAGE_PLAN_EXECUTION_TRANSPORT;
@@ -132,17 +141,22 @@ export async function handleUsagePlanExecution(request:Request,env:ExecutionEnv,
     const state={templates:JSON.parse(owner.templates),weeks:Object.fromEntries(rows.map(row=>[row.week_start,JSON.parse(row.data_json)]))};
     const cursor=cursorFromQuery(query);
     const body=request.method==='POST'?await readBody(request):null;
+    const includeBudgetProof=acceptsBudgetProof(request);
     const evidence=await readPlanEvidence(env,owner.account_id,binding.profileId,time.week,time.today,now,
-      transport==='https'?'published':'available',true);
+      transport==='https'?'published':'available',true,undefined,false,includeBudgetProof);
     const params={scope:{childId:binding.profileId,bindingId:binding.deviceId},
       policyVersion:owner.policy_version,storedRevision:owner.plan_revision,state,time,evidence};
     const current=await projectUsagePlanExecution(params);
+    const proof=includeBudgetProof?await projectBudgetProof(state.weeks[time.week],evidence,current):null;
 
     // 读取证据期间换绑、配置修订或计划变化时，旧快照不得流向端上。
     requirePlan(same(initial,await readScope(env,binding,time.week)),'PLAN_SCOPE_CHANGED');
     if(request.method==='GET') {
       checkUsagePlanCursor(current,cursor);
-      return reply(current);
+      const response=reply(proof?{plan:current,proof}:current);
+      response.headers.append('Vary','Accept');
+      if(includeBudgetProof) response.headers.set('Content-Type',BUDGET_PROOF_TYPE);
+      return response;
     }
     requirePlan(cursor===null,'PLAN_INTENT_INVALID');
     requirePlan(shape(body,['expected','intent']) && body.expected && body.intent,'PLAN_INTENT_INVALID');

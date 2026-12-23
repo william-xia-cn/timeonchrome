@@ -355,7 +355,7 @@ export function createForcedUsePromptRuntime({ api, storage, recheck, onAccepted
   });
   const resumeIndependent = () => serialized(async () => {
     const state = await read();
-    await write({ ...state, sharedRuntimeSuspended: false });
+    if (state.sharedRuntimeSuspended === true) await write({ ...state, sharedRuntimeSuspended: false });
     return { ok: true };
   });
 

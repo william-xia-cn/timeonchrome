@@ -1,4 +1,5 @@
-import { createUsagePlanExecution, isUsagePlanEndpoint } from '../core/usage-plan-execution.js';
+import { createUsagePlanExecution, isUsagePlanEndpoint, unwrapUsagePlanExecution,
+  validateUsagePlanBudgetProof } from '../core/usage-plan-execution.js';
 import { getBeijingWeekPeriod } from '../core/profile-account-v2.js';
 import { readCloudUsagePlanExecution, readSharedAccessPolicyCloudScope } from '../infra/cloud-sync.js';
 import { requestNativeUsagePlanRefresh } from '../infra/native-host-client.js';
@@ -70,35 +71,60 @@ function same(a, b) {
 }
 
 function createSession(current, cursor = null) {
-  const session = { scope: current, cursor, usable: false, diagnosticKey: Symbol(), observedCloud: null };
+  const session = { scope: current, cursor, proof: null, usable: false, diagnosticKey: Symbol(), observedCloud: null };
   session.runtime = createUsagePlanExecution({
     readScope: async () => { const latest = await scope(); return same(latest, current) ? latest : null; },
-    onAdopt: async ({ current: plan }) => {
-      session.cursor = plan;
-      await chrome.storage.local.set({ [CACHE]: { identity: current.identity, plan } }).catch(() => {});
-    },
+    onAdopt: async ({ current: plan }) => { session.cursor = plan; },
   });
   return session;
 }
 
+async function cacheSession(session) {
+  const { scope: { identity }, cursor: plan, proof } = session;
+  await chrome.storage.local.set({ [CACHE]: { identity, plan, ...(proof ? { proof } : {}) } }).catch(() => {});
+}
+
+async function discardProof(session) {
+  if (!session.proof) return;
+  session.proof = null;
+  await cacheSession(session);
+}
+
 async function refresh() {
   const current = await scope();
-  if (!current) { active = null; pendingNative = null; return 'inactive'; }
+  if (!current) {
+    active = null;
+    pendingNative = null;
+    const { [CACHE]: saved } = await chrome.storage.local.get(CACHE);
+    if (saved?.proof) await chrome.storage.local.remove(CACHE);
+    return 'inactive';
+  }
   if (!same(active?.scope, current)) {
     pendingNative = null;
     const { [CACHE]: saved } = await chrome.storage.local.get(CACHE);
     const cursor = saved?.identity === current.identity ? saved.plan : null;
     active = createSession(current, cursor);
-    if (cursor?.policyVersion === current.policyVersion) await active.runtime.adoptAuthenticated(cursor, current);
+    if (cursor?.policyVersion === current.policyVersion) {
+      const status = await active.runtime.adoptAuthenticated(cursor, current);
+      if (status === 'adopted' && saved.proof?.date === usagePlanDiagnosticDate()) {
+        active.proof = await validateUsagePlanBudgetProof(saved.proof, cursor);
+      }
+    }
+    if (saved?.proof && !active.proof) await chrome.storage.local.remove(CACHE);
   }
   const session = active;
+  if (session.proof && session.proof.date !== usagePlanDiagnosticDate()) await discardProof(session);
   const response = await readCloudUsagePlanExecution(current, session.cursor);
-  if (session !== active || !same(current, await scope())) return 'scope_changed';
+  if (session !== active || !same(current, await scope())) {
+    if (session === active) await discardProof(session);
+    return 'scope_changed';
+  }
   if (REVOKED.has(response.errorCode)) {
     pendingNative = null;
     session.usable = false;
     session.runtime.clear();
     session.cursor = null;
+    session.proof = null;
     session.observedCloud = response.errorCode === 'PLAN_EXECUTION_DISABLED' && response.httpStatus === 404
       ? { status: 'inactive', date: usagePlanDiagnosticDate() } : null;
     await chrome.storage.local.remove(CACHE);
@@ -106,28 +132,44 @@ async function refresh() {
   }
   session.observedCloud = null;
   if (!response.ok) {
-    // Only a transport failure permits cold-start reuse; a rejected wire result never does.
+    // A transient service outage does not rescind a live decision. Do not activate a cold proof on HTTP errors.
+    const serviceOutage = session.usable && [502, 503, 504].includes(response.httpStatus)
+      && ['shared_access_unavailable', 'PLAN_EXECUTION_UNAVAILABLE', 'PLAN_EVIDENCE_UNAVAILABLE'].includes(response.errorCode);
+    if (response.transportFailure !== true && !serviceOutage) await discardProof(session);
     if (response.errorCode !== 'shared_access_unavailable' || !session.cursor) return 'unavailable';
     const status = await session.runtime.adoptAuthenticated(session.cursor, current);
     session.usable = ['adopted', 'unchanged'].includes(status);
     return session.usable ? 'offline_cache' : status;
   }
-  if (session.cursor && response.value?.policyVersion === current.policyVersion
-    && (response.value.revision < session.cursor.revision || response.value.usageRevision < session.cursor.usageRevision)) {
+  const { plan, proof } = unwrapUsagePlanExecution(response.value);
+  if (session.cursor && plan?.policyVersion === current.policyVersion
+    && (plan.revision < session.cursor.revision || plan.usageRevision < session.cursor.usageRevision)) {
+    await discardProof(session);
     return 'stale';
   }
+  const verifiedProof = proof?.date === usagePlanDiagnosticDate()
+    ? await validateUsagePlanBudgetProof(proof, plan) : null;
   const previous = session.cursor;
-  const status = await session.runtime.adoptAuthenticated(response.value, current);
+  const previousProof = session.proof?.digest;
+  const status = await session.runtime.adoptAuthenticated(plan, current);
+  if (session !== active || !same(current, await scope())) {
+    if (session === active) await discardProof(session);
+    return 'scope_changed';
+  }
   if (['adopted', 'unchanged'].includes(status)) {
     session.usable = true;
+    session.proof = verifiedProof;
     session.observedCloud = { status: 'adopted', cursor: session.cursor };
+    if (status === 'adopted' || previousProof !== session.proof?.digest) await cacheSession(session);
+  } else {
+    await discardProof(session);
   }
   if (status === 'adopted' && (previous?.revision !== session.cursor.revision
     || previous?.policyVersion !== session.cursor.policyVersion)) {
     pendingNative = { session, current, cursor: session.cursor, sending: false };
   }
   if (['adopted', 'unchanged'].includes(status)) void flushUsagePlanNativeRefresh().catch(() => {});
-  return status;
+  return status === 'unchanged' && previousProof !== session.proof?.digest ? 'adopted' : status;
 }
 
 export function refreshUsagePlanExecution(hint) {
@@ -136,8 +178,10 @@ export function refreshUsagePlanExecution(hint) {
   }
   if (inFlight) return inFlight;
   const previous = active?.usable ? active.cursor : null;
+  const previousProof = active?.usable ? active.proof?.digest : null;
   inFlight = refresh().catch(() => 'unavailable').then(status => {
-    if ((active?.usable ? active.cursor : null) !== previous) onPlanSelectionChanged();
+    if ((active?.usable ? active.cursor : null) !== previous
+      || (active?.usable ? active.proof?.digest : null) !== previousProof) onPlanSelectionChanged();
     return status;
   }).finally(() => { inFlight = null; });
   return inFlight;
@@ -162,7 +206,22 @@ export async function selectUsagePlanExecution(nowMs) {
   if (!active?.usable) return null;
   const session = active;
   const current = await scope().catch(() => null);
-  return session === active && same(session.scope, current) ? session.runtime.select(nowMs, current) : null;
+  if (session !== active) return null;
+  if (!same(session.scope, current)) {
+    await discardProof(session);
+    return null;
+  }
+  if (session.proof && session.proof.date !== usagePlanDiagnosticDate()) await discardProof(session);
+  return selectSession(session, nowMs, current);
+}
+
+function selectSession(session, nowMs, current) {
+  const selection = session.runtime.select(nowMs, current);
+  if (!selection || selection.fallback) return selection;
+  const proof = session.proof?.date === selection.date
+    && session.proof.date === usagePlanDiagnosticDate()
+    && session.proof.planDigest === session.cursor.digest ? structuredClone(session.proof) : null;
+  return { ...selection, proof, revision: session.cursor.revision, usageRevision: session.cursor.usageRevision };
 }
 
 // Popup only. Select from the same confirmed observation before and after the binding recheck.
@@ -175,7 +234,7 @@ export async function readPopupPlanSnapshot(expected) {
   const now = Date.now(), date = usagePlanDiagnosticDate(now);
   const {revision, usageRevision, weekStart, balance} = session.cursor;
   if (balance.date !== date || weekStart !== getBeijingWeekPeriod(date).weekStart) return null;
-  const selection = session.runtime.select(now, current);
+  const selection = selectSession(session, now, current);
   if (!selection || selection.fallback || selection.date !== date) return null;
   return {revision, usageRevision, weekStart, selection};
 }
