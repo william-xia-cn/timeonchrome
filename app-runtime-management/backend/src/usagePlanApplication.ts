@@ -3,10 +3,10 @@ import { sha256Hex } from './crypto';
 import { HttpError } from './http';
 
 const DAY=86400000, OFFSET=28800000, LIMIT=512;
-const SILENCE_MS=7*DAY;
 type ReadScope={accountId:string;childId:string;fromDate:string;toDate:string;webActivated:boolean;basis?:string};
 type Head={date:string;machine_id:string;local_user_id:string;assignment_version:number;manifest_id:string;revision:number;manifest_hash:string};
-type Assignment={machine_id:string;local_user_id:string;assignment_version:number;starts:number;ends:number|null;revoked_at_ms:number|null;seen:number|null};
+type Assignment={machine_id:string;local_user_id:string;assignment_version:number;starts:number;ends:number|null;
+  revoked_at_ms:number|null;first_seen:number|null;last_seen:number|null};
 
 export function usagePlanApplicationScope(input:Record<string,unknown>,now:number):ReadScope {
   const fields=['accountId','childId','fromDate','toDate','webActivated','basis'];
@@ -28,8 +28,15 @@ export function usagePlanApplicationScope(input:Record<string,unknown>,now:numbe
 const sourceKey=(source:Pick<Assignment,'machine_id'|'local_user_id'|'assignment_version'>)=>
   JSON.stringify([source.machine_id,source.local_user_id,source.assignment_version]);
 const baseChanged=()=>new HttpError(409,'PLAN_APPLICATION_BASIS_CHANGED','应用发布依据已有变化。');
+const beijingDay=(time:number)=>Math.floor((time+OFFSET)/DAY);
 
-async function readBasis(db:D1Database,scope:ReadScope) {
+function observationDays(first:number|null,last:number|null,now:number) {
+  if(first===null||last===null||!Number.isSafeInteger(first)||!Number.isSafeInteger(last)||first<=0||last<first||last>now)
+    return null;
+  return [beijingDay(first),beijingDay(last)];
+}
+
+async function readBasis(db:D1Database,scope:ReadScope,now:number) {
   const {accountId,childId,fromDate,toDate}=scope;
   const weekEnd=Date.parse(toDate+'T00:00:00+08:00')+DAY,weekStart=Date.parse(fromDate+'T00:00:00+08:00');
   const sunday=new Date(weekStart+6*DAY+OFFSET).toISOString().slice(0,10);
@@ -52,7 +59,7 @@ async function readBasis(db:D1Database,scope:ReadScope) {
         (SELECT MIN(MAX(n.effective_at_ms,n.created_at_ms)) FROM runtime_user_assignments_v2 n
          WHERE n.machine_id=a.machine_id AND n.local_user_id=a.local_user_id
            AND n.assignment_version>a.assignment_version) AS ends, m.revoked_at_ms,
-        CASE WHEN u.first_seen_at_ms>0 AND u.last_seen_at_ms>=u.first_seen_at_ms THEN u.last_seen_at_ms END AS seen
+        u.first_seen_at_ms AS first_seen, u.last_seen_at_ms AS last_seen
       FROM runtime_user_assignments_v2 a JOIN runtime_machines_v2 m ON m.id=a.machine_id
       LEFT JOIN runtime_machine_users_v2 u ON u.machine_id=a.machine_id AND u.local_user_id=a.local_user_id
       WHERE m.account_id=?1 AND a.child_id=?2 AND a.protected=1 AND MAX(a.effective_at_ms,a.created_at_ms,m.created_at_ms)<?3
@@ -88,11 +95,12 @@ async function readBasis(db:D1Database,scope:ReadScope) {
     !!state.active!==scope.webActivated||!!state.prepared!==scope.webActivated||heads.length>LIMIT||assignments.length>LIMIT)
     throw baseChanged();
   const activityDates=activity.results.map(row=>(row as {date:string}).date);
-  // 心跳同日抖动不改变账面覆盖。精确发布时间仍由发布头和分配区间验证。
-  const stages=assignments.map(({seen,...source})=>[
-    source,seen===null||!Number.isSafeInteger(seen)||seen<0?null:Math.floor((seen+OFFSET)/DAY),
-  ]);
-  return {revision:state.revision,heads,assignments,activityDates,
+  // 按本次扫描结束的服务端时间检查观察，避免把在途写入的正常心跳当作未来时间。
+  const observedAt=Math.max(now,Date.now());
+  const stages=assignments.map(({first_seen,last_seen,...source})=>({
+    ...source,observedDays:observationDays(first_seen,last_seen,observedAt),
+  }));
+  return {revision:state.revision,heads,assignments:stages,activityDates,
     basis:await sha256Hex(JSON.stringify([accountId,childId,fromDate,toDate,state,heads,stages,activityDates]))};
 }
 
@@ -114,7 +122,7 @@ export function applicationDisplayHours(rows:ReadonlyArray<{kind:string;hour:num
 
 export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now:number,signal?:AbortSignal,display=false) {
   signal?.throwIfAborted();
-  const initial=await readBasis(db,scope);
+  const initial=await readBasis(db,scope,now);
   if(scope.basis!==undefined) {
     if(scope.basis!==initial.basis)throw baseChanged();
     return {accountId:scope.accountId,childId:scope.childId,fromDate:scope.fromDate,toDate:scope.toDate,
@@ -129,9 +137,6 @@ export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now
       head.revision!==expected.revision||head.date!==expected.date||sourceKey(head)!==sourceKey(expected);
   })) throw baseChanged();
   const startWeek=Date.parse(scope.fromDate+'T00:00:00+08:00');
-  const verifiedIds=new Set([...native.days.values()].flatMap(value=>
-    value.complete&&value.applicationUsage?.complete?value.references.map(ref=>ref.manifestId):[]));
-  const weeklyPublishers=new Set(initial.heads.filter(head=>verifiedIds.has(head.manifest_id)).map(sourceKey));
   for(let start=startWeek;start<=Date.parse(scope.toDate+'T00:00:00+08:00');start+=DAY){
     const date=new Date(start+OFFSET).toISOString().slice(0,10);
     const heads=initial.heads.filter(head=>head.date===date);
@@ -150,8 +155,8 @@ export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now
           if(published.has(key))return true;
           if(row.starts>=through||(row.ends!==null&&row.ends<=start)||
             (row.revoked_at_ms!==null&&row.revoked_at_ms<=start))return true;
-          if(row.seen===null||!Number.isSafeInteger(row.seen)||row.seen<0||row.seen>now)return false;
-          return weeklyPublishers.has(key)?row.seen<start||row.seen>=start+DAY:Math.max(row.seen,row.starts)<startWeek-SILENCE_MS;
+          // 仅排除当日无发布、无观察、无其他现有活动证据的来源。
+          return row.observedDays!==null&&!row.observedDays.includes(beijingDay(start));
         })){
           const {complete,reasonCodes,references,applicationUsage}=value;
           snapshot={complete,reasonCodes,references,applicationUsage,
@@ -162,7 +167,7 @@ export async function readUsagePlanApplication(db:D1Database,scope:ReadScope,now
     days.push({date,snapshot});
   }
   signal?.throwIfAborted();
-  if(initial.basis!==(await readBasis(db,scope)).basis)throw baseChanged();
+  if(initial.basis!==(await readBasis(db,scope,now)).basis)throw baseChanged();
   return {accountId:scope.accountId,childId:scope.childId,fromDate:scope.fromDate,toDate:scope.toDate,
     basis:initial.basis,revision:initial.revision,days};
 }

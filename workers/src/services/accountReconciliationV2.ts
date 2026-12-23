@@ -4,7 +4,8 @@ import {
   buildAuditDeviceAccountFromSegments,
   compareDeviceAccountAudit,
 } from '../../../extension/core/account-reconciliation-v2.js';
-import { readManifestAccountV2 } from './profileAccountsV2';
+import { splitSegmentByLocalHour } from '../../../extension/core/usage-segments.js';
+import { readManifestAccountV2, type DeviceAccountManifestV2 } from './profileAccountsV2';
 
 function parseJson(value: string | null): any {
   if (!value) return null;
@@ -58,6 +59,68 @@ export async function readRawSegments(env: Env, profileId: string, deviceId: str
       ORDER BY id ASC${limit===undefined?'':' LIMIT ?'}`
   ).bind(profileId, deviceId, date, rawCutoff, ...(limit===undefined?[]:[limit])).all<any>();
   return (result.results || []).map(normalizeRawSegment);
+}
+
+const hasManagedDomain = (row: any) => (row.kind === 'daily_target' || row.kind === 'hourly_target') &&
+  row.isFallback === false && row.managedTargetType === 'domain' && typeof row.managedTargetId === 'string' &&
+  !!row.targetKey && row.targetKey === row.managedTargetId.trim();
+const managedTargetFields = [
+  'managedTargetId', 'managedTargetType', 'managedTargetNamespace', 'managedTargetValue', 'managedTargetLabelAtTime',
+  'targetSourceAtTime', 'targetRuleId', 'targetMatchLevel', 'targetClassificationAtTime',
+];
+const representativeCell = (period: string, target: string, domain: string, channel: string, mode: string, bucket: string) =>
+  JSON.stringify([period, target, domain, channel, mode, bucket]);
+
+// 独立对账仍核对原统计摘要。更正读取只放行重建元数据及可证明的同格代表域名差异。
+export function matchesWebCorrectionStats(
+  account: DeviceAccountManifestV2,
+  audit: Awaited<ReturnType<typeof buildAuditDeviceAccountFromSegments>>,
+  comparison: ReturnType<typeof compareDeviceAccountAudit>,
+  members: any[],
+): boolean {
+  if (comparison.matched) return true;
+  if (!account.manifestVerified || !account.complete || account.lossCount !== 0 ||
+      !comparison.rawFactHashMatched || comparison.rawFactCountDelta !== 0 ||
+      comparison.totalSecondsDelta !== 0 || comparison.rowDifferenceCount !== 0 ||
+      account.rows.length !== audit.rows.length) return false;
+
+  const businessKey = ({segmentsCount, firstSeenAt, lastSeenAt, ...row}: any) => {
+    if (hasManagedDomain(row)) delete row.fallbackDomain;
+    return canonicalDeviceAccountJson(row);
+  };
+  const rebuilt = new Map(audit.rows.map(row => [businessKey(row), row]));
+  const required = new Map<string, any>();
+  const domains = new Set<string>();
+  for (const row of account.rows) {
+    const key = businessKey(row);
+    const match = rebuilt.get(key);
+    if (!match) return false;
+    rebuilt.delete(key);
+    if (row.fallbackDomain === match.fallbackDomain) continue;
+    if (!hasManagedDomain(row) || typeof row.fallbackDomain !== 'string' || !row.fallbackDomain) return false;
+    domains.add(row.fallbackDomain);
+    required.set(representativeCell(row.periodKey, row.targetKey, row.fallbackDomain, row.channel, row.mode, row.quotaBucket), row);
+  }
+  if (rebuilt.size !== 0) return false;
+  if (!required.size) return true;
+
+  function confirmRepresentative(segment: any, period: string) {
+    const bucket = segment.quotaBucketAtTime || segment.mode || 'unknown';
+    const cell = representativeCell(period, segment.managedTargetId.trim(), segment.domain, segment.channel, segment.mode, bucket);
+    const row = required.get(cell);
+    if (row && managedTargetFields.every(field => row[field] === (segment[field] || null))) required.delete(cell);
+  }
+  for (const segment of members) {
+    if (segment.date !== account.date || !domains.has(segment.domain) || segment.managedTargetType !== 'domain' ||
+      typeof segment.managedTargetId !== 'string' || !Number.isSafeInteger(segment.durationSeconds) ||
+      segment.durationSeconds <= 0 || segment.startMs >= segment.endMs) continue;
+    confirmRepresentative(segment, segment.date);
+    for (const slice of splitSegmentByLocalHour(segment)) {
+      if (slice.durationSeconds > 0) confirmRepresentative(segment, slice.hourKey);
+    }
+    if (!required.size) return true;
+  }
+  return false;
 }
 
 function resultFingerprint(status: string, comparison: any): Promise<string> {

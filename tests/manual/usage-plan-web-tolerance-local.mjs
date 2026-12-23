@@ -21,7 +21,7 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     const changeMetadata=rows=>rows.map(row=>({...row,firstSeenAt:null,lastSeenAt:null,segmentsCount:row.segmentsCount+1}));
     const mondayId=await webPublish(monday,102,members,device,changeMetadata);
     const fridayFact=await webRaw(3,1,friday,secondDevice,study);
-    await webPublish(friday,175,[fridayFact],secondDevice);
+    await webPublish(friday,175,[fridayFact],secondDevice,changeMetadata);
     await appPublish(monday,269,{rest:9934,blocked:13285});
     await appPublish(tuesday,246,{rest:19873});
     const wedBrowser=await webRaw(3820,1,wednesday,device,composite);
@@ -118,7 +118,12 @@ await testPublishedEvidence({formalDeviceEndpoint:true,fixtureOptions:{parentPre
     assert(dayEnd.blockers.some(problem=>problem.code==='DAY_END_EVIDENCE_PENDING'));
     const reduction=await preview('POST',{expectedRevision:1,operations:[{type:'actual-week',weekStart:monday,weekRest:1200}]});
     assert.equal(reduction.canSave,false);
-    assert(reduction.blockers.some(problem=>problem.code==='OCCUPANCY_UNKNOWN'));
+    // 已确认消费与严格下界足以证明降额会扩大超支，不能仅因部分待核而拒绝。
+    const minimum=Object.values(overflow.days).reduce((sum,d)=>sum+(d.actualRestSeconds??d.observedRestSeconds??0),0);
+    assert(minimum>1260*60);
+    assert(reduction.blockers.some(problem=>problem.code==='BUDGET_EXCESS_WORSENED'&&
+      problem.weekStart===monday&&problem.type==='rest'&&problem.before===1260&&problem.after===1200),
+      JSON.stringify(reduction.blockers));
 
     // 同档案读取另一北京周，边界重新从 0 累计。
     const previous='2026-12-07';
