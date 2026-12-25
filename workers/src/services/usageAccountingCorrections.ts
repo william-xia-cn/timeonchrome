@@ -247,13 +247,14 @@ function mapRow(row: any): UsageAccountingCorrection {
 export async function listUsageAccountingCorrections(
   env: Env,
   profileId: string,
-  options: { from?: string; to?: string; deviceId?: string } = {},
+  options: { from?: string; to?: string; deviceId?: string; domainLikePattern?: string } = {},
 ): Promise<UsageAccountingCorrection[]> {
   const where = ['profile_id = ?'];
   const binds: any[] = [profileId];
   if (options.from) { where.push('date >= ?'); binds.push(options.from); }
   if (options.to) { where.push('date <= ?'); binds.push(options.to); }
   if (options.deviceId) { where.push('device_id = ?'); binds.push(options.deviceId); }
+  if (options.domainLikePattern) { where.push("domain LIKE ? ESCAPE '\\'"); binds.push(options.domainLikePattern); }
   try {
     const result = await env.DB.prepare(
       `SELECT c.*, s.managed_target_id
@@ -458,6 +459,71 @@ export function applyCorrectionsToV1StatsRows(
     }
   }
   return rows.filter((row) => Number(row.duration_seconds || 0) > 0);
+}
+
+type ReconciliationSlice = { device_id: string; date: string; domain: string; channel: string; mode: string };
+type ReconciliationStatsRow = ReconciliationSlice & { duration_seconds: number };
+type ReconciliationSegmentRow = ReconciliationSlice & { seconds: number };
+type ReconciliationIssue = Omit<ReconciliationSlice, 'device_id'> & { code: 'CORRECTION_SOURCE_INSUFFICIENT' };
+
+export function reconcileV1CorrectionSlices(
+  stats: ReconciliationStatsRow[],
+  segments: ReconciliationSegmentRow[],
+  corrections: UsageAccountingCorrection[],
+) {
+  const key = (device: string, date: string, domain: string, channel: string) =>
+    JSON.stringify([device, date, domain, channel]);
+  const sliceKey = (row: ReconciliationSlice) => key(row.device_id, row.date, row.domain, row.channel);
+  const groupBy = <K, T>(rows: T[], rowKey: (row: T) => K) => {
+    const groups = new Map<K, T[]>();
+    for (const row of rows) {
+      const groupKey = rowKey(row);
+      const group = groups.get(groupKey);
+      if (group) group.push(row);
+      else groups.set(groupKey, [row]);
+    }
+    return groups;
+  };
+  const statsBySlice = groupBy(stats, (row) => sliceKey(row));
+  const correctionsBySlice = groupBy(uniqueCorrections(corrections).filter((row) => row.durationSeconds > 0), (row) =>
+    key(row.deviceId, row.date, row.domain, row.channel));
+  const correctedStats: ReconciliationStatsRow[] = [];
+  const incompleteModes = new Map<string, Set<string>>();
+  const issues = new Map<string, ReconciliationIssue>();
+
+  for (const [slice, sliceCorrections] of correctionsBySlice) {
+    const sliceStats = statsBySlice.get(slice) || [];
+    statsBySlice.delete(slice);
+    const relatedModes = new Map<string, Set<string>>();
+    for (const { originalMode, effectiveMode } of sliceCorrections) {
+      const modes = new Set([originalMode, effectiveMode,
+        ...(relatedModes.get(originalMode) || []), ...(relatedModes.get(effectiveMode) || [])]);
+      for (const mode of modes) relatedModes.set(mode, modes);
+    }
+    const groupedStats = groupBy(sliceStats, (row) => relatedModes.get(row.mode));
+    for (const [modes, group] of groupBy(sliceCorrections, (row) => relatedModes.get(row.originalMode)!)) {
+      try {
+        correctedStats.push(...applyCorrectionsToV1StatsRows(groupedStats.get(modes) || [], group, 'daily_domain'));
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'CORRECTION_SOURCE_INSUFFICIENT') throw error;
+        const { date, domain, channel } = group[0];
+        const excluded = incompleteModes.get(slice) || new Set<string>();
+        incompleteModes.set(slice, excluded);
+        for (const mode of modes) {
+          excluded.add(mode);
+          issues.set(JSON.stringify([date, domain, channel, mode]), { date, domain, channel, mode, code: error.message });
+        }
+      }
+    }
+    correctedStats.push(...(groupedStats.get(undefined) || []));
+  }
+
+  for (const rows of statsBySlice.values()) correctedStats.push(...rows);
+  return {
+    stats: correctedStats.filter((row) => Number(row.duration_seconds || 0) > 0),
+    segments: segments.filter((row) => !incompleteModes.get(sliceKey(row))?.has(row.mode)),
+    issues: [...issues.values()],
+  };
 }
 
 export function compactUsageAccountingCorrectionDeltas(rows: UsageAccountingCorrection[]) {

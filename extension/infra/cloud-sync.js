@@ -169,6 +169,7 @@ const CLOUD_CONFIG = {
     V1_LAST_HOURLY_STATS_UPLOAD_AT: 'cloud_v1_last_hourly_stats_upload_at',
     V1_LAST_TARGET_STATS_UPLOAD_AT: 'cloud_v1_last_target_stats_upload_at',
     V1_LAST_HOURLY_TARGET_STATS_UPLOAD_AT: 'cloud_v1_last_hourly_target_stats_upload_at',
+    USAGE_STATS_HISTORY_SCHEDULE: 'usage_stats_history_schedule_v1',
     USAGE_STATS_HISTORY_SYNCED_THROUGH_DATE: 'usage_stats_history_synced_through_date_v1',
     USAGE_STATS_TODAY_LAST_UPLOAD_AT: 'usage_stats_today_last_upload_at_v1',
     USAGE_STATS_TODAY_LAST_ERROR: 'usage_stats_today_last_error_v1',
@@ -2731,9 +2732,9 @@ async function clearNoOpHourlyStats(hourKeys, limit = 24) {
 async function getEarliestLocalUsageDate(today) {
   const dates = new Set();
   const [segmentsById, dailyStats, hourlyStats] = await Promise.all([
-    getAllUsageSegments().catch(() => ({})),
-    getDailyUsageStats().catch(() => ({})),
-    getHourlyUsageStats().catch(() => ({})),
+    getAllUsageSegments(),
+    getDailyUsageStats(),
+    getHourlyUsageStats(),
   ]);
 
   for (const segment of Object.values(segmentsById || {})) {
@@ -2752,14 +2753,15 @@ async function getEarliestLocalUsageDate(today) {
   return [...dates].sort()[0] || null;
 }
 
-async function getHistoricalUsageRepairDates(today) {
+async function getHistoricalUsageRepairDates(today, { strict = false } = {}) {
   const dates = new Set();
+  const readPending = (promise, fallback) => strict ? promise : promise.catch(() => fallback);
   const [segments, daily, target, hourly, hourlyTarget] = await Promise.all([
-    getPendingUsageSegments().catch(() => ({ segments: [] })),
-    getPendingDailyStats().catch(() => ({ dirtyDates: [] })),
-    getPendingTargetStats().catch(() => ({ dirtyDates: [] })),
-    getPendingHourlyStats().catch(() => ({ dirtyHourKeys: [] })),
-    getPendingHourlyTargetStats().catch(() => ({ dirtyHourKeys: [] })),
+    readPending(getPendingUsageSegments(), { segments: [] }),
+    readPending(getPendingDailyStats(), { dirtyDates: [] }),
+    readPending(getPendingTargetStats(), { dirtyDates: [] }),
+    readPending(getPendingHourlyStats(), { dirtyHourKeys: [] }),
+    readPending(getPendingHourlyTargetStats(), { dirtyHourKeys: [] }),
   ]);
   for (const segment of segments.segments || []) {
     if (isDateKeyString(segment?.date) && compareDateKeys(segment.date, today) < 0) dates.add(segment.date);
@@ -3657,6 +3659,7 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
       } catch (error) {
         const errorCode = normalizeUploadErrorCode(error);
         result.segments.retryError = errorCode;
+        if (fullSegmentRepair && historyGlobalUploadError(error)) result.globalError = historyUploadErrorCode(error);
         await markUsageSegmentUploadFailed(batchIds, errorCode);
         result.segments.failed += batchIds.length;
         result.segments.pendingCount += segmentIds.length - offset;
@@ -3698,6 +3701,10 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
       addUploadError(result.stats, `stats ${pkg.date}`, error.message);
       result.failed++;
       result.errors.push(`stats ${pkg.date}: ${error.message}`);
+      if (fullSegmentRepair && historyGlobalUploadError(error)) {
+        result.globalError = historyUploadErrorCode(error);
+        return result;
+      }
     }
   } else {
     await markDailyStatsUploaded([pkg.date], Date.now(), pkg.revisions?.daily);
@@ -3722,6 +3729,10 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
       addUploadError(result.targetStats, `target stats ${pkg.date}`, error.message);
       result.failed++;
       result.errors.push(`target stats ${pkg.date}: ${error.message}`);
+      if (fullSegmentRepair && historyGlobalUploadError(error)) {
+        result.globalError = historyUploadErrorCode(error);
+        return result;
+      }
     }
   } else {
     await markTargetStatsUploaded([pkg.date], Date.now(), pkg.revisions?.target);
@@ -3753,6 +3764,10 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
         result.hourlyStats.errors.push(`hourly stats ${payload.hourKey}: ${error.message}`);
         result.failed++;
         result.errors.push(`hourly stats ${payload.hourKey}: ${error.message}`);
+        if (fullSegmentRepair && historyGlobalUploadError(error)) {
+          result.globalError = historyUploadErrorCode(error);
+          return result;
+        }
       }
     }
     if (uploadedHours > 0) {
@@ -3789,6 +3804,10 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
         result.hourlyTargetStats.errors.push(`hourly target stats ${payload.hourKey}: ${error.message}`);
         result.failed++;
         result.errors.push(`hourly target stats ${payload.hourKey}: ${error.message}`);
+        if (fullSegmentRepair && historyGlobalUploadError(error)) {
+          result.globalError = historyUploadErrorCode(error);
+          return result;
+        }
       }
     }
     if (uploadedHours > 0) {
@@ -3973,101 +3992,166 @@ async function uploadTodayUsageStatsSnapshotV1({ enabled = false } = {}) {
   return result;
 }
 
-async function getUsageHistoryWatermark(today) {
-  const yesterday = addDaysToDateKey(today, -1);
-  const storage = await chrome.storage.local.get(CLOUD_CONFIG.KEYS.USAGE_STATS_HISTORY_SYNCED_THROUGH_DATE);
-  const stored = storage?.[CLOUD_CONFIG.KEYS.USAGE_STATS_HISTORY_SYNCED_THROUGH_DATE];
-  if (isDateKeyString(stored)) {
-    return compareDateKeys(stored, yesterday) >= 0 ? yesterday : stored;
-  }
-  const earliest = await getEarliestLocalUsageDate(today);
-  return earliest ? addDaysToDateKey(earliest, -1) : yesterday;
+function historyGlobalUploadError(error) {
+  const code = historyUploadErrorCode(error);
+  return /^(http_(401|403|429|5\d\d)|fetch_failed|request_aborted|request_timeout|device_unbound|ledger_binding_changed|no_device_token)$/.test(code);
+}
+
+function historyUploadErrorCode(error) {
+  if (error?.code === 'DEVICE_UNBOUND') return 'device_unbound';
+  if (Number.isInteger(error?.status)) return `http_${error.status}`;
+  if (error?.message === 'No device token') return 'no_device_token';
+  return normalizeUploadErrorCode(error);
 }
 
 async function uploadHistoricalUsageStatsByWatermarkV1({ enabled = false } = {}) {
-  const effectiveEnabled = enabled !== undefined ? enabled : statsFoundationV1SyncEnabled;
-  if (!syncState.deviceToken) {
-    return { ...makeUsageDateSyncResult({ dryRun: true }), skipped: true, errors: ['No device token'] };
-  }
-  if (syncState.monitoringEnabled === 0) {
-    return { ...makeUsageDateSyncResult({ dryRun: true }), skipped: true, errors: [] };
+  if (!syncState.deviceToken || syncState.monitoringEnabled === 0) {
+    return { ...makeUsageDateSyncResult({ dryRun: true }), skipped: true,
+      errors: syncState.deviceToken ? [] : ['No device token'] };
   }
 
   const today = getDateKey();
   const yesterday = addDaysToDateKey(today, -1);
-  let waterline = await getUsageHistoryWatermark(today);
-  const start = addDaysToDateKey(waterline, 1);
-  const repairDates = await getHistoricalUsageRepairDates(today);
-  const sequentialDates = [];
-  let sequentialDate = start;
-  while (
-    sequentialDate && compareDateKeys(sequentialDate, yesterday) <= 0 &&
-    sequentialDates.length < CLOUD_CONFIG.MAX_HISTORY_USAGE_DATES_PER_SYNC
-  ) {
-    sequentialDates.push(sequentialDate);
-    sequentialDate = addDaysToDateKey(sequentialDate, 1);
-  }
-  const datesToProcess = [...new Set([...sequentialDates, ...repairDates])]
-    .slice(0, CLOUD_CONFIG.MAX_HISTORY_USAGE_DATES_PER_SYNC);
-  const result = makeUsageDateSyncResult({ dryRun: !effectiveEnabled });
-  result.waterlineBefore = waterline;
-  result.dates = [];
+  const { USAGE_STATS_HISTORY_SCHEDULE: scheduleKey,
+    USAGE_STATS_HISTORY_SYNCED_THROUGH_DATE: waterlineKey,
+    USAGE_STATS_HISTORY_LAST_UPLOAD_AT: lastUploadKey,
+    USAGE_STATS_HISTORY_LAST_ERROR: lastErrorKey } = CLOUD_CONFIG.KEYS;
+  const storage = await chrome.storage.local.get([scheduleKey, waterlineKey]);
+  const repairDates = await getHistoricalUsageRepairDates(today, { strict: true });
+  const stored = storage[waterlineKey];
+  const schedule = storage[scheduleKey] || {};
+  const anchor = isDateKeyString(schedule.anchor) && schedule.anchor <= yesterday ? schedule.anchor : null;
+  const earliest = isDateKeyString(stored) || anchor ? null
+    : [await getEarliestLocalUsageDate(today), repairDates[0]].filter(Boolean).sort()[0];
+  let waterline = isDateKeyString(stored) ? (stored < yesterday ? stored : yesterday)
+    : anchor || (earliest ? addDaysToDateKey(earliest, -1) : yesterday);
+  const confirmed = new Set((Array.isArray(schedule.confirmed) ? schedule.confirmed : [])
+    .filter(date => isDateKeyString(date) && date > waterline && date <= yesterday));
+  for (const date of repairDates) confirmed.delete(date);
 
-  if (datesToProcess.length === 0) {
-    result.skipped = true;
-    result.waterlineAfter = waterline;
+  // After a bounded round, resume after its last attempt and wrap to the oldest date.
+  // A confirmed date is only visited again if its own outbox becomes dirty.
+  const limit = CLOUD_CONFIG.MAX_HISTORY_USAGE_DATES_PER_SYNC;
+  const start = addDaysToDateKey(waterline, 1);
+  let cursor = isDateKeyString(schedule.cursor) && schedule.cursor <= yesterday ? schedule.cursor : null;
+  const retryDates = new Set((Array.isArray(schedule.retryDates) ? schedule.retryDates : [])
+    .filter(date => isDateKeyString(date) && date <= yesterday));
+  const datesToProcess = new Set([...repairDates, ...retryDates]);
+  const addUnconfirmed = (first, last) => {
+    let count = 0;
+    for (let date = first; date <= last && count < limit; date = addDaysToDateKey(date, 1)) {
+      if (!confirmed.has(date)) {
+        datesToProcess.add(date);
+        count++;
+      }
+    }
+  };
+  if (cursor && cursor >= start) {
+    addUnconfirmed(addDaysToDateKey(cursor, 1), yesterday);
+    addUnconfirmed(start, cursor);
+  } else {
+    addUnconfirmed(start, yesterday);
+  }
+  const orderedDates = [...datesToProcess].sort();
+  const dates = cursor
+    ? [...orderedDates.filter(date => date > cursor), ...orderedDates.filter(date => date <= cursor)]
+    : orderedDates;
+  const result = makeUsageDateSyncResult({ dryRun: !enabled });
+  result.waterlineBefore = waterline;
+  result.waterlineAfter = waterline;
+  result.dates = [];
+  result.skipped = !enabled || dates.length === 0;
+  if (!enabled || dates.length === 0) {
+    if (!enabled) result.dates = dates.slice(0, limit);
     return result;
   }
 
-  for (const date of datesToProcess) {
-    result.dates.push(date);
-    if (!effectiveEnabled) {
-      continue;
-    }
-
-    const pkg = await buildUsageDateUploadPackage(date);
-    const dateResult = await uploadUsageDatePackageParts(pkg, { enabled: true, fullSegmentRepair: true });
-    mergeUsageDatePartResults(result, dateResult);
-    if (dateResult.failed > 0 || dateResult.errors.length > 0) {
-      await cloudStorageSet({
-        [CLOUD_CONFIG.KEYS.USAGE_STATS_HISTORY_LAST_ERROR]: dateResult.errors.join('; ') || `history usage stats upload failed: ${date}`,
-      }).catch(() => {});
-      break;
-    }
-
-    let postUploadComplete = false;
-    try {
-      const integrity = await getRemoteUsageDateIntegrity(date);
-      postUploadComplete = isCloudIntegrityCompleteForPackage(integrity, pkg);
-    } catch (error) {
-      logCloudFailureIncidentBestEffort({
-        level: 'warning',
-        eventCode: 'cloud_usage_history_post_upload_integrity_failed',
-        scope: 'usage_history_integrity',
-        error,
-        safeMessage: 'Usage history post-upload integrity check failed',
-      });
-    }
-    if (!postUploadComplete) {
-      const message = `history usage stats not converged after upload: ${date}`;
-      result.failed++;
-      result.errors.push(message);
-      await cloudStorageSet({
-        [CLOUD_CONFIG.KEYS.USAGE_STATS_HISTORY_LAST_ERROR]: message,
-      }).catch(() => {});
-      break;
-    }
-
-    if (date === addDaysToDateKey(waterline, 1)) waterline = date;
-    await cloudStorageSet({
-      [CLOUD_CONFIG.KEYS.USAGE_STATS_HISTORY_SYNCED_THROUGH_DATE]: waterline,
-      [CLOUD_CONFIG.KEYS.USAGE_STATS_HISTORY_LAST_UPLOAD_AT]: Date.now(),
-      [CLOUD_CONFIG.KEYS.USAGE_STATS_HISTORY_LAST_ERROR]: null,
-    }).catch(() => {});
+  // Freeze the initial predecessor before a successful later date can clean up local rows.
+  if (!isDateKeyString(stored) && !anchor) {
+    await cloudStorageSet({ [scheduleKey]: { ...schedule, anchor: waterline } });
   }
 
+  let firstFailure = null;
+  const delivered = new Set();
+  const recordFailure = (date, stage, code, { global = false, count = true } = {}) => {
+    const message = `history ${date} ${stage}: ${code}`;
+    firstFailure ||= message;
+    retryDates.add(date);
+    if (count) {
+      result.failed++;
+      result.errors.push(message);
+    }
+    if (global) result.globalError = code;
+    logCloudFailureIncidentBestEffort({
+      level: 'warning',
+      eventCode: 'cloud_usage_history_date_failed',
+      scope: `usage_history_${stage}_${date}`,
+      error: code,
+      evidence: { date, stage },
+      safeMessage: 'Usage history date failed',
+    });
+  };
+
+  for (const date of dates.slice(0, limit)) {
+    result.dates.push(date);
+    cursor = date;
+    let stage = 'package';
+    try {
+      const pkg = await buildUsageDateUploadPackage(date);
+      stage = 'upload';
+      const dateResult = await uploadUsageDatePackageParts(pkg, { enabled: true, fullSegmentRepair: true });
+      mergeUsageDatePartResults(result, dateResult);
+      if (dateResult.failed > 0 || dateResult.errors.length > 0) {
+        const globalError = dateResult.globalError || [dateResult.segments.retryError, ...dateResult.errors]
+          .find(historyGlobalUploadError);
+        const failedPart = ['segments', 'stats', 'targetStats', 'hourlyStats', 'hourlyTargetStats']
+          .find(part => dateResult[part].failed > 0);
+        recordFailure(date, failedPart || stage, globalError ? historyUploadErrorCode(globalError) : 'upload_failed',
+          { global: Boolean(globalError), count: false });
+        if (globalError) break;
+        continue;
+      }
+
+      stage = 'integrity';
+      const integrity = await getRemoteUsageDateIntegrity(date);
+      if (!isCloudIntegrityCompleteForPackage(integrity, pkg)) {
+        recordFailure(date, stage, 'not converged');
+        continue;
+      }
+
+      retryDates.delete(date);
+      delivered.add(date);
+      if (date > waterline) confirmed.add(date);
+    } catch (error) {
+      const global = historyGlobalUploadError(error);
+      recordFailure(date, stage, global ? historyUploadErrorCode(error) : 'date_failed', { global });
+      if (global) break;
+    }
+  }
+
+  // Hold the storage mutation lane while checking pending revisions and saving progress.
+  // A new revision cannot become clean on the strength of a response for its predecessor.
+  await runStorageMutation(async storage => {
+    const pending = await getHistoricalUsageRepairDates(today, { strict: true });
+    for (const date of pending) {
+      confirmed.delete(date);
+      if (delivered.delete(date)) recordFailure(date, 'revision', 'revision_pending');
+    }
+    const originalWaterline = waterline;
+    let next = addDaysToDateKey(waterline, 1);
+    while (confirmed.delete(next)) {
+      waterline = next;
+      next = addDaysToDateKey(waterline, 1);
+    }
+    await storage.set({
+      [scheduleKey]: { cursor, confirmed: [...confirmed], retryDates: [...retryDates],
+        anchor: isDateKeyString(stored) || originalWaterline !== waterline ? null : originalWaterline },
+      ...(isDateKeyString(stored) || originalWaterline !== waterline ? { [waterlineKey]: waterline } : {}),
+      [lastErrorKey]: firstFailure,
+      ...(delivered.size ? { [lastUploadKey]: Date.now() } : {}),
+    });
+  }, { priority: 'sync', source: 'usage_history_schedule' });
   result.waterlineAfter = waterline;
-  if (!effectiveEnabled) result.skipped = true;
   return result;
 }
 
@@ -4139,6 +4223,7 @@ async function syncUsageUploadsByDateWatermarkV1({ enabled = false } = {}) {
   result.uploaded += pendingSegments.uploaded;
   const rawErrors = new Set(result.segments.errors);
   const statsErrors = result.errors.filter(error => !rawErrors.has(error));
+  if (history.globalError && !history.segments.retryError) statsErrors.push(history.globalError);
   const v1Failed = result.failed;
   const runV2Stage = async (stage, task) => {
     let part;

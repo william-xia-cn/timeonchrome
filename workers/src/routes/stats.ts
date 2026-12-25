@@ -14,6 +14,7 @@ import {
   applyCorrectionsToV1StatsRows,
   compactUsageAccountingCorrectionDeltas,
   listUsageAccountingCorrections,
+  reconcileV1CorrectionSlices,
   processRestrictedReattributions,
 } from '../services/usageAccountingCorrections';
 
@@ -1951,14 +1952,14 @@ export const statsRouter = {
       }>();
 
       const segmentResult = await env.DB.prepare(
-        `SELECT u.date, u.domain, u.channel, COALESCE(c.effective_mode, u.mode) AS mode,
+        `SELECT u.device_id, u.date, u.domain, u.channel, COALESCE(c.effective_mode, u.mode) AS mode,
                 COALESCE(SUM(u.duration_seconds), 0) as seconds
          FROM usage_segments_v1 u
          LEFT JOIN usage_segment_corrections_v1 c ON c.segment_id = u.id
          WHERE ${segmentWhere.join(' AND ')}
-         GROUP BY u.date, u.domain, u.channel, COALESCE(c.effective_mode, u.mode)`
+         GROUP BY u.device_id, u.date, u.domain, u.channel, COALESCE(c.effective_mode, u.mode)`
       ).bind(...segmentBinds).all<{
-        date: string; domain: string; channel: string; mode: string; seconds: number;
+        device_id: string; date: string; domain: string; channel: string; mode: string; seconds: number;
       }>();
 
       const rowsByKey = new Map<string, {
@@ -1977,10 +1978,11 @@ export const statsRouter = {
         existing[side] += Number(row.seconds || 0);
         rowsByKey.set(key, existing);
       };
-      const corrections = await listUsageAccountingCorrections(env, profileId, { from, to });
-      const correctedStatsRows = applyCorrectionsToV1StatsRows(statsResult.results || [], corrections, 'daily_domain');
-      for (const row of correctedStatsRows) put({ ...row, seconds: row.duration_seconds }, 'statsSeconds');
-      for (const row of segmentResult.results || []) put(row, 'segmentSeconds');
+      const domainLikePattern = rawDomain ? binds[binds.length - 1] : undefined;
+      const corrections = await listUsageAccountingCorrections(env, profileId, { from, to, domainLikePattern });
+      const reconciled = reconcileV1CorrectionSlices(statsResult.results || [], segmentResult.results || [], corrections);
+      for (const row of reconciled.stats) put({ ...row, seconds: row.duration_seconds }, 'statsSeconds');
+      for (const row of reconciled.segments) put(row, 'segmentSeconds');
 
       const rows = [...rowsByKey.values()]
         .map((row) => {
@@ -2024,7 +2026,7 @@ export const statsRouter = {
         statusCounts: {} as Record<string, number>,
       });
 
-      return json({ rows, summary });
+      return json({ rows, summary, partial: reconciled.issues.length > 0, issues: reconciled.issues });
     }
 
     // ═══════════════════════════════════════════════════════════════════════════════

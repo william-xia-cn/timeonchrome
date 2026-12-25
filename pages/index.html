@@ -1684,6 +1684,7 @@
             <button class="btn-save" id="reconciliation-load-btn" style="padding:7px 14px;font-size:13px;">查询</button>
           </div>
           <div id="reconciliation-summary" style="display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-bottom:12px;">加载中...</div>
+          <div id="reconciliation-issues" role="status" hidden style="margin-bottom:12px;font-size:12px;color:var(--danger);overflow-wrap:anywhere;"></div>
           <div id="reconciliation-table"><div class="empty"><div class="icon">⏳</div>加载中...</div></div>
         </div>
         </section>
@@ -2242,7 +2243,7 @@ let quotaCloudAccountSnapshotV2 = null;
 let siteAccessDefaults = null; // 系统缺省清单 { defaultStudySites, defaultRestrictedEntertainmentSites, defaultBlockedSites }
 let cloudSettlementState = { range: 'today', rows: [], nextCursor: null, hasMore: false };
 let cloudMediaSettlementState = { range: 'today', rows: [], nextCursor: null, hasMore: false };
-let cloudReconciliationState = { range: 'today', rows: [], summary: null };
+let cloudReconciliationState = { range: 'today', result: null };
 let cloudClientLogState = { range: 'today', rows: [], nextCursor: null, hasMore: false };
 let cloudSystemManagementActiveTab = 'reconciliation';
 let cloudRulesManagementActiveTab = 'quota';
@@ -2573,6 +2574,7 @@ async function selectProfile(id) {
   document.getElementById('cloud-usage-table').innerHTML='';
   for(const chart of ['cloud-usage-week-chart','cloud-usage-main-chart','cloud-usage-legend'])document.getElementById(chart)?.replaceChildren();
   currentProfileId = id;
+  resetReconciliationDisplay();
   window.resetTimeManagement?.();
   cloudUsageState.detail = null;
   window.resetCompositeReviews?.();
@@ -8791,7 +8793,7 @@ function formatSignedSecs(value) {
   return sign + fmtSecs(Math.abs(seconds));
 }
 
-async function fetchStatsReconciliation(range) {
+async function fetchStatsReconciliation(profileId, range) {
   const params = new URLSearchParams();
   const bounds = getReconciliationRange(range);
   params.set('from', bounds.from);
@@ -8799,19 +8801,24 @@ async function fetchStatsReconciliation(range) {
   const domainInput = document.getElementById('reconciliation-domain-input');
   const domain = domainInput?.value?.trim();
   if (domain) params.set('domain', domain);
-  return await api(`/profiles/${currentProfileId}/stats-reconciliation/v1?${params.toString()}`);
+  return await api(`/profiles/${profileId}/stats-reconciliation/v1?${params.toString()}`);
 }
 
 function renderReconciliationTable() {
   const tableEl = document.getElementById('reconciliation-table');
-  if (!tableEl) return;
+  const result = cloudReconciliationState.result;
+  if (!tableEl || !result) return;
   const showAll = !!document.getElementById('reconciliation-show-all')?.checked;
-  const rows = showAll
-    ? cloudReconciliationState.rows
-    : cloudReconciliationState.rows.filter(row => Number(row.deltaSeconds || 0) !== 0);
+  const rows = showAll ? result.rows : result.rows.filter(row => Number(row.deltaSeconds || 0) !== 0);
 
   if (rows.length === 0) {
-    tableEl.innerHTML = '<div class="empty"><div class="icon">✅</div>当前筛选下没有差异</div>';
+    if (result.partial) {
+      tableEl.innerHTML = result.rows.length
+        ? '<div class="empty">可核对部分无差异行</div>'
+        : '<div class="empty">当前查询暂无可核对明细</div>';
+    } else {
+      tableEl.innerHTML = '<div class="empty"><div class="icon">✅</div>当前筛选下没有差异</div>';
+    }
     return;
   }
 
@@ -8849,32 +8856,86 @@ function renderReconciliationTable() {
   `;
 }
 
-async function renderReconciliationPage() {
-  if (!currentProfileId) return;
+function resetReconciliationDisplay() {
+  cloudReconciliationState.result = null;
   const summaryEl = document.getElementById('reconciliation-summary');
   const tableEl = document.getElementById('reconciliation-table');
+  const issuesEl = document.getElementById('reconciliation-issues');
   if (summaryEl) summaryEl.textContent = '加载中...';
   if (tableEl) tableEl.innerHTML = '<div class="empty"><div class="icon">⏳</div>加载中...</div>';
+  if (issuesEl) {
+    issuesEl.hidden = true;
+    issuesEl.textContent = '';
+  }
+}
 
+function renderReconciliationIssues(partial, issues) {
+  const issuesEl = document.getElementById('reconciliation-issues');
+  if (!issuesEl || !partial) return;
+
+  issuesEl.hidden = false;
+  const heading = document.createElement('strong');
+  heading.textContent = issues.length
+    ? `待核对（${issues.length} 组）`
+    : '另有部分数据待核对';
+  issuesEl.append(heading);
+  if (!issues.length) return;
+
+  const list = document.createElement('ul');
+  list.style.paddingInlineStart = '1.5em';
+  const modes = { study: '学习', composite: '复合', rest: '休息', locked: '锁定', paused: '暂停' };
+  for (const issue of issues) {
+    const item = document.createElement('li');
+    const reason = issue.code === 'CORRECTION_SOURCE_INSUFFICIENT'
+      ? '原统计秒数不足以核对历史更正'
+      : '该组数据暂无法核对';
+    const mode = Object.hasOwn(modes, issue.mode) ? modes[issue.mode] : '未知模式';
+    item.textContent = [issue.date, issue.domain, reconciliationTypeLabel(issue), mode, reason]
+      .filter(Boolean).join(' · ');
+    list.append(item);
+  }
+  issuesEl.append(list);
+}
+
+async function renderReconciliationPage() {
+  const profileId = currentProfileId;
+  if (!profileId) return;
+  const selection = profileSelectionGeneration;
+  const session = accountSessionGeneration;
   const range = getSelectedReconciliationRange();
-  cloudReconciliationState.range = range;
+  const request = { range, result: null };
+  cloudReconciliationState = request;
+  const isCurrent = () => request === cloudReconciliationState && profileId === currentProfileId &&
+    selection === profileSelectionGeneration && session === accountSessionGeneration;
+  const summaryEl = document.getElementById('reconciliation-summary');
+  const tableEl = document.getElementById('reconciliation-table');
+  resetReconciliationDisplay();
+
   try {
-    const payload = await fetchStatsReconciliation(range);
+    const payload = await fetchStatsReconciliation(profileId, range);
+    if (!isCurrent()) return;
+
     const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+    const issues = Array.isArray(payload?.issues) ? payload.issues : [];
+    const partial = payload?.partial === true || issues.length > 0;
     const summary = payload?.summary || {};
-    cloudReconciliationState.rows = rows;
-    cloudReconciliationState.summary = summary;
-    if (summaryEl) {
+    request.result = { rows, partial };
+    if (summaryEl && partial && rows.length === 0) {
+      summaryEl.textContent = '当前查询暂无可核对汇总';
+    } else if (summaryEl) {
       summaryEl.innerHTML = `
+        ${partial ? '<strong>汇总仅含可核对部分</strong>' : ''}
         <span>统计表：${escHtml(fmtSecs(Number(summary.statsSeconds || 0)))}</span>
         <span>落账聚合：${escHtml(fmtSecs(Number(summary.segmentSeconds || 0)))}</span>
         <span>差异：${escHtml(formatSignedSecs(summary.deltaSeconds))}</span>
-        <span>异常行：${Number(summary.mismatchCount || 0)}</span>
-        <span>总行数：${Number(summary.rowCount || 0)}</span>
+        <span>${partial ? '差异行' : '异常行'}：${Number(summary.mismatchCount || 0)}</span>
+        <span>${partial ? '可核对行' : '总行数'}：${Number(summary.rowCount || 0)}</span>
       `;
     }
+    renderReconciliationIssues(partial, issues);
     renderReconciliationTable();
   } catch (e) {
+    if (!isCurrent()) return;
     if (summaryEl) summaryEl.textContent = '加载失败';
     if (tableEl) tableEl.innerHTML = `<div class="empty"><div class="icon">⚠️</div>${escHtml(e.message)}</div>`;
   }

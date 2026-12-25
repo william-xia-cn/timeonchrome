@@ -208,12 +208,16 @@ async function run() {
   const initialRaw = copy(f.values.usage_segments_v1), initialStats = copy(f.values.daily_usage_stats_v1);
   f.values.device_account_v2_state = { schemaVersion: 1, byDate: { [date]: { revision: 7, status: 'published', manifestHash: 'A' } } };
   f.values.usage_stats_history_synced_through_date_v1 = date;
+  const historySchedule = { anchor: date, cursor: date, confirmed: [], retryDates: [date] };
+  f.values.usage_stats_history_schedule_v1 = historySchedule;
   assert((await f.bind(B)).success);
   assert.deepEqual(f.values.usage_segments_v1, {});
   assert.deepEqual(archived(f)[0].values.usage_segments_v1, initialRaw);
   assert.deepEqual(archived(f)[0].values.daily_usage_stats_v1, initialStats);
   assert.equal(f.values.device_account_v2_state.byDate, undefined);
   assert.equal(f.values.usage_stats_history_synced_through_date_v1, null);
+  assert.equal(f.values.usage_stats_history_schedule_v1, null);
+  assert.deepEqual(archived(f)[0].values.usage_stats_history_schedule_v1, historySchedule);
   await f.settle(B);
   const uploaded = await f.cloud.uploadUsageSegmentsV1({ enabled: true });
   assert.equal(uploaded.failed, 0);
@@ -223,6 +227,7 @@ async function run() {
   assert((await f.bind(A)).success);
   assert.deepEqual(f.values.usage_segments_v1, initialRaw);
   assert.deepEqual(f.values.daily_usage_stats_v1, initialStats);
+  assert.deepEqual(f.values.usage_stats_history_schedule_v1, historySchedule);
   assert.equal(f.values.device_account_v2_state.byDate[date].revision, 7);
   assert.equal(f.values.device_account_v2_state.byDate[date].status, 'published');
   const beforeRotation = copy(f.values);
