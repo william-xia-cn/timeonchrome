@@ -98,7 +98,7 @@ function run() {
   expectTrue('cloud sync 应持久化普通 usage 历史连续同步水位', cloudSyncSource.includes('usage_stats_history_synced_through_date_v1') && cloudSyncSource.includes('USAGE_STATS_HISTORY_SYNCED_THROUGH_DATE'));
   expectTrue('cloud sync 历史上传前应查询云端完整性', cloudSyncSource.includes('/device/stats-integrity/v1?date=') && cloudSyncSource.includes('isCloudIntegrityCompleteForPackage'));
   expectTrue('cloud sync 历史跳过上传前应要求云端自判完整', cloudSyncSource.includes('localHasData') && cloudSyncSource.includes('integrity.complete === false'));
-  expectTrue('cloud sync 历史补传后应再次核对完整性再推进水位', cloudSyncSource.includes('cloud_usage_history_post_upload_integrity_failed') && cloudSyncSource.includes('history usage stats not converged after upload'));
+  expectTrue('cloud sync 历史补传后应再次核对完整性再推进水位', cloudSyncSource.includes('const integrity = await getRemoteUsageDateIntegrity(date)') && cloudSyncSource.includes('if (!isCloudIntegrityCompleteForPackage(integrity, pkg))') && cloudSyncSource.includes("recordFailure(date, stage, 'not converged')"));
   expectTrue('cloud sync 普通 usage 主流程不再调用 dirty 上传函数', !cloudSyncSource.includes('const segmentResult = await uploadUsageSegmentsV1({ enabled })'));
   expectTrue('stats.ts 应在入库前执行 normalizeHostname', source.includes('const normalizedDomain = normalizeHostname(stat.domain);'));
   expectTrue('stats.ts 应跳过归一后非法域名', source.includes('if (!normalizedDomain) continue;'));
@@ -170,7 +170,7 @@ function run() {
   expectTrue('网站归类记录应合并同一观察源累计值', siteRequestsSource.includes('mergeObservationSummary') && siteRequestsSource.includes('ON CONFLICT(request_id, observation_source_id)') && siteRequestsSource.includes('MAX(observation_count, excluded.observation_count)'));
   expectTrue('网站归类记录批量上传应单条容错，避免整批 HTTP 500', siteRequestsSource.includes("code: 'SERVER_ERROR'") && siteRequestsSource.includes('site_classification_request_save_failed') && siteRequestsSource.includes('[SiteClassificationRequests] Upload item failed'));
   expectTrue('已有同目标记录应更新元数据而不是只返回旧值', siteRequestsSource.includes('mergeRequestMetadata') && siteRequestsSource.includes('record_source = CASE'));
-  expectTrue('网站归类记录审批应更新 profile config/version', siteRequestsSource.includes('siteClassificationRulesV1') && siteRequestsSource.includes('version = version + 1'));
+  expectTrue('网站归类记录审批应更新 profile config/version', siteRequestsSource.includes('siteClassificationRulesV1') && /UPDATE\s+profiles\s+SET\s+config\s*=\s*\?\s*,\s*version\s*=\s*version\s*\+\s*1\b/.test(siteRequestsSource));
   expectTrue('网站归类记录审批应支持学习/复合/退回/归为受限娱乐/归为黑名单', siteRequestsSource.includes('normalizeSiteClassificationDecision') && siteRequestsSource.includes('decisionToStatus') && siteRequestsSource.includes("decision === 'return'") && siteRequestsSource.includes("decision === 'reject'") && siteRequestsSource.includes("decision === 'blocked'") && siteRequestsSource.includes('customRestrictedEntertainmentList') && siteRequestsSource.includes('customBlockedSites'));
   expectTrue('profile 默认配置应包含 siteClassificationRulesV1', profileSource.includes('siteClassificationRulesV1: []') && profileSource.includes("'siteClassificationRulesV1'"));
   expectTrue('profile 默认配置应包含 clientLoggingPolicyV1', profileSource.includes('clientLoggingPolicyV1') && profileSource.includes("'clientLoggingPolicyV1'"));

@@ -10,6 +10,7 @@ export const LEDGER_BINDING_KEYS = [
   'media_segment_sync_outbox_v1', 'media_stats_sync_outbox_v1', 'hourly_media_stats_sync_outbox_v1',
   'event_log_v1', 'site_classification_requests_v1', 'composite_page_observations_v1',
   'cloud_pending_stats', 'cloud_pending_sessions', 'usage_stats_history_synced_through_date_v1',
+  'usage_stats_history_schedule_v1',
   'usage_stats_today_last_upload_at_v1', 'usage_stats_today_last_error_v1',
   'usage_stats_history_last_upload_at_v1', 'usage_stats_history_last_error_v1',
   'cloud_usage_upload_backoff_v1', 'cloud_media_upload_backoff_v1',
