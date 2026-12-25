@@ -1,7 +1,8 @@
 import { readPlanEvidence, reply, type PlanEnv } from '../routes/usagePlan';
 import { addDays, clock, PlanError, same } from './usagePlanCalendar.mjs';
 import { projectUsagePlanExecution } from './usagePlanExecution.mjs';
-import { usagePlanExecutionProfiles } from './usagePlanTarget';
+import { projectBudgetProof } from './usagePlanEvidence.mjs';
+import { usagePlanAllowed, usagePlanExecutionTargets } from './usagePlanTarget';
 
 type MachinePlanEnv=PlanEnv & {USAGE_PLAN_MACHINE_EXECUTION_ENABLED?:string};
 type Scope={schemaVersion:1;accountId:string;childId:string;machineId:string;localUserId:string;assignmentVersion:number;bindingId:string};
@@ -31,10 +32,11 @@ async function readSavedPlan(env:MachinePlanEnv,scope:Scope,week:string) {
   return {profile:head.results[0] as PlanHead|undefined, weeks:weeks.results as WeekRow[]};
 }
 
+const BUDGET_PROOF_TYPE='application/vnd.timeonchrome.budget-proof-v1+json';
 /** 仅由 Runtime 已授权的内部服务绑定调用。机器范围与浏览器设备范围分别签名。 */
-export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Record<string,unknown>,now=Date.now(),deadlineHeader:string|null=null,transport?:AbortSignal) {
-  const executionProfiles=usagePlanExecutionProfiles(env);
-  if(env.USAGE_PLAN_MACHINE_EXECUTION_ENABLED!=='true'||!executionProfiles.length)
+export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Record<string,unknown>,now=Date.now(),
+  deadlineHeader:string|null=null,transport?:AbortSignal,accept:string|null=null) {
+  if(env.USAGE_PLAN_MACHINE_EXECUTION_ENABLED!=='true')
     return reply({code:'USAGE_PLAN_EXECUTION_DISABLED'},404);
   if(!validScope(input)) return reply({code:'INVALID_SCOPE'},400);
   // 使用与 Runtime applicationSharedQuotaSourceKey 相同的字节派生。
@@ -53,23 +55,30 @@ export async function readMachineUsagePlanExecution(env:MachinePlanEnv,input:Rec
     const initial=await readSavedPlan(env,input,time.week);
     if(!initial.profile) return reply({code:'USAGE_PLAN_SCOPE_CHANGED'},403);
     const profile=initial.profile;
-    if(!executionProfiles.includes(profile.profile_id)) return reply({code:'USAGE_PLAN_EXECUTION_DISABLED'},404);
+    if(!usagePlanAllowed(usagePlanExecutionTargets(env),profile.profile_id,profile.templates))
+      return reply({code:'USAGE_PLAN_EXECUTION_DISABLED'},404);
     const revision=profile.plan_revision;
     if(revision===null||!profile.templates||initial.weeks.length!==2||
       initial.weeks.some(row=>row.revision<1||row.revision>revision))
       return reply({code:'PLAN_NOT_READY'},503);
-    const evidence=await readPlanEvidence(env,input.accountId,input.childId,time.week,time.today,now,'available',true,{signal,deadline});
+    const includeBudgetProof=accept===BUDGET_PROOF_TYPE;
+    const evidence=await readPlanEvidence(env,input.accountId,input.childId,time.week,time.today,now,'available',true,
+      {signal,deadline},false,includeBudgetProof);
+    const state={templates:JSON.parse(profile.templates),
+      weeks:Object.fromEntries(initial.weeks.map(row=>[row.week_start,JSON.parse(row.data_json)]))};
     const result=await projectUsagePlanExecution({
       scope:{childId:input.childId,bindingId:binding},
-      policyVersion:profile.policy_version,storedRevision:revision,time,evidence,
-      state:{templates:JSON.parse(profile.templates),
-        weeks:Object.fromEntries(initial.weeks.map(row=>[row.week_start,JSON.parse(row.data_json)]))},
+      policyVersion:profile.policy_version,storedRevision:revision,time,evidence,state,
     });
+    const proof=includeBudgetProof?await projectBudgetProof(state.weeks[time.week],evidence,result):null;
     signal.throwIfAborted();
     if(!same(initial,await readSavedPlan(env,input,time.week)))
       return reply({code:'USAGE_PLAN_SCOPE_CHANGED'},409);
     signal.throwIfAborted();
-    return reply(result);
+    const response=reply(proof?{plan:result,proof}:result);
+    response.headers.set('Vary','Accept');
+    if(proof) response.headers.set('Content-Type',BUDGET_PROOF_TYPE);
+    return response;
   } catch(error) {
     return reply({code:error instanceof PlanError?error.code:'USAGE_PLAN_UNAVAILABLE'},503);
   }

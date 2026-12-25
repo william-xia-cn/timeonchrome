@@ -68,7 +68,8 @@ async function readWebBasis(env:PublishedEvidenceEnv,scope:Scope,withSequence=fa
 }
 
 async function publishSequence(env:PublishedEvidenceEnv,scope:Scope,cursor:Sequence|undefined,
-  fingerprint:string,minimum:number) {
+  fingerprint:string,minimum:number,policyVersion:number,limits?:Limits) {
+  limits?.signal.throwIfAborted();
   if(cursor&&(!validSeconds(cursor.sequence)||cursor.through_date>scope.through))
     throw Error('PLAN_EVIDENCE_SEQUENCE_CHANGED');
   if(cursor?.through_date===scope.through&&cursor.fingerprint===fingerprint&&cursor.sequence>=minimum)
@@ -76,15 +77,26 @@ async function publishSequence(env:PublishedEvidenceEnv,scope:Scope,cursor:Seque
   const sequence=Math.max(minimum,(cursor?.sequence??0)+1);
   if(!validSeconds(sequence))throw Error('PLAN_EVIDENCE_SEQUENCE_OVERFLOW');
   // 不更新时间的重复读不会写库；并行读只能替换自己开始时读到的那一版。
-  const result=await env.DB.prepare(`INSERT INTO usage_plan_evidence_sequence_v1
-    (profile_id,through_date,fingerprint,sequence)
-    SELECT p.id,?3,?4,?5 FROM profiles p WHERE p.id=?1 AND p.account_id=?2
-    AND (?6 IS NULL OR EXISTS (SELECT 1 FROM usage_plan_evidence_sequence_v1 WHERE profile_id=p.id AND sequence=?6))
-    ON CONFLICT(profile_id) DO UPDATE SET through_date=excluded.through_date,fingerprint=excluded.fingerprint,sequence=excluded.sequence
-    WHERE usage_plan_evidence_sequence_v1.sequence=?6 AND usage_plan_evidence_sequence_v1.through_date<=excluded.through_date`)
-    .bind(scope.profileId,scope.accountId,scope.through,fingerprint,sequence,cursor?.sequence??null).run();
-  if(result.meta.changes!==1)throw Error('PLAN_EVIDENCE_SEQUENCE_CHANGED');
-  return sequence;
+  // 在同一写事务内核对胜方，避免从读副本或随后变化的视图复用库中序号。
+  const [write,read]=await env.DB.batch<Pick<Sequence,'sequence'>>([
+    env.DB.prepare(`INSERT INTO usage_plan_evidence_sequence_v1
+      (profile_id,through_date,fingerprint,sequence)
+      SELECT p.id,?3,?4,?5 FROM profiles p WHERE p.id=?1 AND p.account_id=?2
+      AND (?6 IS NULL OR EXISTS (SELECT 1 FROM usage_plan_evidence_sequence_v1 WHERE profile_id=p.id AND sequence=?6))
+      ON CONFLICT(profile_id) DO UPDATE SET through_date=excluded.through_date,fingerprint=excluded.fingerprint,sequence=excluded.sequence
+      WHERE usage_plan_evidence_sequence_v1.sequence=?6 AND usage_plan_evidence_sequence_v1.through_date<=excluded.through_date`)
+      .bind(scope.profileId,scope.accountId,scope.through,fingerprint,sequence,cursor?.sequence??null),
+    env.DB.prepare(`SELECT s.sequence FROM usage_plan_evidence_sequence_v1 s JOIN profiles p ON p.id=s.profile_id
+      WHERE p.id=?1 AND p.account_id=?2 AND s.through_date=?3 AND s.fingerprint=?4 AND p.version=?5`)
+      .bind(scope.profileId,scope.accountId,scope.through,fingerprint,policyVersion),
+  ]);
+  limits?.signal.throwIfAborted();
+  if(write.success&&read.success) {
+    const winner=read.results[0]?.sequence;
+    if(write.meta.changes===1)return sequence;
+    if(write.meta.changes===0&&validSeconds(winner)&&winner>=sequence)return winner;
+  }
+  throw Error('PLAN_EVIDENCE_SEQUENCE_CHANGED');
 }
 
 async function application(env:PublishedEvidenceEnv,scope:Scope,webActivated:boolean,basis?:string,limits?:Limits,display=false,includeBudgetProof=false) {
@@ -212,7 +224,8 @@ export async function readPublishedUsagePlanEvidence(env:PublishedEvidenceEnv,sc
   limits?.signal.throwIfAborted();
   const executionSequence=forExecution
     ?await publishSequence(env,scope,web.cursor,
-      await canonicalHash(['verified-bucket-exhaustion-v2',effectiveRevision,days.map(day=>[day.date,day.coverageComplete,day.expected])]),legacySequence+1)
+      await canonicalHash(['verified-bucket-exhaustion-v2',effectiveRevision,days.map(day=>[day.date,day.coverageComplete,day.expected])]),
+      legacySequence+1,web.state.version,limits)
     :legacySequence;
   return {...scope,effectiveRevision,executionSequence,days,writeGuard:{
     week:scope.weekStart,through:scope.through,webRevision:web.state.revision,activated:web.state.activated,

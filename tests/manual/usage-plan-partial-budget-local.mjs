@@ -36,6 +36,23 @@ await testPublishedEvidence({formalDeviceEndpoint:true,
       assert.ok(proof);
       assert.deepEqual([proof.dayRestFloorSeconds,proof.compositeFloorSeconds],expected);
       assert.equal(proof.weekRestFloorSeconds,100+expected[0]);
+      const negotiated=await fixture.dispatch({headers:{Accept:accept+', application/json'}});
+      const payload=await negotiated.json();
+      assert.equal(negotiated.status,200,JSON.stringify(payload));
+      assert.equal(negotiated.headers.get('content-type'),accept);
+      assert.match(negotiated.headers.get('vary'),/Accept/i);
+      assert.deepEqual(payload.plan,machine);
+      assert.notEqual(machine.digest,data.plan.digest);
+      const native=await validateUsagePlanBudgetProof(payload.proof,machine);
+      assert.ok(native);
+      assert.deepEqual([native.dayRestFloorSeconds,native.compositeFloorSeconds,native.weekRestFloorSeconds],
+        [...expected,proof.weekRestFloorSeconds]);
+      assert.equal(await validateUsagePlanBudgetProof(payload.proof,data.plan),null);
+      if(expected[0]===1833){
+        for(const Accept of [accept+';q=0, application/json','*/*',accept+';q=invalid']){
+          assert.deepEqual((await fixture.read({headers:{Accept}})).data,machine);
+        }
+      }
       assert.ok(['adopted','unchanged'].includes(await browser.adoptAuthenticated(data.plan,scope)));
       const selection={...browser.select(now,scope),proof};
       assert.equal(selection.plan.restSeconds,1800);

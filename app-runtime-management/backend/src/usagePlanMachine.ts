@@ -6,6 +6,16 @@ import { isRecord } from './validation';
 
 export const MACHINE_USAGE_PLAN_ROUTE='/v2/machines/usage-plan-execution/v1';
 const CONTRACT='usage-plan-execution-v1';
+const PROOF_TYPE='application/vnd.timeonchrome.budget-proof-v1+json';
+function acceptsProof(request:Request) {
+  return request.headers.get('accept')?.split(',').some(entry=>{
+    const [media,...params]=entry.trim().toLowerCase().split(';');
+    if(media.trim()!==PROOF_TYPE) return false;
+    if(!params.length) return true;
+    const quality=params[0].trim().match(/^q=(0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$/);
+    return params.length===1 && quality!==null && Number(quality[1])>0;
+  })??false;
+}
 const ONLINE_MS=600_000; // 与机器列表的 online 窗口一致。
 const MAX_RESPONSE=512*1024;
 const GUARDIAN_MAX_MS=5000;
@@ -36,7 +46,28 @@ function intervals(value:unknown) {
   return true;
 }
 
-async function readProjectedPlan(response:Response,childId:string,bindingId:string,now:number,signal?:AbortSignal) {
+async function verifyDigest(value:Record<string,unknown>) {
+  const {digest,...signed}=value;
+  const canonical=JSON.stringify(signed,(_,item:unknown)=>isRecord(item)?
+    Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])):item);
+  if(await sha256Hex(canonical)!==digest) throw Error('plan digest');
+}
+
+async function verifyProof(proof:unknown,digest:string,balance:Record<string,unknown>,day:Record<string,unknown>) {
+  if(!exact(proof,['planDigest','date','dayRestFloorSeconds','weekRestFloorSeconds','compositeFloorSeconds','digest']) ||
+    proof.planDigest!==digest || proof.date!==balance.date) throw Error('proof scope');
+  const {dayRestFloorSeconds:daily,weekRestFloorSeconds:weekly,compositeFloorSeconds:composite}=proof;
+  const consistent=(floor:unknown,cap:unknown,left:unknown,used?:unknown)=>
+    floor===null || (version(floor) && (!version(used)||floor<=used) &&
+      (!version(cap)||!version(left,1)||floor<=cap-left));
+  if(!consistent(daily,day.restSeconds,balance.dayRemainingSeconds,balance.usedRestSeconds) ||
+    !consistent(weekly,day.weekRestSeconds,balance.weekRemainingSeconds,balance.weekUsedRestSeconds) ||
+    !consistent(composite,day.compositeSeconds,balance.compositeRemainingSeconds) ||
+    (version(daily)&&!version(weekly,daily))) throw Error('proof amount');
+  await verifyDigest(proof);
+}
+
+async function readProjectedPlan(response:Response,childId:string,bindingId:string,now:number,wantsProof:boolean,signal:AbortSignal) {
   const reader=response.body?.getReader();
   if(!reader) throw Error('empty plan');
   let length=0;
@@ -60,7 +91,11 @@ async function readProjectedPlan(response:Response,childId:string,bindingId:stri
   const bytes=new Uint8Array(length);
   let start=0;
   for(const part of parts) {bytes.set(part,start);start+=part.byteLength;}
-  const value:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+  const raw:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+  const hasProof=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()===PROOF_TYPE;
+  const envelope=hasProof && wantsProof && exact(raw,['plan','proof'])?raw:null;
+  if(hasProof && !envelope) throw Error('unexpected proof');
+  const value:unknown=envelope?envelope.plan:raw;
   if (!exact(value,['schemaVersion','childId','bindingId','policyVersion','revision','usageRevision',
     'digest','weekStart','days','fallback','balance']) || value.schemaVersion!==1 || value.childId!==childId ||
     value.bindingId!==bindingId || !version(value.policyVersion,1) || !version(value.revision,1) ||
@@ -92,11 +127,9 @@ async function readProjectedPlan(response:Response,childId:string,bindingId:stri
       (!provenExhausted&&weekRemainingSeconds!==(weekRestSeconds===null||weekUsedRestSeconds===null?null:Math.max(0,weekRestSeconds-weekUsedRestSeconds))))
       throw Error('plan balance mismatch');
   }
-  const {digest,...signed}=value;
-  const canonical=JSON.stringify(signed,(_,item:unknown)=>isRecord(item)?
-    Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])):item);
-  if(await sha256Hex(canonical)!==digest) throw Error('plan digest');
-  return value;
+  await verifyDigest(value);
+  if(envelope) await verifyProof(envelope.proof,value.digest,balance,value.days[index]);
+  return envelope??value;
 }
 
 function online(grant:Grant,at:number) {
@@ -146,10 +179,12 @@ export async function routeMachineUsagePlan(request:Request,env:MachinePlanEnv,n
   let plan:Record<string,unknown>|undefined,capabilityStatus=0;
   let stage='guardian_fetch';
   const signal=AbortSignal.timeout(GUARDIAN_MAX_MS);
+  const wantsProof=acceptsProof(request);
   try {
     const read=async()=>{
       const response=await capability.fetch(new Request('https://guardian-capability/readMachineUsagePlanExecution',{
-        method:'POST',headers:{'content-type':'application/json',[PLAN_DEADLINE_HEADER]:String(currentTime()+GUARDIAN_MAX_MS)},signal,
+        method:'POST',headers:{'content-type':'application/json',[PLAN_DEADLINE_HEADER]:String(currentTime()+GUARDIAN_MAX_MS),
+          ...(wantsProof?{accept:PROOF_TYPE}:{})},signal,
         body:JSON.stringify({schemaVersion:1,accountId:machine.accountId,childId:before.child_id,machineId:machine.machineId,
           localUserId,assignmentVersion,bindingId}),
       }));
@@ -157,7 +192,7 @@ export async function routeMachineUsagePlan(request:Request,env:MachinePlanEnv,n
       capabilityStatus=response.status;
       if(!response.ok){stage='guardian_status';await response.body?.cancel();return;}
       stage='guardian_decode';
-      return await readProjectedPlan(response,before.child_id,bindingId,currentTime(),signal);
+      return await readProjectedPlan(response,before.child_id,bindingId,currentTime(),wantsProof,signal);
     };
     // 进到响应体读取时仍受同一预算约束。取消不会省略最后的分配复核。
     let rejectAbort:()=>void=()=>{};
@@ -184,5 +219,7 @@ export async function routeMachineUsagePlan(request:Request,env:MachinePlanEnv,n
   if(!plan){unavailable(stage);throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');}
   if(new Date(now+28800000).toISOString().slice(0,10)!==new Date(currentTime()+28800000).toISOString().slice(0,10))
     throw new HttpError(503,'USAGE_PLAN_UNAVAILABLE','机器使用计划服务暂不可用。');
-  return jsonResponse(plan,{headers:{'cache-control':'no-store'}});
+  const response=jsonResponse(plan,{headers:{'cache-control':'no-store','vary':'Accept'}});
+  if(Object.hasOwn(plan,'proof')) response.headers.set('content-type',PROOF_TYPE);
+  return response;
 }

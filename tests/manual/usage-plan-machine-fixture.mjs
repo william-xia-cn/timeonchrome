@@ -171,11 +171,14 @@ export async function createMachinePlanFixture(options={}) {
     compatibilityDate:'2026-08-31',compatibilityFlags:['nodejs_compat'],
     d1Databases:{RUNTIME_DB:'runtime-machine-fixture'},bindings:{USAGE_PLAN_MACHINE_EXECUTION_ENABLED:enabled?'true':'false',
       ...(published&&enabled&&options.runtimeEvidenceEnabled!==false?{USAGE_PLAN_PUBLISHED_EVIDENCE_ENABLED:'true'}:{})},
-    serviceBindings:{GUARDIAN_COMPUTER_USAGE:{name:guardianName,entrypoint:'ComputerUsageService'},...(measurement?{D1_TEST_HOOK:d1Hook}:{})}});
+    serviceBindings:{GUARDIAN_COMPUTER_USAGE:options.machineResponse?
+      async request=>new FixtureResponse(JSON.stringify(await options.machineResponse(request)),{headers:{'content-type':options.machineType()}}):
+      {name:guardianName,entrypoint:'ComputerUsageService'},...(measurement?{D1_TEST_HOOK:d1Hook}:{})}});
   const executionLists=initializeViaParent?[
     ['both',` ${childId} , ${alternateChildId} , ${childId} `],
     ['remaining',alternateChildId],
     ['empty',''],
+    ['all',' * '],
     ['invalid',childId+',invalid id'],
     ['empty-item',childId+', ,'+alternateChildId],
   ]:[];
@@ -190,8 +193,9 @@ export async function createMachinePlanFixture(options={}) {
       guardianWorker('guardian-split',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:[childId,alternateChildId,'uninitialized'].join(',')}),
       guardianWorker('guardian-split-invalid',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:childId+',invalid id'}),
       guardianWorker('guardian-split-empty',true,{USAGE_PLAN_PREVIEW_PROFILE_IDS:''}),
+      guardianWorker('guardian-default-preview-disabled',true,{USAGE_PLAN_PREVIEW_ENABLED:'false'},null),
       ...executionLists.map(([name,list])=>guardianWorker('guardian-execution-list-'+name,true,{
-        USAGE_PLAN_PREVIEW_PROFILE_IDS:[childId,alternateChildId,'uninitialized'].join(','),
+        USAGE_PLAN_PREVIEW_PROFILE_IDS:name==='all'?list:name==='empty'?'':[childId,alternateChildId,'uninitialized'].join(','),
         USAGE_PLAN_EXECUTION_PROFILE_IDS:list,
       })),
     ]:[]),
@@ -326,7 +330,8 @@ async function serve() {
       if(req.url?.split('?')[0]!==base){res.writeHead(404);res.end();return;}
       const auth=req.headers.authorization;
       const credential=typeof auth==='string'&&auth.startsWith('Bearer ')?auth.slice(7):null;
-      const response=await fixture.dispatch({path:req.url,method:req.method,credential});
+      const response=await fixture.dispatch({path:req.url,method:req.method,credential,
+        headers:req.headers.accept?{Accept:req.headers.accept}:{}});
       res.writeHead(response.status,Object.fromEntries(response.headers));
       res.end(Buffer.from(await response.arrayBuffer()));
     } catch {res.writeHead(503);res.end();}

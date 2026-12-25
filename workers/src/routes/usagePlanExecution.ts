@@ -3,7 +3,7 @@ import { readBody, readPlanEvidence, reply, type PlanEnv } from './usagePlan';
 import { clock, addDays, END, minuteAmount, PlanError, requirePlan, same } from '../services/usagePlanCalendar.mjs';
 import { adjustUsagePlanWeek } from '../services/usagePlanWeek.mjs';
 import { projectBudgetProof, validSeconds } from '../services/usagePlanEvidence.mjs';
-import { usagePlanExecutionProfiles } from '../services/usagePlanTarget';
+import { usagePlanAllowed, usagePlanExecutionTargets } from '../services/usagePlanTarget';
 import { CONTRACT, checkUsagePlanCursor, projectUsagePlanExecution } from '../services/usagePlanExecution.mjs';
 
 export const USAGE_PLAN_DEVICE_ROUTE = '/device/usage-plan-execution/v1';
@@ -47,7 +47,7 @@ export async function readScope(env: ExecutionEnv,binding:Binding,weekStart:stri
   const [profile,weeks]=await env.DB.batch([
     env.DB.prepare(`SELECT p.account_id,p.version AS policy_version,t.revision AS plan_revision,t.data_json AS templates
       FROM profiles p JOIN devices d ON d.profile_id=p.id
-      JOIN usage_plan_templates_v1 t ON t.profile_id=p.id
+      LEFT JOIN usage_plan_templates_v1 t ON t.profile_id=p.id
       WHERE p.id=? AND d.id=? AND d.device_token=? AND d.status='bound' AND COALESCE(d.monitoring_enabled,1)=1`)
       .bind(binding.profileId,binding.deviceId,binding.token),
     env.DB.prepare(`SELECT week_start,revision,data_json FROM usage_plan_weeks_v1 WHERE profile_id=?
@@ -55,7 +55,7 @@ export async function readScope(env: ExecutionEnv,binding:Binding,weekStart:stri
       AND COALESCE(monitoring_enabled,1)=1) ORDER BY week_start`)
       .bind(binding.profileId,weekStart,next,selectedWeek,binding.profileId,binding.deviceId,binding.token),
   ]);
-  const owner=profile.results[0] as ScopeRow|undefined;
+  const owner=profile.results[0] as ScopeRow|{account_id:string;policy_version:number;plan_revision:null;templates:null}|undefined;
   const rows=weeks.results as WeekRow[];
   return owner ? {owner,rows} : null;
 }
@@ -131,12 +131,14 @@ export async function handleUsagePlanExecution(request:Request,env:ExecutionEnv,
     const identity=await verifyDeviceTokenFromRequest(request,env);
     if(!identity) return reply({code:'UNAUTHORIZED'},401);
     if(identity.unbound || !identity.deviceId) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
-    if(!usagePlanExecutionProfiles(env).includes(identity.profileId)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
+    const targets=usagePlanExecutionTargets(env);
     const binding={profileId:identity.profileId,deviceId:identity.deviceId,token:request.headers.get('Authorization')!.slice(7)};
     const time=clock(now);
     const initial=await readScope(env,binding,time.week);
+    if(!usagePlanAllowed(targets,binding.profileId,initial?.owner.templates)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
     if(!initial) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
     const {owner,rows}=initial;
+    if(owner.plan_revision===null) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
     requirePlan(rows.length===2 && rows.every(row=>row.revision>0 && row.revision<=owner.plan_revision),'PLAN_NOT_READY');
     const state={templates:JSON.parse(owner.templates),weeks:Object.fromEntries(rows.map(row=>[row.week_start,JSON.parse(row.data_json)]))};
     const cursor=cursorFromQuery(query);

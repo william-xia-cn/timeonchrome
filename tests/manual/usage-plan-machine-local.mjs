@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createMachinePlanFixture } from './usage-plan-machine-fixture.mjs';
+import { canonicalHash } from '../../workers/src/services/usagePlanEvidence.mjs';
 
 const fixture=await createMachinePlanFixture();
 const {read,rd,gd,planPath,credential,browserToken,otherMachineToken,machineId,childId,localUserId,assignmentVersion,now}=fixture;
@@ -38,6 +39,41 @@ try {
   assert.deepEqual({...before,bindingId:scopedBrowser.bindingId,digest:scopedBrowser.digest},scopedBrowser);
   assert.equal(scopedBrowser.bindingId,'browser-fixture');
   assert.notEqual(before.digest,scopedBrowser.digest);
+
+  const media='application/vnd.timeonchrome.budget-proof-v1+json';
+  const headers={Accept:media+', application/json'};
+  const current=(await expect({headers},200)).data;
+  assert.deepEqual(current.plan,before);
+  assert.equal(current.proof.planDigest,before.digest);
+  let body=before, type='application/json';
+  const upstream=await createMachinePlanFixture({machineType:()=>type,machineResponse:()=>body});
+  try {
+    const status=async (expected,options={headers})=>{
+      const result=await upstream.read(options);
+      assert.equal(result.status,expected,JSON.stringify(result.data));
+      if(expected===200) assert.deepEqual(result.data,body);
+    };
+    await status(200); // 旧 Guardian 仍给出 v1。
+    body=current;
+    await status(503);
+    type=media;
+    await status(200);
+    await status(503,{});
+    body={...current,other:1};
+    await status(503);
+    body={...current,proof:{...current.proof,digest:'a'.repeat(64)}};
+    await status(503);
+    const {digest,...original}=current.proof;
+    for(const change of [{date:'2026-12-16'},{planDigest:scopedBrowser.digest},{extra:0},{dayRestFloorSeconds:-1},
+      {weekRestFloorSeconds:6599},{dayRestFloorSeconds:6601,weekRestFloorSeconds:6601},
+      {compositeFloorSeconds:1801},{weekRestFloorSeconds:0.5},{weekRestFloorSeconds:null}]){
+      const signed={...original,...change};
+      body={plan:before,proof:{...signed,digest:await canonicalHash(signed)}};
+      await status(503);
+    }
+    assert.deepEqual(await upstream.snapshot(),upstream.baseline);
+    console.log('PASS machine proof: legacy Guardian, negotiated type, scope, date, digest and amount checks');
+  } finally {await upstream.close();}
 
   await expect({credential:null},401,'UNAUTHORIZED');
   await expect({credential:'unrecognized-machine'},401,'UNAUTHORIZED');

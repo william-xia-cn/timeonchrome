@@ -117,6 +117,13 @@ await testPublishedEvidence({formalDeviceEndpoint:true,
       assert.equal('displayBounds' in plan.balance,false);
       assert.deepEqual((await fixture.read(browserParams)).data,plan);
       assert.ok(await validateUsagePlanBudgetProof(proof,plan));
+      const machine=await fixture.read({headers:{Accept:accept}});
+      assert.equal(machine.status,200,JSON.stringify(machine.data));
+      assert.deepEqual(machine.data.plan.balance,plan.balance);
+      const native=await validateUsagePlanBudgetProof(machine.data.proof,machine.data.plan);
+      assert.ok(native);
+      for(const field of ['dayRestFloorSeconds','weekRestFloorSeconds','compositeFloorSeconds'])
+        assert.equal(native[field],proof[field],field);
       assert.ok(['adopted','unchanged'].includes(await engine.adoptAuthenticated(plan,scope)));
       const selection={...engine.select(now,scope),proof};
       assert.deepEqual(usagePlanFacts(selection,'rest').reasons,reasons);
