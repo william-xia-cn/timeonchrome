@@ -57,16 +57,12 @@ if(measuring) {
       .bind(childId).first('sequence');
     assert.equal(await readSequence(),null,'evidence preview does not publish an execution cursor');
     const parallel=async()=>{
-      const candidates=await Promise.all([fixture.read(),fixture.read()]);
-      const first=candidates.find(result=>result.status===200);
-      assert(first,JSON.stringify(candidates));
-      for(const result of candidates){
-        if(result.status===200)assert.deepEqual(result.data,first.data);
-        else {
-          assert.equal(result.status,503);
-          assert.equal(publicCode(result.data),'USAGE_PLAN_UNAVAILABLE');
-        }
-      }
+      const [first,second,negotiated]=await Promise.all([fixture.read(),fixture.read(),
+        fixture.read({headers:{Accept:'application/vnd.timeonchrome.budget-proof-v1+json'}})]);
+      assert.deepEqual([first.status,second.status,negotiated.status],[200,200,200]);
+      assert.deepEqual(second.data,first.data);
+      assert.deepEqual(negotiated.data.plan,first.data);
+      assert.equal(negotiated.data.proof.planDigest,first.data.digest);
       return first.data;
     };
     const first=baseline?await plan():await parallel();

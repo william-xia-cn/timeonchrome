@@ -285,6 +285,85 @@ await testPublishedEvidence({formalDeviceEndpoint:true,initializeViaParent:true,
       .bind('2027-01-04').all();
     assert.deepEqual(splitWeeks.results,[{profile_id:childId},{profile_id:alternateChildId}]);
     assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(afterRevocation));
+
+    // 全量范围先开放读取资格，定时维护再为未初始化的存量档案按自己的配置准备两周。
+    const all=guardianList('all');
+    await gd.prepare(`UPDATE profiles SET config=json_set(config,'$.timeQuota.daily.thursday.restMinutes',137)
+      WHERE id='uninitialized'`).run();
+    const beforeAll=await snapshot();
+    assert.equal((await expect(manageSplit('uninitialized','GET',undefined,all),200)).persisted,false);
+    assert.deepEqual(await snapshot(),beforeAll);
+    assert((await fixture.prepareWeeks(now,runtimeList('all')))>0);
+    const initialized=await expect(manageSplit('uninitialized','GET',undefined,all),200);
+    assert.equal(initialized.persisted,true);
+    assert.equal(initialized.weeks.length,2);
+    assert.equal(initialized.budgetTemplate.days[3].rest.standard,137);
+    assert.equal(await fixture.prepareWeeks(now,runtimeList('all')),0);
+    assert.deepEqual(await expect(readWeek(),200),firstReadback);
+    const readExcludedMachine=worker=>fixture.read({worker,credential:excludedMachineToken,
+      path:excludedPath.pathname+excludedPath.search});
+    // 首次并发读和重读都应成功，复用同一用量序号。
+    const sequence=()=>gd.prepare("SELECT * FROM usage_plan_evidence_sequence_v1 WHERE profile_id='excluded'").first();
+    assert.equal(await sequence(),null);
+    const readExcludedBrowser=()=>read({worker:all,credential:excludedBrowserToken});
+    const firstPair=await Promise.all([readExcludedBrowser(),readExcludedMachine(runtimeList('all'))]);
+    const firstSequence=await sequence();
+    assert(firstSequence);
+    assert.deepEqual(firstPair.map(result=>result.status),[200,200],JSON.stringify(firstPair));
+    for(const {data} of firstPair) assert.equal(data.usageRevision-data.revision,firstSequence.sequence);
+    const [allBrowser,allWeek,allMachine]=await Promise.all([
+      expect(readExcludedBrowser(),200),
+      expect(readWeek({worker:all,credential:excludedBrowserToken}),200),
+      expect(readExcludedMachine(runtimeList('all')),200),
+    ]);
+    assert.deepEqual([allBrowser.childId,allWeek.cursor.childId,allMachine.childId],Array(3).fill('excluded'));
+    assert.deepEqual(allMachine.balance,allBrowser.balance);
+    assert.equal(allMachine.usageRevision,allBrowser.usageRevision);
+    assert.deepEqual(await sequence(),firstSequence);
+    console.log('First concurrent reads and rereads: both 200, one stable evidence sequence');
+    assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(beforeAll));
+
+    // 单独错绑标记与完全没有名单都不能授权存量档案。
+    const writeMarker=profileId=>gd.prepare(`UPDATE usage_plan_templates_v1
+      SET data_json=json_set(data_json,'$.autoEnabledFor',?) WHERE profile_id=?`).bind(profileId,childId).run();
+    const noList='guardian-target-revoked', noMachineList='runtime-guardian-target-revoked';
+    await writeMarker(alternateChildId);
+    const wrongMarker=await snapshot();
+    await expect(manageSplit(childId,'GET',undefined,noList),404,disabledParent);
+    await expect(read({worker:noList}),404,disabledBrowser);
+    await expect(readWeek({worker:noList}),404,disabledBrowser);
+    await expect(fixture.read({worker:noMachineList}),404,disabledMachine);
+    assert.deepEqual(await snapshot(),wrongMarker);
+
+    await writeMarker(childId);
+    const marked=await snapshot();
+    for(const [guardian,runtime] of [[noList,noMachineList],[guardianList('empty'),runtimeList('empty')]]){
+      assert.equal((await expect(manageSplit(childId,'GET',undefined,guardian),200)).persisted,true);
+      const [browser,week,machine]=await Promise.all([
+        expect(read({worker:guardian}),200),expect(readWeek({worker:guardian}),200),expect(fixture.read({worker:runtime}),200),
+      ]);
+      assert.deepEqual([browser.childId,week.cursor.childId,machine.childId],Array(3).fill(childId));
+      assert.deepEqual(machine.balance,browser.balance);
+      await expect(manageSplit(alternateChildId,'GET',undefined,guardian),404,disabledParent);
+      await expect(readOther({worker:guardian}),404,disabledBrowser);
+      await expect(readWeek({worker:guardian,credential:otherBrowserToken}),404,disabledBrowser);
+      await expect(machineOther({worker:runtime}),404,disabledMachine);
+    }
+    await expect(manageSplit(childId,'GET',undefined,'guardian-default-preview-disabled'),404,disabledParent);
+    await expect(read({worker:'guardian-default-preview-disabled'}),200);
+    await expect(read({worker:'guardian-execution-disabled'}),404,disabledBrowser);
+    await denyWeek('guardian-execution-disabled',fixture.browserToken,firstFollowUpCommit);
+    await expect(fixture.read({worker:'runtime-guardian-closed'}),404,disabledMachine);
+    await expect(fixture.read({worker:'runtime-closed'}),404,disabledMachine);
+    assert.deepEqual(await snapshot(),marked);
+    const automaticRollover=Date.parse('2027-01-04T00:02:00+08:00');
+    assert.equal(await fixture.prepareWeeks(automaticRollover,noMachineList),1);
+    assert.equal(await fixture.prepareWeeks(automaticRollover,noMachineList),0);
+    const automaticWeeks=await gd.prepare('SELECT profile_id FROM usage_plan_weeks_v1 WHERE week_start=?')
+      .bind('2027-01-11').all();
+    assert.deepEqual(automaticWeeks.results,[{profile_id:childId}]);
+    assert.deepEqual(withoutPlans(await snapshot()),withoutPlans(marked));
+    console.log('PASS automatic plan eligibility: bound marker, empty or missing lists, system switches, wildcard legacy setup and rollover; ledger unchanged');
     console.log('PASS execution allowlist: two bound profiles; each moved a routine and changed a budget; revoked preview denied; retained profile still saves; independent preview and rollover; ledger unchanged');
     console.log('PASS split profile gates: two preview and rollover profiles, one browser and machine execution profile');
     console.log('PASS single target profile and rollover: two valid Guardian and machine bindings; parent init and save with execution off; denied GET/POST/PUT and machine read; missing/empty/changed target; plans, raw ledgers and ACK retained');

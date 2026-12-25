@@ -6,7 +6,7 @@ import { budgetDisplayBounds, budgetOverview, canonicalHash, normalizeUsageEvide
 import { applyBudgetDayEnd, decideBudgetRequest } from '../services/usagePlanLifecycle.mjs';
 
 import { readPublishedUsagePlanEvidence, type PublishedEvidenceEnv } from '../services/usagePlanPublishedEvidence';
-import { usagePlanPreviewProfiles, type UsagePlanTargetEnv } from '../services/usagePlanTarget';
+import { usagePlanAllowed, usagePlanPreviewTargets, usagePlanExecutionTargets, type UsagePlanTargetEnv } from '../services/usagePlanTarget';
 import { displayUsageForWeek } from '../services/usagePlanDisplay.mjs';
 
 export type PlanEnv = PublishedEvidenceEnv & UsagePlanTargetEnv & {
@@ -100,7 +100,6 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
     const requestedWeek = query.get('weekStart');
     if (requestedWeek !== null) requirePlan(monday(requestedWeek) === requestedWeek,'INVALID_WEEK_START');
     const nextWeek = addDays(time.week,7);
-    if(!usagePlanPreviewProfiles(env).includes(profileId)) return reply({code:'PLAN_PREVIEW_DISABLED'},404);
     const [owner,templatesResult,weeksResult] = await env.DB.batch([
       env.DB.prepare('SELECT id,config,version FROM profiles WHERE id=? AND account_id=?').bind(profileId,accountId),
       env.DB.prepare(`SELECT data_json,revision FROM usage_plan_templates_v1
@@ -112,10 +111,12 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
         .bind(profileId,time.week,nextWeek,requestedWeek,profileId,accountId),
     ]);
     const profile=owner.results[0] as {id:string;config:string;version:number|null}|undefined;
+    const templatesRow = templatesResult.results[0] as {data_json:string;revision:number}|undefined;
+    if(!usagePlanAllowed(usagePlanPreviewTargets(env),profileId,templatesRow?.data_json))
+      return reply({code:'PLAN_PREVIEW_DISABLED'},404);
     if(!profile) return reply({code:'PROFILE_NOT_FOUND'},404);
     const config = JSON.parse(profile.config);
     migrateLegacyTimeWindows(config);
-    const templatesRow = templatesResult.results[0] as {data_json:string;revision:number}|undefined;
     const revision = Number(templatesRow?.revision ?? 0);
     const weeks = weeksResult.results as Array<{week_start:string;data_json:string;revision:number}>;
     const storedWeeks = Object.fromEntries(weeks.map(row => [row.week_start,JSON.parse(row.data_json)]));
@@ -141,7 +142,7 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
       revision:rev, today:time.today, minute:time.minute, weekStart:time.week, selectedWeek:weekKey,
       week:decorate(state.weeks[weekKey]), weeks:[time.week,nextWeek].map(key => decorate(state.weeks[key])),
       persisted, previewOnly:true,
-      templates:{...state.templates,library:templateLibrary(state.templates,time)},
+      templates:{routines:state.templates.routines,budgets:state.templates.budgets,library:templateLibrary(state.templates,time)},
       routineTemplate:applies(state.templates.routines,time.today),
       budgetTemplate:applies(state.templates.budgets,time.week),
       legacy:state.weeks[weekKey] ? legacyComparison(state.weeks[weekKey],config) : null,
@@ -244,24 +245,69 @@ export async function handleUsagePlan(request: Request, env: PlanEnv, profileId:
   }
 }
 
-/** 仅为已初始化的隔离计划滚动准备周表。重复准备和并发模板编辑均受版本保护。 */
-export async function maintainUsagePlanPreview(env: Env & UsagePlanTargetEnv & {USAGE_PLAN_PREVIEW_ENABLED?:string}, now=Date.now()) {
-  const targets=usagePlanPreviewProfiles(env);
-  if(env.USAGE_PLAN_PREVIEW_ENABLED!=='true'||!targets.length) return 0;
+type MaintenanceEnv = Env & UsagePlanTargetEnv & {
+  USAGE_PLAN_PREVIEW_ENABLED?:string;
+  USAGE_PLAN_EXECUTION_ENABLED?:string;
+  USAGE_PLAN_MACHINE_EXECUTION_ENABLED?:string;
+};
+
+/** 仅补缺周。无模板的存量档案须先被选中执行，不能因可预览就落库。 */
+export async function maintainUsagePlanPreview(env: MaintenanceEnv, now=Date.now()) {
+  const preview=env.USAGE_PLAN_PREVIEW_ENABLED==='true';
+  const execute=env.USAGE_PLAN_EXECUTION_ENABLED==='true'||env.USAGE_PLAN_MACHINE_EXECUTION_ENABLED==='true';
+  if(!preview&&!execute) return 0;
+  const previewIds=preview?usagePlanPreviewTargets(env):[];
+  const executionIds=execute?usagePlanExecutionTargets(env):[];
   const time=clock(now), next=addDays(time.week,7);
-  const batches=await env.DB.batch(targets.map(target=>env.DB.prepare(`SELECT profile_id,revision,data_json FROM usage_plan_templates_v1 t
-    WHERE (SELECT COUNT(*) FROM usage_plan_weeks_v1 w WHERE w.profile_id=t.profile_id AND w.week_start IN (?,?)) < 2
-    AND t.profile_id=?`).bind(time.week,next,target)
-    ));
-  const results=batches.flatMap(batch=>batch.results) as Array<{profile_id:string;revision:number;data_json:string}>;
-  if(!results.length) return 0;
-  const statements=results.flatMap(row=>[time.week,next].map(week=>{
-    const plan=generatedWeek(JSON.parse(row.data_json),week);
-    return env.DB.prepare(`INSERT INTO usage_plan_weeks_v1(profile_id,week_start,revision,data_json,updated_at)
-      SELECT ?1,?2,?3,?4,?5 WHERE EXISTS
-        (SELECT 1 FROM usage_plan_templates_v1 WHERE profile_id=?1 AND revision=?3)
-      ON CONFLICT(profile_id,week_start) DO NOTHING`)
-      .bind(row.profile_id,week,row.revision,JSON.stringify(plan),now);
-  }));
-  return (await env.DB.batch(statements)).reduce((count,result)=>count+result.meta.changes,0);
+  // 按档案分页，完整两周的档案不传回模板。未初始化时才读取旧配置。
+  type Candidate={id:string;version:number|null;config:string|null;revision:number|null;data_json:string|null;
+    has_current:number;has_next:number};
+  let cursor='', count=0;
+  const pageSize=16;
+  while(true) {
+    const {results}=await env.DB.prepare(`SELECT p.id,p.version,CASE WHEN t.profile_id IS NULL THEN p.config END AS config,
+      t.revision,t.data_json,w.profile_id IS NOT NULL AS has_current,n.profile_id IS NOT NULL AS has_next
+      FROM profiles p LEFT JOIN usage_plan_templates_v1 t ON t.profile_id=p.id
+      LEFT JOIN usage_plan_weeks_v1 w ON w.profile_id=p.id AND w.week_start=?1
+      LEFT JOIN usage_plan_weeks_v1 n ON n.profile_id=p.id AND n.week_start=?2
+      WHERE p.id>?3 AND (w.profile_id IS NULL OR n.profile_id IS NULL)
+        AND (t.profile_id IS NOT NULL OR ?4=1 OR p.id IN (SELECT value FROM json_each(?5)))
+      ORDER BY p.id LIMIT ?6`).bind(time.week,next,cursor,executionIds==='*'?1:0,
+        JSON.stringify(executionIds==='*'?[]:executionIds),pageSize).all<Candidate>();
+    for(const row of results) {
+      if(!usagePlanAllowed(previewIds,row.id,row.data_json)&&!usagePlanAllowed(executionIds,row.id,row.data_json)) continue;
+      const fresh=row.revision===null;
+      const revision=row.revision??1;
+      const mutation=fresh?crypto.randomUUID():null;
+      const writes:D1PreparedStatement[]=[];
+      try {
+        let templates;
+        if(fresh) {
+          const config=JSON.parse(row.config!);
+          migrateLegacyTimeWindows(config);
+          templates=initialTemplates(config,time.week);
+          writes.push(env.DB.prepare(`INSERT INTO usage_plan_templates_v1(profile_id,revision,data_json,mutation_id,updated_at)
+            SELECT id,1,?1,?2,?3 FROM profiles WHERE id=?4 AND version IS ?5
+            ON CONFLICT(profile_id) DO NOTHING`).bind(JSON.stringify(templates),mutation,now,row.id,row.version));
+        } else templates=JSON.parse(row.data_json!);
+        for(const week of [time.week,next]) {
+          if(week===time.week?row.has_current:row.has_next) continue;
+          const plan=generatedWeek(templates,week);
+          writes.push(env.DB.prepare(`INSERT INTO usage_plan_weeks_v1(profile_id,week_start,revision,data_json,updated_at)
+            SELECT ?1,?2,?3,?4,?5 WHERE EXISTS (SELECT 1 FROM usage_plan_templates_v1
+              WHERE profile_id=?1 AND revision=?3 AND (?6 IS NULL OR mutation_id=?6))
+            ON CONFLICT(profile_id,week_start) DO NOTHING`)
+            .bind(row.id,week,revision,JSON.stringify(plan),now,mutation));
+        }
+      } catch(error) {
+        if(!(error instanceof SyntaxError || error instanceof PlanError || error instanceof TypeError)) throw error;
+        console.warn('USAGE_PLAN_PREPARATION_INVALID_SOURCE');
+        continue;
+      }
+      const saved=await env.DB.batch(writes);
+      count+=saved.slice(fresh?1:0).reduce((sum,result)=>sum+result.meta.changes,0);
+    }
+    if(results.length<pageSize) return count;
+    cursor=results[results.length-1].id;
+  }
 }

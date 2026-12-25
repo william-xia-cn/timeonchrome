@@ -24,7 +24,7 @@ const sqlite = new DatabaseSync(':memory:');
 try {
   await build({
     stdin: {
-      contents: "export {default} from './workers/src/index.ts'; export {readSharedAccessPolicyV2ForChild} from './workers/src/routes/profiles.ts';",
+      contents: "export {default} from './workers/src/index.ts'; export {readSharedAccessPolicyV2ForChild} from './workers/src/routes/profiles.ts'; export {maintainUsagePlanPreview} from './workers/src/routes/usagePlan.ts';",
       resolveDir: process.cwd(),
       loader: 'ts',
     },
@@ -34,7 +34,7 @@ try {
       b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({ contents: 'export class WorkerEntrypoint {}' }));
     } }],
   });
-  const { default: guardian, readSharedAccessPolicyV2ForChild } = await import(pathToFileURL(bundle).href);
+  const { default: guardian, readSharedAccessPolicyV2ForChild, maintainUsagePlanPreview } = await import(pathToFileURL(bundle).href);
   const migration = await readFile('workers/migrations/036_usage_plan_preview_v1.sql', 'utf8');
   const accessMigration = await readFile('workers/migrations/020_system_access_config_v1.sql', 'utf8');
   sqlite.exec('CREATE TABLE profiles (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, avatar_color TEXT NOT NULL, config TEXT NOT NULL, version INTEGER DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
@@ -43,14 +43,34 @@ try {
 
   // 按 D1 batch 的事务约定运行真实 SQL，失败时回滚整批。
   function statement(sql, args = []) {
+    function executeBindings() {
+      const positional = [];
+      const normalized = sql.replace(/\?(\d+)/g, (_, key) => {
+        positional.push(args[Number(key) - 1]);
+        return '?';
+      });
+      return [sqlite.prepare(normalized), positional.length ? positional : args];
+    }
     return {
       bind: (...values) => statement(sql, values),
       first: async column => {
-        const row = sqlite.prepare(sql).get(...args);
+        const [prepared, values] = executeBindings();
+        const row = prepared.get(...values);
         return column ? row?.[column] ?? null : row ?? null;
       },
-      all: async () => ({ results: sqlite.prepare(sql).all(...args) }),
-      run: async () => ({ meta: sqlite.prepare(sql).run(...args) }),
+      all: async () => {
+        const [prepared, values] = executeBindings();
+        return { results: prepared.all(...values) };
+      },
+      run: async () => {
+        const [prepared, values] = executeBindings();
+        return { meta: prepared.run(...values) };
+      },
+      execute() {
+        const [prepared, values] = executeBindings();
+        if (prepared.columns().length) return { results: prepared.all(...values), meta: { changes: 0 } };
+        return { results: [], meta: prepared.run(...values) };
+      },
     };
   }
   const db = {
@@ -59,7 +79,7 @@ try {
       sqlite.exec('BEGIN');
       try {
         const results = [];
-        for (const sql of statements) results.push(await sql.all());
+        for (const sql of statements) results.push(await sql.execute());
         sqlite.exec('COMMIT');
         return results;
       } catch (error) {
@@ -77,14 +97,14 @@ try {
     await db.prepare('INSERT INTO profiles VALUES (?,?,?,?,?,3,1,1)')
       .bind(id, 'parent', id, '#222222', JSON.stringify(config)).run();
   }
-  const call = async (path, { body, target, method = body ? 'POST' : 'GET' } = {}) => {
+  const call = async (path, { body, preview = true, previewIds, method = body ? 'POST' : 'GET' } = {}) => {
     const request = new Request('https://fixture.invalid' + path, {
       method, headers: { Authorization: auth, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     });
     const result = await guardian.fetch(request, {
-      DB: db, JWT_SECRET: secret, USAGE_PLAN_PREVIEW_ENABLED: target ? 'true' : 'false',
-      USAGE_PLAN_TARGET_PROFILE_ID: target,
+      DB: db, JWT_SECRET: secret, USAGE_PLAN_PREVIEW_ENABLED: String(preview),
+      USAGE_PLAN_PREVIEW_PROFILE_IDS: previewIds,
     }, {});
     return { status: result.status, data: await result.json() };
   };
@@ -122,9 +142,15 @@ try {
   assert.deepEqual(policy.downtimeConfig.allowedApplicationTypes, ['study', 'other']);
 
   const planPath = child => '/profiles/' + child + '/usage-plan/v1';
-  assert.equal((await call(planPath(id))).status, 404);
-  const plan = await call(planPath(id), { target: id });
+  assert.equal((await call(planPath(id), { preview: false })).status, 404);
+  const plan = await call(planPath(id));
   assert.equal(plan.status, 200);
+  assert.equal((await call(planPath(id), { previewIds: '' })).status, 200);
+  const templateRow = child => sqlite.prepare('SELECT * FROM usage_plan_templates_v1 WHERE profile_id=?').get(child);
+  const weekRows = child => sqlite.prepare('SELECT * FROM usage_plan_weeks_v1 WHERE profile_id=? ORDER BY week_start').all(child);
+  assert.equal(JSON.parse(templateRow(id).data_json).autoEnabledFor, id);
+  assert.equal(Object.hasOwn(plan.data, 'autoEnabledFor'), false);
+  assert.equal(Object.hasOwn(plan.data.templates, 'autoEnabledFor'), false);
   assert.equal(plan.data.revision, 1);
   assert.equal(plan.data.persisted, true);
   assert.deepEqual(plan.data.weeks.map(row => row.weekStart), weekKeys);
@@ -174,8 +200,11 @@ try {
       });
     }
   }
-  for (const oldId of ['old-unset', 'old-custom']) {
-    const old = await call(planPath(oldId), { target: oldId });
+  const oldIds = ['old-unset', 'old-custom'];
+  for (const oldId of oldIds) {
+    assert.equal((await call(planPath(oldId))).status, 404);
+    assert.equal((await call(planPath(oldId), { previewIds: id })).status, 404);
+    const old = await call(planPath(oldId), { previewIds: oldIds.join(',') });
     assert.equal(old.status, 200);
     assert.equal(old.data.revision, 0);
     assert.equal(old.data.persisted, false);
@@ -185,6 +214,9 @@ try {
     assert.equal(await db.prepare('SELECT version FROM profiles WHERE id=?').bind(oldId).first('version'), 3);
     assert.equal(await db.prepare('SELECT config FROM profiles WHERE id=?').bind(oldId).first('config'),
       JSON.stringify(oldId === 'old-custom' ? custom : {}));
+    assert.deepEqual((await call(planPath(oldId), { previewIds: '*' })).data.week, old.data.week);
+    assert.equal(templateRow(oldId), undefined);
+    assert.deepEqual(weekRows(oldId), []);
   }
 
   await db.prepare("CREATE TRIGGER reject_week BEFORE INSERT ON usage_plan_weeks_v1 BEGIN SELECT RAISE(ABORT, 'forced-create-failure'); END").run();
@@ -194,7 +226,92 @@ try {
   assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM profiles WHERE name='rollback'").first('n'), 0);
   assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM usage_plan_templates_v1').first('n'), 1);
   assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM usage_plan_weeks_v1').first('n'), 2);
-  console.log('new profile defaults: real Guardian routes, two persisted weeks, legacy compatibility and atomic rollback passed');
+  await db.prepare('DROP TRIGGER reject_week').run();
+
+  // 家长只能修改模板内容，不能通过保存请求改变建档资格。
+  const edit = { expectedRevision: 1, autoEnabledFor: 'old-custom', operations: [
+    { type: 'save-template', kind: 'routine', id: 'working', name: '备选', template: plan.data.routineTemplate },
+  ] };
+  const previewEdit = await call(planPath(id), { body: edit });
+  assert.equal(previewEdit.data.canSave, true, JSON.stringify(previewEdit.data.blockers));
+  const saved = await call(planPath(id), { method: 'PUT', body: { ...edit, proof: previewEdit.data.proof } });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.revision, 2);
+  assert.equal(Object.hasOwn(saved.data.templates, 'autoEnabledFor'), false);
+  assert.equal(JSON.parse(templateRow(id).data_json).autoEnabledFor, id);
+  assert.equal((await call(planPath(id))).data.revision, 2);
+  assert.equal((await call(planPath('old-custom'))).status, 404);
+
+  const profiles = () => sqlite.prepare('SELECT * FROM profiles ORDER BY id').all();
+  const beforeProfiles = profiles();
+  const beforeNewTemplate = templateRow(id);
+  const beforeNewWeeks = weekRows(id);
+  const nextMonday = Date.parse(weekKeys[1] + 'T00:00:00+08:00');
+  const laterWeek = addDays(week, 14);
+  const maintenanceEnv = { DB: db, USAGE_PLAN_PREVIEW_ENABLED: 'true' };
+
+  await maintainUsagePlanPreview({
+    ...maintenanceEnv, USAGE_PLAN_PREVIEW_PROFILE_IDS: '*',
+    USAGE_PLAN_EXECUTION_ENABLED: 'false', USAGE_PLAN_EXECUTION_PROFILE_IDS: '*',
+  }, nextMonday);
+  assert.deepEqual(templateRow(id), beforeNewTemplate);
+  assert.deepEqual(weekRows(id).slice(0, 2), beforeNewWeeks);
+  assert.deepEqual(weekRows(id).map(row => row.week_start), [...weekKeys, laterWeek]);
+  for (const oldId of oldIds) {
+    assert.equal(templateRow(oldId), undefined);
+    assert.deepEqual(weekRows(oldId), []);
+  }
+
+  const executionEnv = { ...maintenanceEnv, USAGE_PLAN_EXECUTION_ENABLED: 'true' };
+  await maintainUsagePlanPreview({ ...executionEnv, USAGE_PLAN_EXECUTION_PROFILE_IDS: 'old-custom' }, nextMonday);
+  assert.equal(templateRow('old-unset'), undefined);
+  const customTemplate = templateRow('old-custom');
+  const customWeeks = weekRows('old-custom');
+  assert.equal(Object.hasOwn(JSON.parse(customTemplate.data_json), 'autoEnabledFor'), false);
+  assert.deepEqual(customWeeks.map(row => row.week_start), [weekKeys[1], laterWeek]);
+  for (const row of customWeeks) {
+    const stored = JSON.parse(row.data_json);
+    assert.equal(stored.weekRest, 600);
+    assert.equal(stored.days[4].budgets.rest.standard, 90);
+    assert.equal(stored.days[4].budgets.composite.standard, 70);
+  }
+  assert.equal((await call(planPath('old-custom'))).status, 404);
+
+  const wildcardEnv = { ...executionEnv, USAGE_PLAN_EXECUTION_PROFILE_IDS: '*' };
+  await maintainUsagePlanPreview(wildcardEnv, nextMonday);
+  assert.deepEqual(templateRow('old-custom'), customTemplate);
+  assert.deepEqual(weekRows('old-custom'), customWeeks);
+  const unsetTemplate = templateRow('old-unset');
+  const unsetWeeks = weekRows('old-unset');
+  assert.equal(Object.hasOwn(JSON.parse(unsetTemplate.data_json), 'autoEnabledFor'), false);
+  assert.deepEqual(unsetWeeks.map(row => row.week_start), [weekKeys[1], laterWeek]);
+  for (const row of unsetWeeks) {
+    assert.equal(JSON.parse(row.data_json).days[4].budgets.rest.standard, 120);
+  }
+  const planState = () => [id, ...oldIds].map(child => [templateRow(child), weekRows(child)]);
+  const beforeRepeat = planState();
+  await maintainUsagePlanPreview(wildcardEnv, nextMonday + 60000);
+  assert.deepEqual(planState(), beforeRepeat);
+  for (const child of [id, ...oldIds]) {
+    assert.equal((await call(planPath(child), { previewIds: '*' })).status, 200);
+  }
+  assert.deepEqual(planState(), beforeRepeat);
+  assert.deepEqual(profiles(), beforeProfiles);
+  // 跨过后台维护的分页边界，停用时即使全选也不能初始化旧档案。
+  const batch = Array.from({ length: 17 }, (_, i) => 'legacy-' + i);
+  for (const child of batch) {
+    await db.prepare('INSERT INTO profiles VALUES (?,?,?,?,?,3,1,1)')
+      .bind(child, 'parent', child, '#222222', '{}').run();
+  }
+  const allProfiles = profiles();
+  assert.equal(await maintainUsagePlanPreview({ ...wildcardEnv, USAGE_PLAN_PREVIEW_ENABLED: 'false',
+    USAGE_PLAN_EXECUTION_ENABLED: 'false', USAGE_PLAN_MACHINE_EXECUTION_ENABLED: 'false' }, nextMonday), 0);
+  for (const child of batch) assert.equal(templateRow(child), undefined);
+  assert.equal(await maintainUsagePlanPreview(wildcardEnv, nextMonday), 34);
+  for (const child of batch) assert.deepEqual(weekRows(child).map(row => row.week_start), [weekKeys[1], laterWeek]);
+  assert.equal(await maintainUsagePlanPreview(wildcardEnv, nextMonday), 0);
+  assert.deepEqual(profiles(), allProfiles);
+  console.log('new profile defaults: Guardian preview, legacy rollout, weekly maintenance and atomic rollback passed');
 } finally {
   sqlite.close();
   await rm(temp, { recursive: true, force: true });

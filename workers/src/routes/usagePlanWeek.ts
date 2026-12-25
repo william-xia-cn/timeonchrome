@@ -5,7 +5,7 @@ import { addDays, clock, monday, PlanError, requirePlan, same } from '../service
 import { dayRules } from '../services/usagePlan.mjs';
 import { budgetDisplayBounds, budgetOverview, canonicalHash, validSeconds } from '../services/usagePlanEvidence.mjs';
 import { CONTRACT, projectUsagePlanExecution } from '../services/usagePlanExecution.mjs';
-import { usagePlanExecutionProfiles } from '../services/usagePlanTarget';
+import { usagePlanAllowed, usagePlanExecutionTargets } from '../services/usagePlanTarget';
 import { adjustUsagePlanWeek } from '../services/usagePlanWeek.mjs';
 
 export const USAGE_PLAN_WEEK_ROUTE='/device/usage-plan-week/v1';
@@ -24,9 +24,12 @@ export async function handleUsagePlanWeek(request:Request,env:ExecutionEnv,now=D
     const identity=await verifyDeviceTokenFromRequest(request,env);
     if(!identity) return reply({code:'UNAUTHORIZED'},401);
     if(identity.unbound||!identity.deviceId) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
-    if(!usagePlanExecutionProfiles(env).includes(identity.profileId)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
+    const targets=usagePlanExecutionTargets(env);
     const binding:Binding={profileId:identity.profileId,deviceId:identity.deviceId,token:request.headers.get('Authorization')!.slice(7)};
     const time=clock(now), nextWeek=addDays(time.week,7);
+    const defaultScope=usagePlanAllowed(targets,binding.profileId)?undefined:await readScope(env,binding,time.week);
+    if(!usagePlanAllowed(targets,binding.profileId,defaultScope?.owner.templates))
+      return reply({code:'PLAN_EXECUTION_DISABLED'},404);
     const body=request.method==='GET'?null:await readBody(request);
     const queriedWeek=query.get('weekStart');
     const weekStart=queriedWeek??(body?body.weekStart:time.week);
@@ -37,9 +40,12 @@ export async function handleUsagePlanWeek(request:Request,env:ExecutionEnv,now=D
         Array.isArray(body.operations)&&body.operations.length>0&&body.operations.length<=48,'INVALID_PLAN_OPERATIONS');
       requirePlan(weekStart>=time.week,'PLAN_WEEK_READ_ONLY');
     }
-    const initial=await readScope(env,binding,time.week,weekStart);
+    // 首次读取已包含本周和下周，历史周才需另取。
+    const initial=weekStart>=time.week&&defaultScope!==undefined?defaultScope:await readScope(env,binding,time.week,weekStart);
     if(!initial) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
     const {owner,rows}=initial;
+    if(!usagePlanAllowed(targets,binding.profileId,owner.templates)) return reply({code:'PLAN_EXECUTION_DISABLED'},404);
+    if(owner.plan_revision===null) return reply({code:'PLAN_SCOPE_UNAVAILABLE'},403);
     const persisted=rows.find(row=>row.week_start===weekStart);
     if(!persisted&&weekStart<time.week) return reply({code:'WEEK_NOT_STORED'},404);
     requirePlan(persisted&&rows.every(row=>row.revision>0&&row.revision<=owner.plan_revision),'PLAN_NOT_READY');

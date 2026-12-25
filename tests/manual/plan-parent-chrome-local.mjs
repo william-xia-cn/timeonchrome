@@ -107,11 +107,12 @@ try {
     return data.profile.id;
   }
   const child = await create('隔离档案甲');
-  const second = await create('隔离档案乙');
+  const second = 'unselected-parent-fixture';
   const legacy = 'older-parent-fixture';
-  sqlite.prepare('INSERT INTO profiles (id,account_id,name,config,version,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
-    .run(legacy, 'parent', '旧档案', '{}', 1, 1, 1);
-  env.USAGE_PLAN_PREVIEW_PROFILE_IDS = child + ',' + legacy;
+  const insertOldProfile = sqlite.prepare('INSERT INTO profiles (id,account_id,name,config,version,created_at,updated_at) VALUES (?,?,?,?,?,?,?)');
+  insertOldProfile.run(second, 'parent', '隔离档案乙', '{}', 1, 1, 1);
+  insertOldProfile.run(legacy, 'parent', '旧档案', '{}', 1, 1, 1);
+  env.USAGE_PLAN_PREVIEW_PROFILE_IDS = legacy;
   const path = '/profiles/' + child + '/usage-plan/v1';
   const read = async () => (await fetchWorker(path)).json();
   const first = await read();

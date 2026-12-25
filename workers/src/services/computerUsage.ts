@@ -363,7 +363,8 @@ export class ComputerUsageService extends WorkerEntrypoint<ComputerUsageEnv> {
     }
     if(!input||['accountId','childId'].some(key=>typeof input[key]!=='string'||!String(input[key]).length||String(input[key]).length>200))return Response.json({code:'INVALID_SCOPE'},{status:400});
     try {
-      if(operation==='/readMachineUsagePlanExecution') return await readMachineUsagePlanExecution(this.env,input,Date.now(),request.headers.get('X-Usage-Plan-Deadline-Ms'),request.signal);
+      if(operation==='/readMachineUsagePlanExecution') return await readMachineUsagePlanExecution(this.env,input,Date.now(),
+        request.headers.get('X-Usage-Plan-Deadline-Ms'),request.signal,request.headers.get('Accept'));
       if(operation==='/effectiveGate'){
         if(Object.keys(input).length===3 && 'lookupWeek' in input)
           return await lookupApplicationWeek(this.env.DB,String(input.accountId),String(input.childId),input.lookupWeek,Date.now());

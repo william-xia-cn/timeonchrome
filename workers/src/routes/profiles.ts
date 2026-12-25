@@ -735,7 +735,7 @@ export const profilesRouter = {
           env.DB.prepare(
             `INSERT INTO usage_plan_templates_v1 (profile_id, revision, data_json, mutation_id, updated_at)
              VALUES (?, 1, ?, ?, ?)`
-          ).bind(profileId, JSON.stringify(templates), crypto.randomUUID(), now),
+          ).bind(profileId, JSON.stringify({ ...templates, autoEnabledFor: profileId }), crypto.randomUUID(), now),
           ...Object.entries(weeks).map(([weekStart, plan]) => env.DB.prepare(
             `INSERT INTO usage_plan_weeks_v1 (profile_id, week_start, revision, data_json, updated_at)
              VALUES (?, ?, 1, ?, ?)`
