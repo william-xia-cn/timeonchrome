@@ -5,7 +5,7 @@ import { buildAuditDeviceAccountFromSegments } from '../../extension/core/accoun
 import { canonicalDeviceAccountJson, hashDeviceAccountValue, splitDeviceAccountRows } from '../../extension/core/device-account-v2.js';
 import { createMachinePlanFixture } from './usage-plan-machine-fixture.mjs';
 
-export async function testPublishedEvidence({verifyBrowser,formalDeviceEndpoint=false,initializeViaParent=false,measurement,coverage,sourceRoot,fixtureOptions}={}) {
+export async function testPublishedEvidence({verifyBrowser,verifySources,formalDeviceEndpoint=false,initializeViaParent=false,measurement,coverage,sourceRoot,fixtureOptions}={}) {
 const sixDays=Boolean(measurement||coverage);
 const fixture=await createMachinePlanFixture({publishedEvidence:true,formalDeviceEndpoint,initializeViaParent,sourceRoot,
   ...(sixDays?{now:Date.parse('2026-12-19T08:00:00+08:00'),assignmentVersion:93}:{}),
@@ -63,14 +63,14 @@ async function webPublish(date,revision,raw,device=browserDevice,changeRows){
   return id;
 }
 
-async function appPublish(date,revision,{rest=0,blocked=0,study=0,unclassified=0,ordinary=rest+blocked+study+unclassified,special=0,user=localUserId,assignment=assignmentVersion,publish=true}={}){
+async function appPublish(date,revision,{rest=0,blocked=0,study=0,unclassified=0,other=0,ordinary=rest+blocked+study+unclassified+other,special=0,user=localUserId,assignment=assignmentVersion,publish=true,machine=machineId}={}){
   const settled=date===today?now-3600000:start(date)+day;
   const rows=[];
   const row=(category,hour,duration)=>({kind:category?'category':'total',hour,duration,category,subjectKey:null,displayName:null});
   rows.push(row(null,null,ordinary+special));
   const part=(seconds,hour)=>Math.min(3600,Math.max(0,seconds-hour*3600));
   for(let hour=0;hour<24;hour++)rows.push(row(null,hour,part(ordinary+special,hour)));
-  for(const [name,value] of Object.entries({restrictedEntertainment:rest,blocked,study,unclassified,other:special})){
+  for(const [name,value] of Object.entries({restrictedEntertainment:rest,blocked,study,unclassified,other:special+other})){
     if(value){
       rows.push(row(name,null,value));
       for(let hour=0;part(value,hour)>0;hour++)rows.push(row(name,hour,part(value,hour)));
@@ -80,18 +80,18 @@ async function appPublish(date,revision,{rest=0,blocked=0,study=0,unclassified=0
     childId,generatedAtMs:settled,settledThroughMs:settled,algorithmVersion:'application-fixed-identity-seconds-v1',
     policyVersions:[1],associationVersion:null,correctionVersion:0,rawFactCount:ordinary+special?1:0,rawFactHash:'a'.repeat(64),
     complete:true,reasonCodes:[],durationUnit:'seconds',applicationUsage:{nonSpecialTotal:ordinary,
-      nonSpecialCategories:{restrictedEntertainment:rest,blocked,study,...(unclassified?{unclassified}:{})},specialTotal:special,complete:true,reasonCodes:[]}},rows);
+      nonSpecialCategories:{restrictedEntertainment:rest,blocked,study,...(unclassified?{unclassified}:{}),...(other?{other}:{})},specialTotal:special,complete:true,reasonCodes:[]}},rows);
   const id='app-'+date+'-'+revision+(assignment===assignmentVersion?'':'-'+assignment);
   await rd.batch([
     rd.prepare(`INSERT INTO runtime_application_account_manifests_v1
-      VALUES(?,?,?,?,?,?,?,?,?,?,'received',?,?)`).bind(id,machineId,user,assignment,accountId,childId,date,revision,
+      VALUES(?,?,?,?,?,?,?,?,?,?,'received',?,?)`).bind(id,machine,user,assignment,accountId,childId,date,revision,
         data.manifest.manifestHash,JSON.stringify(data.manifest),now,now),
     ...data.chunks.map(chunk=>rd.prepare('INSERT INTO runtime_application_account_chunks_v1 VALUES(?,?,?,?)')
       .bind(id,chunk.chunkIndex,chunk.chunkHash,JSON.stringify(chunk.rows))),
     ...(publish?[rd.prepare(`INSERT INTO runtime_application_account_publications_v1 VALUES(?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(machine_id,local_user_id,assignment_version,date) DO UPDATE SET manifest_id=excluded.manifest_id,
         revision=excluded.revision,source_revision=excluded.source_revision`)
-      .bind(machineId,user,assignment,accountId,childId,date,revision,id,data.manifest.manifestHash,now)]:[]),
+      .bind(machine,user,assignment,accountId,childId,date,revision,id,data.manifest.manifestHash,now)]:[]),
   ]);
   return id;
 }
@@ -134,6 +134,10 @@ try {
   await exec(rd,'UPDATE runtime_machines_v2 SET created_at_ms=? WHERE id=?',start(week)-2,machineId);
   await exec(rd,'UPDATE runtime_user_assignments_v2 SET created_at_ms=?,effective_at_ms=? WHERE machine_id=?',
     start(week)-1,start(week)-1,machineId);
+  if(verifySources) {
+    await verifySources({fixture,browserParams,snapshot,appPublish,webPublish,webRaw,exec,dates});
+    return;
+  }
   if(sixDays) {
     await exec(gd,'UPDATE devices SET last_seen=? WHERE id=?',now,browserDevice);
     const addUser=async (version,seen)=>{

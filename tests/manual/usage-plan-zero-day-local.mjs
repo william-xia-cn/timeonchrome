@@ -20,11 +20,10 @@ async function emptyBrowser(fixture,params) {
   // 仅在内存导出当日同步入口，真实控件队列与 cloudRequest 均指向隔离 Worker。
   const dir=resolve('extension/infra');
   const source=await readFile(resolve(dir,'cloud-sync.js'),'utf8');
-  const built=await build({stdin:{contents:source+'\nexport {syncState,uploadTodayUsageStatsSnapshotV1};',resolveDir:dir},
+  const built=await build({stdin:{contents:source+'\nexport {uploadTodayUsageStatsSnapshotV1};',resolveDir:dir},
     bundle:true,write:false,platform:'browser',format:'iife',globalName:'ext'});
   const scope={apiBase:'https://isolated.invalid',profileId:fixture.childId,deviceId:device};
-  const values={ledger_binding_scope_v1:scope,cloud_device_token:fixture.browserToken,
-    cloud_device_id:device,cloud_profile_id:scope.profileId};
+  const values={};
   const area=data=>({
     async get(keys=null) {
       const names=keys===null?Object.keys(data):[keys].flat();
@@ -35,19 +34,22 @@ async function emptyBrowser(fixture,params) {
     async getBytesInUse(){return 0;},
   });
   const calls=[];
+  let wall=cutoff-1;
   const ctx=vm.createContext({
-    chrome:{storage:{local:area(values),session:area({}),onChanged:{addListener(){}}},
-      runtime:{id:'isolated',getManifest:()=>({version:'1.7.80'}),getURL:path=>'chrome-extension://isolated/'+path}},
+    chrome:{storage:{local:area(values),session:area({}),onChanged:{addListener(){}},
+      managed:{get:(_keys,cb)=>cb({enabled:true,deploymentMode:'managed',cloudEndpoint:scope.apiBase,managedDeviceToken:'fixture-only'})}},
+      runtime:{id:'isolated',getManifest:()=>({version:'1.7.83.1'}),getURL:path=>'chrome-extension://isolated/'+path}},
     crypto,TextEncoder,TextDecoder,URL,URLSearchParams,AbortController,DOMException,setTimeout,clearTimeout,
     console,structuredClone,atob,btoa,queueMicrotask,
     Date:class extends Date {
-      constructor(...args){super(...(args.length?args:[cutoff]));}
-      static now(){return cutoff;}
+      constructor(...args){super(...(args.length?args:[wall]));}
+      static now(){return wall;}
       getFullYear(){return new Date(this.getTime()+28800000).getUTCFullYear();}
       getMonth(){return new Date(this.getTime()+28800000).getUTCMonth();}
       getDate(){return new Date(this.getTime()+28800000).getUTCDate();}
     },
     fetch:async (url,options)=>{
+      if(url==='chrome-extension://isolated/deployment-profile.json')return {ok:true,json:async()=>({mode:'managed'})};
       assert.equal(new URL(url).origin,scope.apiBase);
       const path=url.slice(scope.apiBase.length);
       assert.match(path,/^\/device\/(stats-integrity\/v1\?|accounts\/v2\/)/);
@@ -57,7 +59,19 @@ async function emptyBrowser(fixture,params) {
     },
   });
   vm.runInContext(built.outputFiles[0].text,ctx);
-  Object.assign(ctx.ext.syncState,scope,{deviceToken:fixture.browserToken});
+  // 从空存储走真实绑定和原段待传检查，禁止预填账本范围绕过新装时的空队列。
+  const bound=await ctx.ext.cloudBind(null,{profile_id:scope.profileId,device_id:device,device_token:fixture.browserToken});
+  assert.equal(bound.success,true,bound.error);
+  assert.deepEqual(values.ledger_binding_scope_v1,scope);
+  const pending=await ctx.ext.uploadUsageSegmentsV1({enabled:true});
+  assert.equal(pending.failed,0);
+  assert.equal(pending.pendingCount,0);
+  assert.equal(calls.length,0);
+  // 同毫秒事件与旧绑定可能交叠，原有切换保护必须拒绝。同日下一轮才允许发布。
+  const cutover=await ctx.ext.uploadTodayUsageStatsSnapshotV1({enabled:true});
+  assert.equal(cutover.deviceAccountV2?.reason,'empty_usage_day_not_publishable');
+  assert.ok(calls.every(path=>!path.includes('/manifests')));
+  wall=cutoff;
   return {sync:()=>ctx.ext.uploadTodayUsageStatsSnapshotV1({enabled:true}),calls,values};
 }
 

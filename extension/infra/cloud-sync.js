@@ -4919,7 +4919,7 @@ export async function initCloudSync(syncNowFn) {
 /**
  * @returns {Promise<{success: boolean, device_token?: string, syncOk?: boolean, syncErrors?: string[], error?: string}>}
  */
-export async function cloudBind(syncNowFn, binding = null, accountSession = null) {
+export async function cloudBind(syncNowFn, binding = null, accountSession = null, bindingDisplay = null) {
   const activation = await requireRuntimeActivation();
   if (!activation.ok) {
     return { success: false, error: activation.reason || 'runtime_activation_required', privacyConsentRequired: activation.privacyConsentRequired === true, activationRequired: true };
@@ -4930,6 +4930,11 @@ export async function cloudBind(syncNowFn, binding = null, accountSession = null
       cloud_device_id: binding.device_id,
       cloud_profile_id: binding.profile_id,
     };
+    if (bindingDisplay) {
+      updates.cloud_is_bound = true;
+      if (typeof bindingDisplay.profileName === 'string') updates.cloud_profile_name = bindingDisplay.profileName;
+      if (typeof bindingDisplay.deviceName === 'string') updates.cloud_device_name = bindingDisplay.deviceName;
+    }
     if (accountSession) Object.assign(updates, {
       account_token: accountSession.token, account_refresh_token: accountSession.refreshToken || null,
       cloud_account_email: accountSession.email, cloud_credentials: null,
@@ -4954,7 +4959,10 @@ export async function cloudBind(syncNowFn, binding = null, accountSession = null
   syncState.profileId = profileId;
 
   if (syncNowFn) {
-    const syncResult = await syncNowFn();
+    const syncResult = await Promise.resolve().then(syncNowFn).catch(error => ({
+      hadFailure: true,
+      errors: [normalizeUploadErrorCode(error)],
+    }));
     if (syncResult && syncResult.hadFailure) {
       return {
         success: true,
