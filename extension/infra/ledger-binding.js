@@ -20,7 +20,22 @@ export const LEDGER_BINDING_KEYS = [
   'cloud_v1_last_media_stats_upload_at', 'cloud_v1_last_hourly_media_stats_upload_at',
 ];
 const scalarKeys = new Set(LEDGER_BINDING_KEYS.filter(key => key.startsWith('usage_stats_') || key.startsWith('cloud_v1_last_')));
-const empty = key => ['event_log_v1', 'site_classification_requests_v1'].includes(key) ? [] : scalarKeys.has(key) ? null : {};
+const outboxes = {
+  segment_sync_outbox_v1: ['dirtySegmentIds', 'usage_segments_v1'],
+  stats_sync_outbox_v1: ['dirtyDates', 'daily_usage_stats_v1'],
+  target_stats_sync_outbox_v1: ['dirtyDates', 'daily_usage_stats_v1'],
+  hourly_stats_sync_outbox_v1: ['dirtyHourKeys', 'hourly_usage_stats_v1'],
+  hourly_target_stats_sync_outbox_v1: ['dirtyHourKeys', 'hourly_usage_stats_v1'],
+  media_segment_sync_outbox_v1: ['pendingIds', 'media_segments_v1'],
+  media_stats_sync_outbox_v1: ['dirtyDates', 'daily_media_stats_v1'],
+  hourly_media_stats_sync_outbox_v1: ['dirtyHourKeys', 'hourly_media_stats_v1'],
+};
+const isEmptyMap = value => !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0;
+function empty(key) {
+  if (outboxes[key]) return { [outboxes[key][0]]: [] };
+  if (['event_log_v1', 'site_classification_requests_v1'].includes(key)) return [];
+  return scalarKeys.has(key) ? null : {};
+}
 const clone = value => JSON.parse(JSON.stringify(value));
 export function ledgerBindingScope(binding, apiBase) {
   return typeof binding?.cloud_profile_id === 'string' && binding.cloud_profile_id
@@ -46,11 +61,23 @@ export function createLedgerBindingIsolation({ read, mutate, boundary, apiBase }
   const bindingKeys = ['cloud_profile_id', 'cloud_device_id', 'cloud_device_token'];
   async function checkScope() {
     return mutate(async storage => {
-      let data = await storage.get([...bindingKeys, LEDGER_BINDING_KEY]);
+      let data = await storage.get([...bindingKeys, LEDGER_BINDING_KEY, ...Object.keys(outboxes)]);
       const current = ledgerBindingScope(data, apiBase());
       if (!current || !data.cloud_device_token) throw Error('ledger_binding_unavailable');
       if (data[LEDGER_BINDING_KEY]) {
         if (!sameLedgerBinding(data[LEDGER_BINDING_KEY], current)) throw Error('ledger_binding_scope_mismatch');
+        // Older cutovers wrote {} for an unseeded outbox. Repair only with an
+        // empty source so missing queue metadata can never discard pending work.
+        const legacy = Object.keys(outboxes).filter(key => isEmptyMap(data[key]));
+        if (legacy.length) {
+          const sources = await storage.get([...new Set(legacy.map(key => outboxes[key][1]))]);
+          const repairs = {};
+          for (const key of legacy) {
+            const source = sources[outboxes[key][1]];
+            if (source === undefined || isEmptyMap(source)) repairs[key] = empty(key);
+          }
+          if (Object.keys(repairs).length) await storage.set(repairs, { allowMaintenance: false });
+        }
       } else {
         data = { ...data, ...await storage.get(LEDGER_BINDING_KEYS) };
         const facts = Object.keys(data.usage_segments_v1 || {}).length + Object.keys(data.media_segments_v1 || {}).length;

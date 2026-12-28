@@ -96,6 +96,62 @@ const usageRetryKey = 'cloud_usage_upload_backoff_v1';
 const mediaRetryKey = 'cloud_media_upload_backoff_v1';
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
+async function verifyNewBindingEmptyPublication() {
+  const outboxes = {
+    segment_sync_outbox_v1: 'dirtySegmentIds',
+    stats_sync_outbox_v1: 'dirtyDates',
+    target_stats_sync_outbox_v1: 'dirtyDates',
+    hourly_stats_sync_outbox_v1: 'dirtyHourKeys',
+    hourly_target_stats_sync_outbox_v1: 'dirtyHourKeys',
+    media_segment_sync_outbox_v1: 'pendingIds',
+    media_stats_sync_outbox_v1: 'dirtyDates',
+    hourly_media_stats_sync_outbox_v1: 'dirtyHourKeys',
+  };
+  async function emptyPublication(f, binding) {
+    f.advance(1); // 首轮上传必须晚于绑定切换，避免依赖执行机器的时钟精度。
+    const metrics = ['usageSegments', 'dailyStats', 'targetStats', 'hourlyStats', 'hourlyTargetStats'];
+    f.hook(request => {
+      const url = new URL(request.url);
+      assert.equal(request.headers.Authorization, 'Bearer ' + binding.device_token);
+      if (url.pathname === '/device/accounts/v2/status') return json({ success: true, date, found: false });
+      if (url.pathname === '/device/stats-integrity/v1') return json({
+        date: url.searchParams.get('date'), profileId: binding.profile_id, deviceId: binding.device_id,
+        ...Object.fromEntries(metrics.map(key => [key, { count: 0, seconds: 0 }])),
+      });
+      if (url.pathname === '/device/accounts/v2/manifests') {
+        assert.equal(request.body.rowCount, 0);
+        assert.equal(request.body.rawFactCount, 0);
+        assert.equal(request.body.complete, true);
+        return json({ manifestId: 'empty', revision: request.body.revision, status: 'staging' });
+      }
+      if (url.pathname.endsWith('/manifests/empty/commit')) {
+        return json({ revision: 1, publishedRevision: 1, status: 'committed' });
+      }
+    });
+    const result = await f.cloud.syncUsageStatsByDateWatermarkV1({ enabled: true });
+    assert.equal(result.today?.deviceAccountV2?.published, true, JSON.stringify(result.errors));
+    for (const [key, list] of Object.entries(outboxes)) assert.deepEqual(f.values[key][list], []);
+    assert.deepEqual(f.values.usage_segments_v1, {});
+    assert.equal(rawRequests(f).length, 0);
+  }
+
+  const fresh = fixture(); assert((await fresh.bind(A)).success);
+  await emptyPublication(fresh, A);
+  const legacy = fixture(); assert((await legacy.bind(A)).success);
+  for (const key of Object.keys(outboxes)) legacy.values[key] = {};
+  await emptyPublication(legacy, A);
+
+  const pending = fixture(); await pending.bind(A); await pending.settle(A);
+  const original = copy(pending.values.usage_segments_v1);
+  pending.values.segment_sync_outbox_v1 = {};
+  const blocked = await pending.cloud.syncUsageStatsByDateWatermarkV1({ enabled: true });
+  assert(blocked.errors.length > 0);
+  assert.deepEqual(pending.values.segment_sync_outbox_v1, {});
+  assert.deepEqual(pending.values.usage_segments_v1, original);
+  assert(!pending.requests.some(request => request.url.endsWith('/device/accounts/v2/manifests')));
+  console.log('PASS: full new-binding and scoped legacy empty-book sync publish zero with proof; ambiguous raw queue holds');
+}
+
 async function verifyRawRecovery() {
   const f = fixture(); await f.bind(A); await f.settle(A);
   const seed = Object.values(f.values.usage_segments_v1)[0];
@@ -202,6 +258,7 @@ async function verifyRawRecovery() {
 }
 
 async function run() {
+  await verifyNewBindingEmptyPublication();
   const f = fixture();
   assert((await f.bind(A)).success);
   await f.settle(A);
@@ -423,6 +480,36 @@ async function run() {
     { id: 'fixture-extension', url: 'https://fixture.invalid' });
   assert.equal(denied.success, false); assert.equal(page.values.cloud_profile_id, B.profile_id);
   console.log('PASS: real doBind -> CLOUD_BIND router -> background; remote failure and untrusted sender retain old binding');
+  const admin = fixture();
+  const adminRouter = admin.load('message-router.js');
+  const adminPath = path.join(root, 'admin/admin.js');
+  const adminTree = ts.createSourceFile(adminPath, fs.readFileSync(adminPath, 'utf8'), ts.ScriptTarget.Latest, true);
+  const commitAdminBinding = adminTree.statements.find(node =>
+    ts.isFunctionDeclaration(node) && node.name?.text === 'commitAdminBinding').getText(adminTree);
+  const adminSender = { id: 'fixture-extension', url: admin.chrome.runtime.getURL('admin/admin.html?view=system-management') };
+  const adminBind = vm.runInNewContext('(' + commitAdminBinding + ')', {
+    chrome: { runtime: { sendMessage: message => adminRouter.handleMessage(message, adminSender) } },
+  });
+  await adminBind(A, 'Fixture child', 'Fixture machine');
+  assert.equal(admin.values.cloud_is_bound, true);
+  assert.equal(admin.values.cloud_profile_name, 'Fixture child');
+  assert.equal(admin.values.cloud_device_name, 'Fixture machine');
+  await admin.settle(A);
+  const originalAdminSegments = copy(admin.values.usage_segments_v1);
+  const sameChild = { ...B, profile_id: A.profile_id };
+  admin.fail(true);
+  await assert.rejects(adminBind(sameChild, 'Fixture child', 'Other machine'), /synthetic_write_failed/);
+  assert.equal(admin.values.cloud_device_id, A.device_id);
+  admin.fail(false);
+  await adminBind(sameChild, 'Fixture child', 'Other machine');
+  assert.deepEqual(archived(admin)[0].values.usage_segments_v1, originalAdminSegments);
+  assert.equal(admin.values.cloud_device_id, B.device_id);
+  assert.deepEqual(admin.values.usage_segments_v1, {});
+  const lookalike = await adminRouter.handleMessage({ type: 'CLOUD_BIND', binding: A },
+    { ...adminSender, url: admin.chrome.runtime.getURL('admin/admin.html.backup?view=system-management') });
+  assert.equal(lookalike.success, false);
+  assert.equal(admin.values.cloud_device_id, B.device_id);
+  console.log('PASS: real admin helper and router initialize and switch same-child devices; failed writes and lookalike URLs rejected');
   await verifyRawRecovery();
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

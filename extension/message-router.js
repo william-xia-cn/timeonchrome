@@ -475,13 +475,16 @@ export async function handleMessage(msg, sender) {
     }
 
     case 'CLOUD_BIND': {
-      if (msg.binding && (sender?.id !== chrome.runtime.id || sender?.url !== chrome.runtime.getURL('bind.html')
-          && !sender?.url?.startsWith(chrome.runtime.getURL('bind.html') + '?'))) {
+      const senderPage = sender?.url?.split('?', 1)[0];
+      const isAdmin = senderPage === chrome.runtime.getURL('admin/admin.html');
+      const isBindPage = senderPage === chrome.runtime.getURL('bind.html');
+      if (msg.binding && (sender?.id !== chrome.runtime.id ||
+          (!isAdmin && !isBindPage))) {
         return { success: false, error: 'binding_sender_rejected' };
       }
       const bindResult = await cloudBind(() => syncNow(getConfig, saveConfig, updateDeclarativeRules, {
         afterClassificationSync: () => runRouterClassificationSyncEffects('cloud_bind_sync'),
-      }), msg.binding || null, msg.accountSession || null);
+      }), msg.binding || null, isBindPage ? msg.accountSession : null, isAdmin ? msg.bindingDisplay : null);
       return bindResult;
     }
 

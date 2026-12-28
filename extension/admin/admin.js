@@ -461,6 +461,15 @@ function showRebindScreen(email) {
 /**
  * 重新绑定到指定 Profile
  */
+async function commitAdminBinding(binding, profileName, deviceName) {
+  const result = await chrome.runtime.sendMessage({
+    type: 'CLOUD_BIND',
+    binding,
+    bindingDisplay: { profileName, deviceName },
+  });
+  if (!result?.success) throw new Error(result?.error || '设备绑定未确认');
+}
+
 async function rebindToProfile(profileId, profileName, avatarColor) {
   const errorEl = document.getElementById('rebind-error');
   try {
@@ -485,20 +494,7 @@ async function rebindToProfile(profileId, profileName, avatarColor) {
       throw new Error(err.error || '绑定失败');
     }
 
-    const bindResult = await resp.json();
-
-    await new Promise(resolve => chrome.storage.local.set({
-      [CLOUD_KEYS.DEVICE_TOKEN]: bindResult.device_token,
-      cloud_device_id:          bindResult.device_id || null,
-      [CLOUD_KEYS.PROFILE_ID]:   profileId,
-      [CLOUD_KEYS.PROFILE_NAME]: profileName,
-      [CLOUD_KEYS.IS_BOUND]:     true,
-      cloud_device_name:         devName,
-    }, resolve));
-
-    try {
-      await sendMsg({ type: 'CLOUD_BIND', profile_id: profileId });
-    } catch (e) { /* non-fatal */ }
+    await commitAdminBinding(await resp.json(), profileName, devName);
 
     cloudProfiles = cloudProfiles.filter(p => p.id === profileId);
     currentProfileId = profileId;
@@ -876,30 +872,7 @@ async function handleRegister() {
       throw new Error(err.error || '绑定设备失败');
     }
 
-    const bindResult = await bindResp.json();
-
-    // Step 4: 保存绑定信息（含本机设备名，用于"本机"页展示）
-    await new Promise(resolve => {
-      chrome.storage.local.set({
-        [CLOUD_KEYS.DEVICE_TOKEN]: bindResult.device_token,
-        cloud_device_id: bindResult.device_id || null,
-        [CLOUD_KEYS.PROFILE_ID]: newProfileId,
-        [CLOUD_KEYS.PROFILE_NAME]: childName,
-        [CLOUD_KEYS.IS_BOUND]: true,
-        cloud_device_name: devNameReg,
-      }, resolve);
-    });
-
-    // Step 5: 通知 background.js 同步
-    try {
-      await sendMsg({
-        type: 'CLOUD_BIND',
-        profile_id: newProfileId,
-        device_name: devNameReg
-      });
-    } catch (e) {
-      console.warn('[Admin] sendMsg CLOUD_BIND error (non-fatal):', e);
-    }
+    await commitAdminBinding(await bindResp.json(), childName, devNameReg);
 
     // Step 6: 进入主界面
     cloudProfiles = [profileResult.profile];
@@ -997,34 +970,7 @@ async function bindToProfile(profileId, profileName, avatarColor) {
       throw new Error(err.error || '绑定失败');
     }
 
-    const bindResult = await resp.json();
-    console.log('[Admin] Bind success, device_token:', bindResult.device_token);
-
-    // 2. 保存绑定信息
-    await new Promise(resolve => {
-      chrome.storage.local.set({
-        [CLOUD_KEYS.DEVICE_TOKEN]: bindResult.device_token,
-        cloud_device_id: bindResult.device_id || null,
-        [CLOUD_KEYS.PROFILE_ID]: profileId,
-        [CLOUD_KEYS.PROFILE_NAME]: profileName,
-        [CLOUD_KEYS.IS_BOUND]: true,
-        cloud_device_name: devNameBind,
-      }, resolve);
-    });
-    console.log('[Admin] Saved to local storage');
-
-    // 3. 通知 background.js 同步
-    console.log('[Admin] Calling sendMsg to background...');
-    try {
-      const bgResult = await sendMsg({
-        type: 'CLOUD_BIND',
-        profile_id: profileId,
-        device_name: devNameBind
-      });
-      console.log('[Admin] sendMsg result:', bgResult);
-    } catch (e) {
-      console.error('[Admin] sendMsg error:', e);
-    }
+    await commitAdminBinding(await resp.json(), profileName, devNameBind);
 
     // 4. 进入主界面
     console.log('[Admin] Entering main screen...');
