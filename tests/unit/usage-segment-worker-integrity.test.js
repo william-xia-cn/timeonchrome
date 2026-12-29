@@ -74,6 +74,11 @@ function makeDb() {
   }).outputText;
   const routeModule = { exports: {} };
   const routeRequire = (id) => {
+    // 上传原段不应调用展示投影，若路由误入该分支则测试直接失败。
+    if (id === '../services/effectiveWebUsage') return {
+      projectWeb: () => { throw Error('unexpected projection during raw upload'); },
+      effectiveStatsRows: () => { throw Error('unexpected statistics read during raw upload'); },
+    };
     if (id === '../db/middleware') return {
       json: (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }),
       verifyAccountToken: async () => 'account-test',
@@ -136,7 +141,19 @@ function makeDb() {
   delete legacy.contentHash;
   const legacyResult = await upload(legacy);
   check('old client without hash remains compatible with new Worker', legacyResult.response.status === 200 && legacyResult.body.acceptedIds?.[0] === segment.id, JSON.stringify(legacyResult.body));
-  console.log('[Usage Segment Worker Integrity] 6/6 passed');
+  const start = Date.parse('2026-09-12T00:00:00+08:00');
+  const zero = { ...segment, id:'zero-319', dayStartMs:start, dayEndMs:start+86399999,
+    startMs:start+1000, endMs:start+1319, durationSeconds:0 };
+  zero.contentHash = await integrity.hashUsageSegmentContent(zero);
+  const ack = await upload(zero);
+  check('zero-second fact requires exact content ACK', ack.response.status===200 &&
+    ack.body.accepted?.[0]?.contentHash===zero.contentHash, JSON.stringify(ack.body));
+  const shifted = { ...zero, endMs:zero.endMs-1 };
+  shifted.contentHash = await integrity.hashUsageSegmentContent(shifted);
+  const refused = await upload(shifted);
+  check('same zero seconds with different boundary is a conflict',
+    refused.body.rejected?.[0]?.code==='SEGMENT_CONTENT_CONFLICT' && db.rows.get(zero.id).end_ms===zero.endMs);
+  console.log('[Usage Segment Worker Integrity] 8/8 passed');
 })().catch((error) => {
   console.error(error);
   process.exit(1);

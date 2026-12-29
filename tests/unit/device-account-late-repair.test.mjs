@@ -37,6 +37,34 @@ const fakeSnapshot = async segments => ({
   segmentPayloads: (await core.buildUsageSegmentsUploadPayload(segments.map(s => s.id),
     Object.fromEntries(segments.map(s => [s.id, s])))).segments,
 });
+// 同秒异计数：一条独立零秒、一条跨点切片为零，原始事实和消费必须逐格保留。
+const short = { ...segment('short', 9, 0, 0, 'study'), endMs: dayStartMs + 9 * 3600000 + 319 };
+const across = { ...segment('across', 9, 3599, 1, 'study'),
+  startMs: dayStartMs + 10 * 3600000 - 900, endMs: dayStartMs + 10 * 3600000 + 200 };
+const overlapHour = [short, across, segment('positive', 10, 2, 3, 'study')];
+const source = { ...await fakeSnapshot(overlapHour), priorRawFactCount: 3 };
+const oldRows = await core.rebuildFrozenUsageDatePayloads(source, { legacyZeroCounts: true });
+const oldPacket = { ...source, ...oldRows };
+const oldAccount = await account.buildDeviceAccountSnapshot(oldPacket);
+oldPacket.priorRawFactHash = oldAccount.rawFactHash;
+const fixed = await repair(oldPacket);
+assert.equal(fixed.zeroCountsRepaired, true);
+const fixedAccount = await account.buildDeviceAccountSnapshot(fixed);
+assert.equal(fixedAccount.rawFactHash, oldAccount.rawFactHash);
+assert.equal(fixedAccount.rawFactCount, 3);
+assert.deepEqual(Object.values(fixedAccount.totals), [4,4,4,4]);
+assert.deepEqual(fixedAccount.rows.map(r => r.segmentsCount).sort(), [1,1,1,1,2,2]);
+assert.equal(await repair(fixed), null);
+for (const invalid of [{ rawIndexComplete:false }, { compactedFactCount:1 }, { priorRawFactHash:'wrong' },
+  { repairBindingScope:{profileId:'different',deviceId:'different'} },
+  { evidenceLoss:{reason:'storage_pressure'} }, { segments:[{...short,suspect:true},across,overlapHour[2]] }]) {
+  assert.equal(await repair({ ...oldPacket, ...invalid }), null);
+}
+for (const changes of [{ segmentsCount:17 }, { quotaBucket:'rest' }, { firstSeenAt:dayStartMs }]) {
+  const altered = structuredClone(oldPacket);
+  Object.assign(altered.targetPayload.targets[0].rows[0], changes);
+  assert.equal(await repair(altered), null);
+}
 const earlier = await core.rebuildFrozenUsageDatePayloads(await fakeSnapshot(before));
 const previous = await account.buildDeviceAccountSnapshot({ ...await fakeSnapshot(before), ...earlier });
 const without8 = await core.rebuildFrozenUsageDatePayloads(await fakeSnapshot([...before, ...late]));
