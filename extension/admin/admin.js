@@ -2633,19 +2633,38 @@ async function renderSyncStatus() {
     return ms > 0 ? new Date(ms).toLocaleString() : '—';
   };
   const connectionLastError = connectionState.lastError || {};
-  const connectionLastErrorText = connectionLastError.message || connectionState.lastErrorMessage || '—';
-  const connectionEndpoint = connectionState.lastEndpoint || connectionLastError.endpoint || '—';
+  // 恢复轮询的查询参数含领取凭据，只展示接口路径。
+  const redactPollQuery = value => String(value).replace(/(\/device\/recover\/status)\?[^\s]*/gi, '$1')
+    .replace(/pollToken=[^&\s]*/gi, 'pollToken=***');
+  const connectionLastErrorText = redactPollQuery(connectionLastError.message || connectionState.lastErrorMessage || '—');
+  const connectionEndpoint = redactPollQuery(connectionState.lastEndpoint || connectionLastError.endpoint || '—');
   const connectionFailureCount = Number(connectionState.consecutiveFailures || 0);
   const identityStatus = storage[CLOUD_KEYS.CHROME_IDENTITY_STATUS] || {};
-  const recoveryState = storage[CLOUD_KEYS.RECOVERY_STATE] || {};
+  const recordedRecovery = storage[CLOUD_KEYS.RECOVERY_STATE] || {};
+  const targetedRecovery = recordedRecovery.source === 'bound_windows_heartbeat';
+  const recoveryState = targetedRecovery && (!token || !profileId || !storage.cloud_device_id ||
+    recordedRecovery.profileId !== profileId || recordedRecovery.deviceId !== storage.cloud_device_id)
+    ? {} : recordedRecovery;
   const identityText = identityStatus.available === true
     ? (identityStatus.linked === false ? '可用，待记录' : '可用，已记录')
     : (identityStatus.available === false ? '不可用' : '未检测');
+  // 云端签发、设备保存和设备鉴权是三个不同的事实。仅使用当前绑定的诊断记录。
+  const localBindingPresent = Boolean(token && profileId && storage.cloud_device_id);
+  const lastAuthRejected = localBindingPresent && connectionState.hasDeviceToken === true
+    && connectionState.deviceId === storage.cloud_device_id && connectionState.profileId === profileId
+    && Number(connectionLastError.status) === 401
+    && /^\/device\/(?!recover\/|managed-recover\/)/.test(connectionLastError.endpoint || '')
+    && Number(connectionState.lastFailureAt) > Math.max(
+      Number(connectionState.lastSuccessAt || 0), Number(recoveryState.lastRecoveredAt || 0));
   const recoveryStatusMap = {
     attempting: '自动恢复中',
     pending_cloud_confirmation: '等待云端确认',
-    recovered: '已恢复',
+    recovered: localBindingPresent ? '本机已保存凭据' : '恢复未完成',
     identity_unavailable: '身份不可用',
+    credential_claim_unconfirmed: '恢复未完成',
+    recovery_target_mismatch: '原设备不匹配',
+    ignored: '申请已忽略',
+    expired: '申请已过期',
     failed: '恢复失败',
     no_candidate: '未找到候选设备',
     NO_CANDIDATE: '未找到候选设备',
@@ -2655,7 +2674,7 @@ async function renderSyncStatus() {
   const recoveryActiveStates = new Set(['attempting', 'pending_cloud_confirmation', 'recovered']);
   const recoveryStatusRaw = String(recoveryState.status || '');
   const recoveryNeedsManualRebind = !token && recoveryStatusRaw === 'UNSUPPORTED_PLATFORM';
-  const recoveryStatusText = recoveryNeedsManualRebind
+  let recoveryStatusText = recoveryNeedsManualRebind
     ? '需要重新绑定'
     : (token && !recoveryActiveStates.has(recoveryStatusRaw)
       ? '正常'
@@ -2663,13 +2682,38 @@ async function renderSyncStatus() {
   const recoveryLastAttempt = recoveryState.lastAttemptAt ? new Date(recoveryState.lastAttemptAt).toLocaleString() : '—';
   const recoveryLastPoll = recoveryState.lastPollAt ? new Date(recoveryState.lastPollAt).toLocaleString() : '—';
   const recoveryLastRecovered = recoveryState.lastRecoveredAt ? new Date(recoveryState.lastRecoveredAt).toLocaleString() : '—';
-  const recoveryRequestId = storage[CLOUD_KEYS.RECOVERY_REQUEST_ID] || recoveryState.recoveryRequestId || '';
+  const recoveryRequestId = (targetedRecovery ? null : storage[CLOUD_KEYS.RECOVERY_REQUEST_ID]) || recoveryState.recoveryRequestId || '';
   const recoveryShortRequestId = recoveryRequestId ? String(recoveryRequestId).slice(0, 8) : '—';
-  const recoveryLastError = recoveryNeedsManualRebind
+  let recoveryLastError = recoveryNeedsManualRebind
     ? '当前平台暂不支持自动恢复，请点击“登录/绑定云端”重新绑定。'
     : (token && !recoveryActiveStates.has(recoveryStatusRaw)
       ? '—'
       : (recoveryState.lastError || identityStatus.reason || identityStatus.error || '—'));
+  const boundPending = recoveryState.source === 'bound_windows_heartbeat'
+    && !['idle', 'recovered'].includes(recoveryStatusRaw);
+  if (boundPending) {
+    const targetStatus = {
+      heartbeat_unauthorized: ['最近一次设备验证失败', '云端拒绝了本机凭据（401），等待下次心跳复核。'],
+      attempting: ['正在申请恢复原设备', '请保留本机绑定，等待云端响应。'],
+      pending_cloud_confirmation: ['等待家长确认', '请在家长控制台「设备管理」中核对原设备号。'],
+      credential_saved: ['本机已保存凭据', '等待心跳验证。'],
+      credential_save_failed: ['凭据保存失败', '尚未恢复，请检查本机可用存储空间。'],
+      credential_auth_rejected: ['新凭据验证失败', '请核对原设备的绑定状态。'],
+      credential_claim_unconfirmed: ['恢复未完成', '无法确认本机是否收到新凭据。'],
+      recovery_target_changed: ['原设备绑定已变化', '请核对原设备的绑定状态。'],
+      recovery_target_unavailable: ['原设备不可用', '请核对原设备的绑定状态。'],
+      targeted_recovery_unavailable: ['服务暂不支持原机恢复', '请保留本机绑定。'],
+    }[recoveryStatusRaw];
+    recoveryStatusText = targetStatus?.[0] || recoveryStatusMap[recoveryStatusRaw] || '恢复未完成';
+    recoveryLastError = targetStatus?.[1] || '请在家长控制台核对原设备的恢复请求。';
+  } else if (lastAuthRejected) {
+    recoveryStatusText = '最近一次设备验证失败';
+    recoveryLastError = '云端拒绝了本机凭据（401）。';
+  } else if (targetedRecovery && recoveryStatusRaw === 'recovered') {
+    recoveryStatusText = '恢复后心跳已通过';
+  } else if (!localBindingPresent && recoveryStatusRaw === 'recovered') {
+    recoveryLastError = token ? '本机绑定信息不完整。' : '本机没有保存设备凭据。';
+  }
   if (!activationActive) {
     if (activationState.privacyConsentRequired !== true) {
       const activationReason = activationState.managedPolicyStatus?.reason || activationState.reason;
@@ -2738,7 +2782,7 @@ async function renderSyncStatus() {
         <span>最近尝试：<strong>${escHtml(recoveryLastAttempt)}</strong></span>
         <span>最近轮询：<strong>${escHtml(recoveryLastPoll)}</strong></span>
         <span>最近恢复：<strong>${escHtml(recoveryLastRecovered)}</strong></span>
-        <span style="grid-column:1/-1;">最后原因：<strong>${escHtml(recoveryLastError)}</strong></span>
+        <span style="grid-column:1/-1;">最后原因：<strong>${escHtml(redactPollQuery(recoveryLastError))}</strong></span>
       </div>
       <div style="font-size:12px;color:var(--muted);line-height:1.7;margin-top:6px;">Chrome 身份用于 macOS / Windows 扩展重装后的弱匹配恢复；本机不显示或保存原始标识。</div>
     </div>
@@ -2814,7 +2858,7 @@ async function renderSyncStatus() {
       </div>
       <div style="padding:12px; background:var(--surface); border-radius:8px;">
         <div style="font-size:12px; color:var(--muted);">绑定状态</div>
-        <div style="font-size:15px; font-weight:600; color:var(--green);">✓ 已绑定</div>
+        <div style="font-size:15px; font-weight:600; color:var(${boundPending || lastAuthRejected || !localBindingPresent ? '--warn' : '--green'});">${boundPending ? '本地已绑定，待验证' : lastAuthRejected ? '本地已绑定，验证失败' : localBindingPresent ? '✓ 已绑定' : '绑定信息不完整'}</div>
       </div>
       <div style="padding:12px; background:var(--surface); border-radius:8px;">
         <div style="font-size:12px; color:var(--muted);">配置版本</div>
@@ -2830,7 +2874,7 @@ async function renderSyncStatus() {
       ${recoveryCardHtml}
       <div style="padding:12px; background:var(--surface); border-radius:8px; grid-column:1/-1;">
         <div style="font-size:12px; color:var(--muted); margin-bottom:4px;">绑定有效性</div>
-        <div style="font-size:12px; color:var(--muted); line-height:1.7;">终端绑定长期有效；只有云端解绑、本地卸载或清除扩展数据、扩展 ID 变化才会失效。</div>
+        <div style="font-size:12px; color:var(--muted); line-height:1.7;">本地保存的凭据可能因云端解绑或重新签发而失效。请结合上方的云端连接记录查看同步情况。</div>
       </div>
     </div>
     <div style="margin-top:14px; display:flex; gap:10px;">

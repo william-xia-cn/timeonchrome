@@ -7,7 +7,8 @@ const copy = value => JSON.parse(JSON.stringify(value));
 const A = { device_token: 'synthetic-A', device_id: 'device-A', profile_id: 'child-A' };
 const B = { device_token: 'synthetic-B', device_id: 'device-B', profile_id: 'child-B' };
 const date = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
-function fixture(initial = {}) {
+function fixture(initial = {}, options = {}) {
+  const root = options.extensionRoot || path.resolve(__dirname, '../../extension');
   const values = copy(initial), sessionValues = {}, requests = [], modules = new Map();
   let failCommit = false, bytesOverride = null, fetchHook = null, maintenanceCalls = 0;
   let rejectPostCommitProbe = false, bindingCommitted = false;
@@ -34,12 +35,20 @@ function fixture(initial = {}) {
   const chrome = { storage: { local: area(values), session: area(sessionValues), onChanged: { addListener() {} } },
     runtime: { id: 'fixture-extension', getManifest: () => ({ version: '1.7.63' }),
       getURL: relative => 'chrome-extension://fixture-extension/' + relative.replace(/^\//, ''), sendMessage: async () => {} } };
+  if (options.windows) {
+    chrome.identity = { getProfileUserInfo: async () => ({ id: options.identity || 'fixture-windows' }) };
+    chrome.management = { getSelf: async () => ({ id:chrome.runtime.id, installType:'development' }) };
+    chrome.runtime.id = 'jdcancbiocacabbjdkngadmjpjmkdnih';
+    chrome.runtime.getManifest = () => ({version:options.version || '1.7.83.2'});
+  }
   const context = vm.createContext({ chrome, console: { log() {}, warn() {}, error() {} },
+    ...(options.windows ? { navigator: { platform:'Win32' } } : {}),
     crypto: require('node:crypto').webcrypto, TextEncoder, TextDecoder, URL, URLSearchParams,
     AbortController, DOMException, setTimeout, clearTimeout, queueMicrotask, structuredClone, atob, btoa,
     Date: class extends Date { static now() { return Date.now() + clockOffset; } },
     fetch: async (url, options) => {
-      const request = { url, headers: options.headers, body: options.body ? JSON.parse(options.body) : null };
+      if (chrome.management && url.endsWith('/deployment-profile.json')) return json({mode:'native-host-development'});
+      const request = { url, method:options.method, headers: options.headers, body: options.body ? JSON.parse(options.body) : null };
       requests.push(request);
       if (fetchHook) { const response = await fetchHook(request); if (response) return response; }
       let body = { success: true };
@@ -56,7 +65,7 @@ function fixture(initial = {}) {
     if (['product/interceptor.js', 'product/quota.js', 'product/mode-service.js', 'product/mode-effects.js',
       'stats/managed-statistics.js', 'core/classification-effective-boundary.js'].includes(file)) return logs;
     if (file === 'infra/native-host-client.js') return new Proxy({}, { get: () => () => { throw Error('Native is outside this isolated binding test'); } });
-    if (file === 'core/activation-gate.js') return { resolveActivationState: async () => ({ activated: true }) };
+    if (file === 'core/activation-gate.js' && !options.windows) return { resolveActivationState: async () => ({ activated: true }) };
     if (file === 'infra/storage.js') return { DEFAULT_CONFIG: {}, getDateKey: () => date,
       getStatsRange: async () => ({}), getConfig: async () => values.guardian_config || {} };
     if (file === 'infra/storage-maintenance.js') return { runV1StorageMaintenance: async () => ({}) };
@@ -512,4 +521,5 @@ async function run() {
   console.log('PASS: real admin helper and router initialize and switch same-child devices; failed writes and lookalike URLs rejected');
   await verifyRawRecovery();
 }
-run().catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = {fixture,json,A,B};

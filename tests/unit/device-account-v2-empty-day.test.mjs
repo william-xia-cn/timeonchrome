@@ -1,24 +1,26 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { buildUsageDateSyncSnapshot, buildUsageSegmentsUploadPayload, rebuildFrozenUsageDatePayloads,
-  V2_EVIDENCE_LOSS_KEY } from '../../extension/core/usage-segments.js';
+  markUsageSegmentsUploadedByContentHash, settleUsageDuration, V2_EVIDENCE_LOSS_KEY } from '../../extension/core/usage-segments.js';
 import * as account from '../../extension/core/device-account-v2.js';
 import { sameLedgerBinding } from '../../extension/infra/ledger-binding.js';
 
 const source = await readFile(new URL('../../extension/infra/cloud-sync.js', import.meta.url), 'utf8');
 const names = ['isEmptyUsageDatePackage', 'readEmptyUsageDay', 'prepareEmptyUsageDay',
-  'prepareDeviceAccountWithRepairGuard', 'uploadDeviceAccountV2ForBinding', 'uploadUsageDatePackageParts',
-  'makeUsageDateSyncResult', 'makeUploadPartResult'];
+  'prepareDeviceAccountWithRepairGuard', 'proveDeviceAccountEmptyDayConflict', 'buildVerifiedDeviceAccountRepair',
+  'uploadDeviceAccountV2ForBinding', 'uploadUsageDatePackageParts', 'makeUsageDateSyncResult',
+  'makeUploadPartResult', 'sumSegmentSeconds'];
 const functions = names.map(name => source.match(new RegExp(
-  '^(?:async )?function ' + name + '\\([\\s\\S]*?^}', 'm'))[0]).join('\n');
+  '^(?:export )?((?:async )?function ' + name + '\\([\\s\\S]*?^})', 'm'))[1]).join('\n');
 const date = '2026-12-24';
 const midnight = Date.parse(date + 'T00:00:00+08:00');
-const scope = { apiBase: 'https://isolated.test', profileId: 'profile', deviceId: 'device' };
+const scope = { apiBase: 'https://isolated.test', profileId: 'profile', deviceId: 'device', deviceToken: 'fixture' };
 const keys = ['usageSegments', 'dailyStats', 'targetStats', 'hourlyStats', 'hourlyTargetStats'];
 Date.now = () => midnight + 9 * 3600000;
 
 function fixture(options = {}) {
-  const state = { ledger_binding_scope_v1: scope, ...options.state };
+  const state = { ledger_binding_scope_v1: scope, cloud_device_token: scope.deviceToken,
+    cloud_device_id: scope.deviceId, cloud_profile_id: scope.profileId, ...options.state };
   const requests = [];
   let remote = options.remote || null;
   let failCommit = options.failCommit;
@@ -42,7 +44,7 @@ function fixture(options = {}) {
   const injected = {
     ...account, sameLedgerBinding, buildUsageDateSyncSnapshot, rebuildFrozenUsageDatePayloads,
     getDateKey: () => date, runSessionCommit: operation => operation(),
-    getRemoteUsageDateIntegrity: async () => ({ ...scope, date,
+    getRemoteUsageDateIntegrity: async () => ({ profileId: scope.profileId, deviceId: scope.deviceId, date,
       ...Object.fromEntries(keys.map(key => [key, { count: 0, seconds: 0 }])),
       ...options.remoteIntegrity,
     }),
@@ -55,6 +57,11 @@ function fixture(options = {}) {
       }
       if (path === '/device/accounts/v2/manifests') {
         if (remote?.manifestHash === body.manifestHash) return remote;
+        if (options.conflict && (remote?.revision >= body.revision || options.conflictAt === body.revision)) {
+          throw Object.assign(new Error('manifest_conflict'), {
+            status: options.conflictStatus ?? 409, code: options.conflictCode ?? 'DEVICE_ACCOUNT_REVISION_CONFLICT',
+          });
+        }
         remote = { ...body, manifestId: 'm' + body.revision, status: 'staging', publishedRevision: null };
         return remote;
       }
@@ -121,6 +128,104 @@ assert.equal(manifests().at(-1).body.rawFactCount, 1);
 assert.equal((await live.uploadDeviceAccountV2Shadow(emptyPackage(), { enabled: true })).skipped, true);
 assert.equal(manifests().length, 3);
 
+async function conflictFixture(overrides = {}) {
+  const emptyHash = await account.hashDeviceAccountValue([]);
+  const options = {
+    conflict: true,
+    remoteIntegrity: { complete: true, ...Object.fromEntries(keys.map(key => [key, { count: 2, seconds: 9 }])) },
+    remote: {
+      revision: 1, manifestId: 'remote-1', manifestHash: 'a'.repeat(64), status: 'committed',
+      publishedRevision: 1, publishedManifestId: 'remote-1',
+      publishStatus: 'published', complete: true, lossCount: 0, rawFactCount: 0, rowCount: 0,
+      rawFactHash: emptyHash, statsHash: emptyHash,
+    },
+    ...overrides,
+  };
+  const harness = fixture(options);
+  for (const [mode, from, duration] of [['study', startMs, 4000], ['rest', startMs + 4000, 5000]]) {
+    assert.equal(await settleUsageDuration({ ...scope, domain: first.domain, timezone: first.timezone, channel: 'active',
+      mode, quotaBucketAtTime: mode, startMs: from, endMs: from + duration }), 1);
+  }
+  const captured = await buildUsageDateSyncSnapshot(date);
+  assert.equal(captured.dailyPayload.domains.length, 1);
+  assert.equal(captured.pendingSegmentIds.length, 2);
+  options.remote.currentRawFactCount = 2;
+  options.remote.currentRawFactHash = (await account.buildDeviceAccountSnapshot(captured)).rawFactHash;
+  if (!overrides.rawUnconfirmed) assert.equal(await markUsageSegmentsUploadedByContentHash(captured.segmentPayloads), 2);
+  const pkg = { ...captured, summary: options.remoteIntegrity };
+  return { ...harness, options, pkg, manifestRequests: () => harness.requests.filter(r => r.path === '/device/accounts/v2/manifests') };
+}
+
+const occupied = await conflictFixture({ failStatus: true });
+const savedRaw = structuredClone(occupied.state.usage_segments_v1);
+const savedOutbox = structuredClone(occupied.state.segment_sync_outbox_v1);
+assert.equal((await occupied.uploadDeviceAccountV2Shadow(occupied.pkg, { enabled: true })).error, 'manifest_conflict');
+assert.equal(occupied.state.device_account_v2_state.byDate[date].revision, 1);
+occupied.options.failStatus = false;
+Date.now = () => midnight + 10 * 3600000;
+const replaced = await occupied.uploadDeviceAccountV2Shadow(occupied.pkg, { enabled: true });
+assert.deepEqual([replaced.revision, replaced.published], [2, true]);
+const posted = occupied.manifestRequests().map(request => request.body);
+assert.deepEqual(posted.map(body => body.revision), [1, 1, 2]);
+const stableContent = ({ revision, manifestHash, ...content }) => content;
+assert.deepEqual(stableContent(posted[2]), stableContent(posted[0]));
+assert.deepEqual(occupied.state.usage_segments_v1, savedRaw);
+assert.deepEqual(occupied.state.segment_sync_outbox_v1, savedOutbox);
+assert.equal((await occupied.uploadDeviceAccountV2Shadow(occupied.pkg, { enabled: true })).skipped, true);
+assert.equal(occupied.manifestRequests().length, 3);
+
+for (const [label, modify] of [
+  ['other HTTP status', ({ options }) => { options.conflictStatus = 400; }],
+  ['other 409', ({ options }) => { options.conflictCode = 'DEVICE_ACCOUNT_STALE_REVISION'; }],
+  ['higher revision', ({ options }) => { options.remote.revision = 2; }],
+  ['wrong date', ({ options }) => { options.remote.date = '2026-12-25'; }],
+  ['wrong published head', ({ options }) => { options.remote.publishedManifestId = 'different'; }],
+  ['no publication', ({ options }) => { options.remote.publishStatus = 'received_not_published'; }],
+  ['manifest still staging', ({ options }) => { options.remote.status = 'staging'; }],
+  ['incomplete empty record', ({ options }) => { options.remote.complete = false; }],
+  ['lossy empty record', ({ options }) => { options.remote.lossCount = 1; }],
+  ['nonempty row count', ({ options }) => { options.remote.rowCount = 1; }],
+  ['missing original raw count', ({ options }) => { delete options.remote.rawFactCount; }],
+  ['wrong empty checksum', ({ options }) => { options.remote.rawFactHash = 'different'; }],
+  ['raw membership changed', ({ options }) => { options.remote.currentRawFactHash = 'different'; }],
+  ['raw membership overcount', ({ options }) => { options.remote.currentRawFactCount = 3; }],
+  ['same seconds with wrong persisted row count', ({ options }) => { options.remoteIntegrity.targetStats.count = 1; }],
+  ['same counts with wrong persisted seconds', ({ options }) => { options.remoteIntegrity.hourlyTargetStats.seconds = 8; }],
+  ['integrity for another device', ({ options }) => { options.remoteIntegrity.deviceId = 'different'; }],
+  ['binding changes during verification', ({ options }) => {
+    options.duringRead = state => { state.cloud_device_token = 'replacement'; };
+  }],
+  ['stored device changes during verification', ({ options }) => {
+    options.duringRead = state => { state.cloud_device_id = 'replacement'; };
+  }],
+  ['raw content changes during verification', ({ options }) => {
+    options.duringRead = state => { Object.values(state.usage_segments_v1)[0].settlementReason = 'changed'; };
+  }],
+]) {
+  const harness = await conflictFixture();
+  modify(harness);
+  const result = await harness.uploadDeviceAccountV2Shadow(harness.pkg, { enabled: true });
+  assert.equal(result.error, 'manifest_conflict', label);
+  assert.deepEqual(harness.manifestRequests().map(request => request.body.revision), [1], label);
+  assert.equal(harness.state.device_account_v2_state.byDate[date].revision, 1, label);
+}
+
+const pendingRaw = await conflictFixture({ rawUnconfirmed: true });
+assert.equal((await pendingRaw.uploadDeviceAccountV2Shadow(pendingRaw.pkg, { enabled: true })).error, 'manifest_conflict');
+assert.deepEqual(pendingRaw.manifestRequests().map(request => request.body.revision), [1]);
+
+const concurrentRevision = await conflictFixture({ duringRead: state => {
+  state.device_account_v2_state.byDate[date].manifestHash = 'new-reservation';
+} });
+assert.equal((await concurrentRevision.uploadDeviceAccountV2Shadow(concurrentRevision.pkg, { enabled: true })).error, 'manifest_conflict');
+assert.deepEqual(concurrentRevision.manifestRequests().map(request => request.body.revision), [1]);
+assert.equal(concurrentRevision.state.device_account_v2_state.byDate[date].manifestHash, 'new-reservation');
+
+const remoteRaces = await conflictFixture({ conflictAt: 2 });
+assert.equal((await remoteRaces.uploadDeviceAccountV2Shadow(remoteRaces.pkg, { enabled: true })).error, 'manifest_conflict');
+assert.deepEqual(remoteRaces.manifestRequests().map(request => request.body.revision), [1, 2]);
+assert.equal(remoteRaces.requests.filter(request => request.method === 'GET').length, 1);
+
 for (const [label, fixtureOptions] of [
   ['raw fact appeared during remote read', { duringRead: state => { state.usage_segments_v1 = facts; } }],
   ['volatile active timing', { session: { session_v1: { state: 'ACTIVE' } } }],
@@ -181,4 +286,4 @@ const retries = await retryPending({ enabled: true });
 assert.deepEqual(builds, pendingDates.slice(0, 4));
 assert.deepEqual(attemptedDates, ['2026-12-22', '2026-12-23']);
 assert.deepEqual([retries.attempted, retries.uploaded, retries.failed, retries.skipped], [2, 2, 0, false]);
-console.log('V2 empty day: retry, first usage, historical queue, malformed storage and fail-closed checks passed');
+console.log('V2 empty day: positive occupied revision, multi-round recovery, historical queue and fail-closed checks passed');

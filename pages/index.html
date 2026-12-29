@@ -760,6 +760,15 @@
     .device-btn { background: none; border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; color: var(--text); transition: all .15s; }
     .device-btn:hover { border-color: var(--accent); color: var(--accent); }
     .device-btn.danger:hover { border-color: var(--danger); color: var(--danger); }
+    #device-recovery-requests .card { overflow-x:auto; }
+    #device-recovery-requests table { width:100%; border-collapse:collapse; font-size:13px; }
+    #device-recovery-requests th, #device-recovery-requests td { padding:10px 8px; border-bottom:1px solid var(--border); text-align:left; }
+    #device-recovery-requests th { white-space:nowrap; color:var(--muted); }
+    #device-recovery-requests select { max-width:240px; padding:6px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--text); }
+    #device-recovery-requests .device-btn:disabled { opacity:.5; cursor:not-allowed; }
+    #device-recovery-requests .device-btn { white-space:nowrap; }
+    #device-recovery-requests td:nth-child(6) { white-space:nowrap; }
+    #device-recovery-requests small { display:block; color:var(--muted); margin-top:4px; overflow-wrap:anywhere; }
     /* 监控开关 toggle */
     .monitor-toggle { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); cursor: pointer; }
     .monitor-toggle input[type=checkbox] { display: none; }
@@ -10020,13 +10029,13 @@ function deviceRecoveryStatusLabel(status) {
   const value = String(status || '').trim();
   const map = {
     identity_linked: '身份已记录',
-    auto_recovered: '已自动恢复',
-    cloud_approved_recovered: '云端确认恢复',
-    cloud_approved_new: '已作为新设备恢复',
-    pending: '等待云端确认',
+    auto_recovered: '已自动签发凭据',
+    cloud_approved_recovered: '原设备凭据已签发',
+    cloud_approved_new: '新设备凭据已签发',
+    pending: '待家长确认',
     approved: '已批准，等待终端领取',
     approved_new: '已批准作为新设备，等待终端领取',
-    recovered: '已恢复',
+    recovered: '已签发凭据',
     ignored: '已忽略',
     expired: '已过期',
     failed: '恢复失败',
@@ -10068,7 +10077,7 @@ async function renderDevicesPage() {
         d.browser ? `浏览器：${escHtml(d.browser)}` : '',
         identityLinked ? 'Chrome 身份已记录' : 'Chrome 身份未记录',
         d.recovery_status ? `恢复状态：${escHtml(deviceRecoveryStatusLabel(d.recovery_status))}` : '',
-        recoveredAt ? `最近恢复：${escHtml(recoveredAt)}` : '',
+        recoveredAt ? `最近恢复凭据签发：${escHtml(recoveredAt)}` : '',
       ].filter(Boolean).join(' · ');
       const safeName = name.replace(/'/g, "\\'").replace(/"/g, '&quot;');
       const isMonOn  = (d.monitoring_enabled ?? 1) === 1;
@@ -10198,28 +10207,39 @@ window.resetManagedDeviceToken = async function(deviceId, deviceName = '') {
 async function renderDeviceRecoveryRequests() {
   const panel = document.getElementById('device-recovery-requests');
   if (!panel || !currentProfileId) return;
+  const profile = currentProfileId;
   panel.innerHTML = '<div class="empty"><div class="icon">⏳</div>正在读取设备恢复请求...</div>';
   const result = await api(`/profiles/${currentProfileId}/device-recovery-requests/v1`);
+  if (currentProfileId !== profile) return;
   const requests = Array.isArray(result.recoveryRequests) ? result.recoveryRequests : [];
   const pending = requests.filter((r) => r.status === 'pending').slice(0, 20);
   const history = requests.filter((r) => r.status !== 'pending').slice(0, 20);
   const renderRequestSource = (r) => [r.platform, r.browser, r.extension_version].filter(Boolean).join(' · ') || '—';
-  const pendingRows = pending.map((r) => {
+  const pendingRows = pending.map((r, index) => {
     const createdAt = r.created_at ? new Date(Number(r.created_at)).toLocaleString('zh-CN') : '—';
-    const candidate = r.candidate_device_name || r.candidate_device_id || '—';
+    const windows = r.platform === 'windows';
+    const choices = Array.isArray(r.candidates) ? r.candidates : [];
+    const locked = windows && r.targetLocked === true;
+    const fixed = locked && choices.length === 1 && choices[0].id === r.candidate_device_id ? choices[0] : null;
+    const candidate = !windows ? escHtml(r.candidate_device_name || r.candidate_device_id || '—')
+      : locked ? (fixed ? `<strong>${escHtml(fixed.device_name || '原设备')}</strong><small>仅限原设备 · ${escHtml(fixed.id)}</small>` : '原设备不可用')
+      : `<select aria-label="选择要恢复的原设备">
+          <option value="">${choices.length ? '请选择原设备' : '暂无可核实的设备'}</option>
+          ${choices.map((d, i) => `<option value="${i}">${escHtml(d.device_name || '未命名设备')} · ${escHtml(d.id)}</option>`).join('')}
+        </select>`;
     const hint = r.device_name_hint || '—';
     return `
-      <tr>
+      <tr data-recovery-index="${index}">
         <td>${escHtml(createdAt)}</td>
         <td>${escHtml(renderRequestSource(r))}</td>
         <td>${escHtml(hint)}</td>
-        <td>${escHtml(candidate)}</td>
-        <td>${escHtml(r.candidate_count || 0)}</td>
+        <td>${candidate}</td>
+        <td>${windows ? choices.length : escHtml(r.candidate_count || 0)}</td>
         <td>${escHtml(deviceRecoveryStatusLabel(r.status || 'pending'))}</td>
         <td style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="device-btn" onclick="handleDeviceRecoveryRequest('${escHtml(r.id)}','approve','${escHtml(r.candidate_device_id || '')}')">恢复到此设备</button>
-          <button class="device-btn" onclick="handleDeviceRecoveryRequest('${escHtml(r.id)}','create_new','')">作为新设备</button>
-          <button class="device-btn danger" onclick="handleDeviceRecoveryRequest('${escHtml(r.id)}','ignore','')">忽略</button>
+          <button class="device-btn" data-action="approve" ${windows && !fixed ? 'disabled' : ''}>恢复到此设备</button>
+          <button class="device-btn" data-action="create_new" ${locked ? 'disabled title="已绑定设备只能恢复到原设备"' : ''}>作为新设备</button>
+          <button class="device-btn danger" data-action="ignore">忽略</button>
         </td>
       </tr>
     `;
@@ -10246,7 +10266,7 @@ async function renderDeviceRecoveryRequests() {
       <div class="card-header">
         <div>
           <div class="card-title"><img class="toc-ui-icon small" src="assets/icons/cloud-sync.svg" alt="">待处理恢复请求</div>
-          <div class="card-subtitle">扩展重装后无法找到本地 device token 时，可在这里确认是否恢复到原设备。</div>
+          <div class="card-subtitle">请核对申请时间、控件版本和设备号。原机恢复后旧凭据会失效。另一台电脑首次使用时请选择「作为新设备」。</div>
         </div>
       </div>
       <table class="data-table">
@@ -10269,7 +10289,7 @@ async function renderDeviceRecoveryRequests() {
       <div class="card-header">
         <div>
           <div class="card-title"><img class="toc-ui-icon small" src="assets/icons/cloud-sync.svg" alt="">最近恢复历史</div>
-          <div class="card-subtitle">显示自动恢复、云端确认、忽略、作为新设备等最近结果。</div>
+          <div class="card-subtitle">签发后，请在连接诊断中核对这台设备是否有新的成功心跳。</div>
         </div>
       </div>
       <table class="data-table">
@@ -10279,13 +10299,39 @@ async function renderDeviceRecoveryRequests() {
     </div>
   ` : '';
   panel.innerHTML = pendingHtml + historyHtml;
+  for (const row of panel.querySelectorAll('[data-recovery-index]')) {
+    const request = pending[Number(row.dataset.recoveryIndex)];
+    const select = row.querySelector('select');
+    const approve = row.querySelector('[data-action="approve"]');
+    if (select) select.addEventListener('change', () => { approve.disabled = !select.value; });
+    for (const button of row.querySelectorAll('button[data-action]')) {
+      button.addEventListener('click', async () => {
+        if (profile !== currentProfileId || button.disabled || row.dataset.busy) return;
+        const action = button.dataset.action;
+        const windows = request.platform === 'windows';
+        let target = action === 'approve' ? request.candidate_device_id : '';
+        if (windows && action === 'approve') {
+          const choice = request.targetLocked ? request.candidates?.[0]
+            : select?.value ? request.candidates?.[Number(select.value)] : null;
+          if (!choice?.id || (request.targetLocked && choice.id !== target)) return;
+          target = choice.id;
+          if (!confirm(`将恢复到「${choice.device_name || '未命名设备'}」\n设备号 ${target}\n\n领取新凭据后，该设备的旧凭据将失效。请确认这是原来那台电脑。`)) return;
+        }
+        if (request.targetLocked && action === 'create_new') return;
+        row.dataset.busy = '1';
+        try { await handleDeviceRecoveryRequest(request.id, action, target, windows); }
+        finally { delete row.dataset.busy; }
+      });
+    }
+  }
 }
 
-window.handleDeviceRecoveryRequest = async function(requestId, action, deviceId = '') {
+window.handleDeviceRecoveryRequest = async function(requestId, action, deviceId = '', windows = false) {
   if (!currentProfileId || !requestId || !action) return;
   try {
     const body = { action };
     if (deviceId) body.deviceId = deviceId;
+    if (windows && action === 'approve') body.confirmedDeviceId = deviceId;
     await api(`/profiles/${currentProfileId}/device-recovery-requests/v1/${encodeURIComponent(requestId)}`, 'PATCH', body);
     toast(action === 'ignore' ? '已忽略恢复请求' : '设备恢复请求已确认');
     renderDevicesPage();
@@ -10311,7 +10357,7 @@ function summarizeDeviceAccessAudit(rows) {
   let conclusion = '最近没有任何请求到达云端';
   if (latest) conclusion = '终端请求已到达云端';
   if (lastRecovery && String(lastRecovery.result_code || '').includes('PENDING_CLOUD_CONFIRMATION')) conclusion = '终端正在等待云端确认';
-  if (lastRecovery && String(lastRecovery.result_code || '').includes('RECOVERED')) conclusion = '终端已恢复连接';
+  if (lastRecovery && lastRecovery.result_code === 'RECOVERED') conclusion = '云端已签发凭据，请核对后续设备心跳';
   if (lastRecovery && Number(lastRecovery.status || 0) >= 400) conclusion = '终端请求失败，请查看错误状态';
   if (lastRecovery && !lastSuccess && Number(lastRecovery.status || 0) < 400) conclusion = '终端正在尝试恢复绑定';
   return {

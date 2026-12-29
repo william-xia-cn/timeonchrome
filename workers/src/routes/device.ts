@@ -13,6 +13,7 @@ import { issueSharedWebSourceBindingV2, readApplicationSourceForDevice, type Sha
 import { createSharedAccessPolicyIdentityV2 } from '@timeonchrome/app-runtime-contracts/shared-access';
 import {validateQuotaBucketsQuery,validateQuotaBucketsSnapshot,readQuotaBucketsCloudRequest,readQuotaBucketsCloudResponse} from '@timeonchrome/app-runtime-contracts/source-statistics';
 import {readWebQuotaBuckets,readSourceStatisticsResponse} from '../services/sourceStatistics';
+import { hmacHex, isOpenWindowsRecovery, readWindowsRecovery, readWindowsRecoveryTarget, recoveryTargetStamp, signWindowsRecovery, WINDOWS_RECOVERY_TTL_MS } from './deviceRecoveryPolicy';
 
 const sourceStatisticsLogCodes=new Set([
   'SOURCE_STATISTICS_INVALID','SOURCE_STATISTICS_UNAVAILABLE','SOURCE_STATISTICS_CONTEXT_CHANGED','SOURCE_STATISTICS_RESPONSE_LIMIT',
@@ -31,6 +32,26 @@ type DeviceIdentityLinkBody = {
 
 type DeviceRecoveryBootstrapBody = DeviceIdentityLinkBody & {
   deviceNameHint?: string;
+  recoveryDeviceId?: string;
+  recoveryProfileId?: string;
+};
+
+type RecoveryPollRow = {
+  id: string;
+  status: string;
+  profile_id: string | null;
+  candidate_device_id: string | null;
+  result_device_id: string | null;
+  result_profile_id: string | null;
+  message: string | null;
+  created_at: number;
+  platform: string | null;
+  browser: string | null;
+  device_name_hint: string | null;
+  chrome_identity_hash: string | null;
+  device_profile_id: string | null;
+  profile_name: string | null;
+  device_status: string | null;
 };
 
 type ManagedRecoveryBootstrapBody = {
@@ -74,18 +95,6 @@ function normalizeManagedPolicyId(value: unknown, max = 128): string | null {
   return text;
 }
 
-async function hmacHex(secret: string, value: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
 async function chromeIdentityHash(env: Env, value: unknown): Promise<string | null> {
   const id = trimString(value, 256);
   if (!id) return null;
@@ -94,6 +103,76 @@ async function chromeIdentityHash(env: Env, value: unknown): Promise<string | nu
 
 async function pollTokenHash(env: Env, value: string): Promise<string> {
   return hmacHex(env.DEVICE_TOKEN_SECRET || env.JWT_SECRET, `device-recovery-poll:${value}`);
+}
+
+async function pollWindowsDeviceRecovery(env: Env, row: RecoveryPollRow, pollHash: string): Promise<Response> {
+  const now = Date.now();
+  const cutoff = now - WINDOWS_RECOVERY_TTL_MS;
+  const recovery = await readWindowsRecovery(env, row.id, row.message);
+  const expired = (code = 'RECOVERY_REQUEST_EXPIRED') => json({ success: false, status: 'expired', code });
+  if (isOpenWindowsRecovery(row.status) && (!recovery || row.created_at <= cutoff)) return expired();
+  if (row.status !== 'approved' && row.status !== 'approved_new') {
+    return json({ success: false, status: row.status, message: recovery?.note || null });
+  }
+  const profileId = row.profile_id;
+  const identityHash = row.chrome_identity_hash;
+  if (!recovery || !profileId || !identityHash || profileId !== row.result_profile_id) return expired('RECOVERY_TARGET_CHANGED');
+
+  const newToken = generateDeviceToken();
+  let deviceId: string;
+  let issueCredential: D1PreparedStatement;
+  if (row.status === 'approved') {
+    if (!row.result_device_id || (recovery.targetLocked && row.result_device_id !== row.candidate_device_id)) {
+      return expired('RECOVERY_TARGET_CHANGED');
+    }
+    deviceId = row.result_device_id;
+    const current = await readWindowsRecoveryTarget(env, deviceId, profileId, identityHash);
+    if (!current) return expired('RECOVERY_TARGET_CHANGED');
+    const currentStamp = await recoveryTargetStamp(env, deviceId, current.device_token);
+    if (currentStamp !== recovery.targetStamp) return expired('RECOVERY_TARGET_CHANGED');
+    issueCredential = env.DB.prepare(
+      `UPDATE devices AS d
+       SET device_token = ?, last_seen = ?, last_recovered_at = ?, recovery_status = 'cloud_approved_recovered'
+       WHERE d.id = ? AND d.device_token = ? AND COALESCE(d.status, 'bound') = 'bound'
+         AND EXISTS (
+           SELECT 1 FROM device_recovery_requests_v1 r JOIN profiles p ON p.id = r.profile_id
+           WHERE r.id = ? AND r.poll_token_hash = ? AND r.message = ? AND r.status = 'approved' AND r.created_at > ?
+             AND r.result_device_id = d.id AND r.result_profile_id = r.profile_id AND r.profile_id = d.profile_id
+             AND r.chrome_identity_hash = d.chrome_identity_hash AND r.platform = d.platform
+         )`
+    ).bind(newToken, now, now, deviceId, current.device_token, row.id, pollHash, row.message, cutoff);
+  } else {
+    if (recovery.targetLocked) return expired('RECOVERY_TARGET_CHANGED');
+    deviceId = crypto.randomUUID();
+    const deviceName = (row.device_name_hint || 'Recovered Chrome Extension').slice(0, 64);
+    issueCredential = env.DB.prepare(
+      `INSERT INTO devices (
+         id, profile_id, device_token, device_name, last_seen, created_at,
+         platform, browser, chrome_identity_hash, identity_linked_at, last_recovered_at, recovery_status
+       )
+       SELECT ?, r.profile_id, ?, ?, ?, ?, r.platform, r.browser, r.chrome_identity_hash, ?, ?, 'cloud_approved_new'
+       FROM device_recovery_requests_v1 r JOIN profiles p ON p.id = r.profile_id
+       WHERE r.id = ? AND r.poll_token_hash = ? AND r.message = ? AND r.status = 'approved_new' AND r.created_at > ?
+         AND r.result_profile_id = r.profile_id`
+    ).bind(deviceId, newToken, deviceName, now, now, now, now, row.id, pollHash, row.message, cutoff);
+  }
+
+  // D1 batch keeps the credential mutation and receipt consumption in one transaction.
+  const [issued] = await env.DB.batch([
+    issueCredential,
+    env.DB.prepare(
+      `UPDATE device_recovery_requests_v1 AS r SET status = 'recovered', result_device_id = ?, updated_at = ?
+       WHERE r.id = ? AND r.poll_token_hash = ? AND r.status = ? AND r.message = ?
+         AND EXISTS (SELECT 1 FROM devices d WHERE d.id = ? AND d.device_token = ? AND d.profile_id = r.profile_id)`
+    ).bind(deviceId, now, row.id, pollHash, row.status, row.message, deviceId, newToken),
+  ]);
+  if (issued.meta.changes !== 1) {
+    const latest = await env.DB.prepare('SELECT status FROM device_recovery_requests_v1 WHERE id = ? AND poll_token_hash = ?')
+      .bind(row.id, pollHash).first<{ status: string }>();
+    if (latest?.status === 'recovered') return json({ success: false, status: 'recovered', message: recovery.note });
+    return expired('RECOVERY_TARGET_CHANGED');
+  }
+  return json({ success: true, status: 'RECOVERED', device_token: newToken, device_id: deviceId, profile_id: profileId, profile_name: row.profile_name });
 }
 
 async function updateDeviceIdentityMetadata(
@@ -770,11 +849,22 @@ export const deviceRouter = {
         recoverySource: 'managed_policy',
       });
     }
-    // POST /device/recover/bootstrap - weak identity based recovery without device token
-    if (request.method === 'POST' && path === '/device/recover/bootstrap') {
+    // 定向请求使用独立路由，旧 Worker 不会将其解释为普通弱身份恢复。
+    if (request.method === 'POST' && (path === '/device/recover/bootstrap' || path === '/device/recover/targeted')) {
       const now = Date.now();
-      const body = await request.json<DeviceRecoveryBootstrapBody>().catch(() => ({} as DeviceRecoveryBootstrapBody));
+      const body = await request.json<DeviceRecoveryBootstrapBody>().catch(() => null) || {};
       const platform = normalizePlatform(body.platform);
+      const targetLocked = path === '/device/recover/targeted';
+      const targetDeviceId = typeof body.recoveryDeviceId === 'string' ? body.recoveryDeviceId : null;
+      const targetProfileId = typeof body.recoveryProfileId === 'string' ? body.recoveryProfileId : null;
+      const noCandidate = () => json({ success: false, status: 'NO_CANDIDATE', code: 'NO_CANDIDATE' });
+      if (targetLocked) {
+        if (platform !== 'windows' || !targetDeviceId || !targetProfileId || targetDeviceId.length > 128 || targetProfileId.length > 128) {
+          return noCandidate();
+        }
+      } else if (Object.hasOwn(body, 'recoveryDeviceId') || Object.hasOwn(body, 'recoveryProfileId')) {
+        return noCandidate();
+      }
       const identityHash = await chromeIdentityHash(env, body.chromeIdentityId);
       if (!identityHash) {
         return json({ success: false, status: 'IDENTITY_UNAVAILABLE', code: 'IDENTITY_UNAVAILABLE' }, 200);
@@ -784,17 +874,20 @@ export const deviceRouter = {
       }
 
       const candidateResult = await env.DB.prepare(
-        `SELECT d.id, d.profile_id, d.device_name, d.last_seen, d.status, p.name AS profile_name
+        `SELECT d.id, d.profile_id, p.name AS profile_name,
+                CASE WHEN ? IS NOT NULL THEN d.device_token END AS target_token
          FROM devices d
          JOIN profiles p ON p.id = d.profile_id
          WHERE d.chrome_identity_hash = ?
            AND d.platform = ?
            AND COALESCE(d.status, 'bound') = 'bound'
+           AND (? IS NULL OR (d.id = ? AND d.profile_id = ?))
          ORDER BY COALESCE(d.last_seen, 0) DESC`
-      ).bind(identityHash, platform).all<{ id: string; profile_id: string; device_name?: string; last_seen?: number; status?: string; profile_name?: string }>();
+      ).bind(targetDeviceId, identityHash, platform, targetDeviceId, targetDeviceId, targetProfileId)
+        .all<{ id: string; profile_id: string; profile_name: string | null; target_token: string | null }>();
       const candidates = candidateResult.results || [];
 
-      if (candidates.length === 1) {
+      if (platform !== 'windows' && candidates.length === 1) {
         const candidate = candidates[0];
         const newToken = generateDeviceToken();
         await env.DB.prepare(
@@ -832,7 +925,7 @@ export const deviceRouter = {
       }
 
       if (candidates.length <= 0) {
-        return json({ success: false, status: 'NO_CANDIDATE', code: 'NO_CANDIDATE' }, 200);
+        return noCandidate();
       }
 
       const sameProfile = new Set(candidates.map(c => c.profile_id));
@@ -844,11 +937,14 @@ export const deviceRouter = {
       const requestId = crypto.randomUUID();
       const pollHash = await pollTokenHash(env, pollToken);
       const candidate = candidates[0];
+      if (targetLocked && !candidate.target_token) return noCandidate();
+      const targetStamp = candidate.target_token ? await recoveryTargetStamp(env, candidate.id, candidate.target_token) : null;
+      const message = platform === 'windows' ? await signWindowsRecovery(env, requestId, { targetLocked, targetStamp, note: null }) : null;
       await env.DB.prepare(
         `INSERT INTO device_recovery_requests_v1 (
           id, profile_id, chrome_identity_hash, platform, browser, extension_version, device_name_hint,
-          candidate_device_id, candidate_count, poll_token_hash, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+          candidate_device_id, candidate_count, poll_token_hash, status, message, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
       ).bind(
         requestId,
         candidate.profile_id,
@@ -857,13 +953,14 @@ export const deviceRouter = {
         trimString(body.browser, 64),
         trimString(body.extensionVersion, 32),
         trimString(body.deviceNameHint, 128),
-        candidate.id,
+        platform !== 'windows' || targetLocked ? candidate.id : null,
         candidates.length,
         pollHash,
+        message,
         now,
         now
       ).run();
-      await cleanupDeviceRecoveryRequests(env, candidate.profile_id, now);
+      if (platform !== 'windows') await cleanupDeviceRecoveryRequests(env, candidate.profile_id, now);
       return json({
         success: false,
         status: 'PENDING_CLOUD_CONFIRMATION',
@@ -880,19 +977,16 @@ export const deviceRouter = {
       if (!requestId || !pollToken) return json({ error: 'requestId and pollToken required' }, 400);
       const pollHash = await pollTokenHash(env, pollToken);
       const row = await env.DB.prepare(
-        `SELECT r.id, r.status, r.result_device_id, r.result_profile_id, r.message,
+        `SELECT r.id, r.status, r.profile_id, r.candidate_device_id, r.result_device_id, r.result_profile_id, r.message, r.created_at,
                 r.platform, r.browser, r.device_name_hint, r.chrome_identity_hash,
                 d.profile_id AS device_profile_id, p.name AS profile_name, d.status AS device_status
          FROM device_recovery_requests_v1 r
          LEFT JOIN devices d ON d.id = r.result_device_id
          LEFT JOIN profiles p ON p.id = COALESCE(r.result_profile_id, d.profile_id)
          WHERE r.id = ? AND r.poll_token_hash = ?`
-      ).bind(requestId, pollHash).first<{
-        id: string; status: string; result_device_id?: string; result_profile_id?: string; message?: string;
-        platform?: string; browser?: string; device_name_hint?: string; chrome_identity_hash?: string;
-        device_profile_id?: string; profile_name?: string; device_status?: string;
-      }>();
+      ).bind(requestId, pollHash).first<RecoveryPollRow>();
       if (!row) return json({ error: 'Recovery request not found', code: 'RECOVERY_REQUEST_NOT_FOUND' }, 404);
+      if (row.platform === 'windows') return pollWindowsDeviceRecovery(env, row, pollHash);
       if (row.status === 'approved' && row.result_device_id) {
         if (row.device_status === 'unbound') return deviceUnboundResponse(row.result_device_id);
         const now = Date.now();
