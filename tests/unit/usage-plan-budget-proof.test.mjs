@@ -122,4 +122,25 @@ assert.equal(budgetDisplayBounds(unlimited,withZero,today).todayAvailableSeconds
 const beyondTolerance=await normal([sourceDay(first,[moreTolerance]),sourceDay(today,[combined,tolerance])]);
 assert.equal(budgetDisplayBounds(week,beyondTolerance,today).weekUsedSecondsLowerBound,122);
 
+// 对应 Runtime windows-helper-adjustment.test.ts 的两台 Windows 清单输出。分别验证完整和部分覆盖。
+{
+  const date='2026-12-29';
+  const dates=['2026-12-28',date,'2026-12-30'];
+  const week={weekStart:dates[0],weekRest:71,days:dates.map(date=>({date,budgets:{rest:{standard:120},composite:{standard:120}}}))};
+  for(const [sample,borrow] of [[22072,14872],[5921,0]]){
+    const comp=[4226+1091,sample,2559];
+    const days=Object.fromEntries(dates.map((d,i)=>[d,{status:'confirmed',actualRestSeconds:0,actualCompositeSeconds:comp[i],borrowableSeconds:comp[i]}]));
+    const partial={partialDays:days};
+    assert.equal((await projectBudgetProof(week,partial,{digest:'fixture',balance:{date:dates[2]}})).weekRestFloorSeconds,borrow);
+    assert.equal(budgetDisplayBounds(week,partial,dates[2]).todayAvailableSecondsUpperBound,borrow?0:4260);
+    assert.equal(budgetOverview(week,partial,dates[2]).weekRemainingSeconds,null);
+    const full=budgetOverview(week,{days},dates[2]);
+    assert.equal(full.days[date].borrowedSeconds,borrow);
+    assert.equal(full.days[date].dailyRemainingSeconds,borrow?0:7200);
+    assert.equal(full.days[dates[2]].dailyRemainingSeconds,7200);
+    assert.equal(full.weekRemainingSeconds,borrow?0:4260);
+    assert.equal(full.todayAvailableSeconds,borrow?0:4260);
+  }
+}
+
 console.log('usage-plan budget proof PASS · 现场数字、修正、周逐日、源去重、容差、缺证、旧指纹');
