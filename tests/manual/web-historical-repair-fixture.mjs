@@ -71,8 +71,15 @@ export async function createWebHistoricalRepairFixture(options={}) {
   const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
     import worker from './workers/src/index.ts';
     import {repairHistoricalDeviceAccountV2} from './workers/src/services/historicalDeviceAccountRepair.ts';
-    Date.now=()=>${now};
+    ${options.pairedWindows ? "import { generateToken } from './workers/src/db/middleware';" : 'Date.now=()=>'+now+';'}
     export default {async fetch(request,env,ctx) {
+      ${options.pairedWindows ? `if(new URL(request.url).pathname.startsWith('/profiles/')){
+        const iat=Math.floor(Date.now()/1000);
+        const signed=await generateToken({account_id:'repair-fixture-account',email:'sim@example.invalid',iat,exp:iat+60},env.JWT_SECRET);
+        const parent=new Request(request);
+        parent.headers.set('Authorization','Bearer '+signed);
+        return worker.fetch(parent,env,ctx);
+      }` : ''}
       if(new URL(request.url).pathname!=='/__fixture/repair') return worker.fetch(request,env,ctx);
       try{return Response.json(await repairHistoricalDeviceAccountV2(env,await request.json()));}
       catch(error){return Response.json({code:error.message},{status:409});}
@@ -80,7 +87,9 @@ export async function createWebHistoricalRepairFixture(options={}) {
   `},bundle:true,format:'esm',target:'es2022',platform:'browser',keepNames:true,external:['cloudflare:*','node:*'],
     conditions:['workerd','worker','browser'],write:false,nodePaths:[rootDeps,deps]});
   const mf=new Miniflare({...convertV4MiniflareOptions({workers:[{name:'web-historical-repair',modules:true,
-    compatibilityDate:'2026-08-31',script:result.outputFiles[0].text,d1Databases:{DB:'web-historical-repair'}}]}),cf:false});
+    ...(options.pairedWindows ? { bindings:{JWT_SECRET:crypto.randomUUID(),DEVICE_TOKEN_SECRET:crypto.randomUUID()} } : {}),
+    compatibilityDate:'2026-08-31',script:result.outputFiles[0].text,d1Databases:{DB:'web-historical-repair'}}]}),cf:false,
+    ...(options.pairedWindows ? {resourcePersistencePath:process.env.WINDOWS_RECOVERY_FIXTURE_PERSISTENCE} : {})});
   try {
     trace('runtime');
     const db=await mf.getD1Database('DB','web-historical-repair');
@@ -89,7 +98,7 @@ export async function createWebHistoricalRepairFixture(options={}) {
     await db.batch([
       db.prepare('CREATE TABLE profiles(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,config TEXT NOT NULL,version INTEGER NOT NULL)'),
       db.prepare(`CREATE TABLE devices(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL,device_token TEXT NOT NULL UNIQUE,
-        status TEXT NOT NULL,monitoring_enabled INTEGER NOT NULL,created_at INTEGER NOT NULL,last_seen INTEGER,
+        status TEXT NOT NULL DEFAULT 'bound',monitoring_enabled INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,last_seen INTEGER,
         last_recovered_at INTEGER,unbound_at INTEGER)`),
       db.prepare('INSERT INTO profiles VALUES(?,?,?,1)').bind(profileId,accountId,'{}'),
       db.prepare("INSERT INTO devices VALUES(?,?,?,'bound',1,?,NULL,NULL,NULL)").bind(deviceId,profileId,token,priorCutoff-day),
@@ -99,16 +108,23 @@ export async function createWebHistoricalRepairFixture(options={}) {
       '025_account_reconciliation_v2','026_profile_account_snapshots_v2','027_device_account_capabilities_v2',
       '029_usage_accounting_corrections_v1','034_effective_web_usage','037_guardian_historical_device_account_repair'])
       {trace(m);await migrate(db,m);}
-    const targetColumns=await readFile(resolve(root,'workers/migrations/013_managed_target_stats_v1.sql'),'utf8');
-    await db.batch([...targetColumns.matchAll(/ALTER TABLE usage_segments_v1 ADD COLUMN [^;]+/g)].map(match=>db.prepare(match[0])).concat([
-      db.prepare('ALTER TABLE usage_segments_v1 ADD COLUMN description_json TEXT'),
-      db.prepare('ALTER TABLE usage_segments_v1 ADD COLUMN tab_id TEXT'),
-      db.prepare('ALTER TABLE usage_segments_v1 ADD COLUMN window_id INTEGER'),
-    ]));
-
+    if(options.pairedWindows) {
+      for(const name of ['005_stats_v1','006_audit_logs','008_media_segments_v1','011_hourly_stats_v1',
+          '012_cloud_terminal_stats_consistency','013_managed_target_stats_v1','030_profile_notification_channels_v1']) await migrate(db,name);
+      const sql=await readFile(resolve(root,'workers/migrations/018_device_identity_recovery.sql'),'utf8');
+      const identity=sql.replace(/^\s*--.*$/gm,'').split(';').filter(x=>x.trim()&&!x.includes('ADD COLUMN last_recovered_at'));
+      await db.batch(['ALTER TABLE profiles ADD COLUMN name TEXT','ALTER TABLE devices ADD COLUMN device_name TEXT',...identity].map(x=>db.prepare(x)));
+    } else {
+      const targetColumns=await readFile(resolve(root,'workers/migrations/013_managed_target_stats_v1.sql'),'utf8');
+      await db.batch([...targetColumns.matchAll(/ALTER TABLE usage_segments_v1 ADD COLUMN [^;]+/g)].map(match=>db.prepare(match[0])).concat([
+        db.prepare('ALTER TABLE usage_segments_v1 ADD COLUMN description_json TEXT'),
+        db.prepare('ALTER TABLE usage_segments_v1 ADD COLUMN tab_id TEXT'),
+        db.prepare('ALTER TABLE usage_segments_v1 ADD COLUMN window_id INTEGER'),
+      ]));
+    }
     async function dispatchDevice({path,method='GET',body,credential=token,headers={}}){
       const response=await worker.fetch('http://127.0.0.1'+path,{method,
-        headers:{'X-TimeOnChrome-Version':'1.7.70','Authorization':'Bearer '+credential,
+        headers:{'X-TimeOnChrome-Version':'1.7.70',...(credential===null?{}:{'Authorization':'Bearer '+credential}),
           ...(body===undefined?{}:{'Content-Type':'application/json'}),...headers},
         ...(body===undefined?{}:{body:JSON.stringify(body)})});
       return {status:response.status,data:await response.json()};
