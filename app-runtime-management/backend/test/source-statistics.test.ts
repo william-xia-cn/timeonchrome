@@ -468,7 +468,8 @@ it('actual RPC handler drops a sidecar read across publication replacement but a
   const database=new Proxy(env.RUNTIME_DB,{get(target,property){
     if(property==='prepare')return(sql:string)=>{
       const statement=target.prepare(sql);
-      const publication=sql.includes('snapshot.manifest_json,snapshot.manifest_hash FROM runtime_application_account_publications_v1 p');
+      const publication=sql.includes('FROM runtime_application_account_publications_v1 p')&&
+        sql.includes('JOIN runtime_application_account_manifests_v1 snapshot ON snapshot.id=p.manifest_id');
       if(!publication&&!sql.includes('ORDER BY a.machine_id,a.local_user_id LIMIT 201'))return statement;
       return new Proxy(statement,{get(prepared,key){
         if(key==='bind')return(...values:unknown[])=>{

@@ -8,7 +8,8 @@ import {readSettledApplicationWeek,type SafetyWeek} from './effectiveGate';
 import {weekStartBlocks,weekStartQuery,type PolicyVersion} from './effectiveApplicationHistory';
 import {retirementTable,retirementRecord,type ApplicationLedgerRetirement,readApplicationLedgerRetirement, isV3OnlyApplicationManifest } from './applicationLedgerRetirement';
 import {nativeApplicationManagementTargetKey,type NativeApplicationManagementTarget} from '@timeonchrome/app-runtime-contracts/native-application-identification';
-type Publication={date:string;manifest_id:string;revision:number;machine_id:string;local_user_id:string;
+import {adjustedHelperUsage,type HelperAdjustment} from './windowsHelperAdjustment';
+type Publication=HelperAdjustment&{date:string;manifest_id:string;revision:number;machine_id:string;local_user_id:string;
   assignment_version:number;manifest_json:string;manifest_hash:string};
 type Filters={display?:boolean;machineId?:string;localUserId?:string;platform?:string;fixedIdentityOnly?:boolean;emptyAsZero?:boolean;
   effective?:{result?:Projection;post?:ApplicationEvidence;accepted?:boolean};
@@ -103,9 +104,14 @@ async function groupReady(db:D1Database,account:string,child:string,date:string,
 
 function publicationQuery(db:D1Database,account:string,child:string,date:string,to:string,filters:Filters){
   return db.prepare(`SELECT p.date,p.manifest_id,p.revision,p.machine_id,p.local_user_id,p.assignment_version,
-      snapshot.manifest_json,snapshot.manifest_hash FROM runtime_application_account_publications_v1 p
+      snapshot.manifest_json,snapshot.manifest_hash,
+      adj.native_id AS helper_id,adj.expected_seconds AS helper_seconds,adj.keep_hour
+    FROM runtime_application_account_publications_v1 p
     JOIN runtime_application_account_manifests_v1 snapshot ON snapshot.id=p.manifest_id
     JOIN runtime_machines_v2 machine ON machine.id=p.machine_id
+    LEFT JOIN runtime_helper_adjustments_v1 adj ON machine.platform='windows' AND adj.manifest_id=p.manifest_id
+      AND adj.manifest_hash=snapshot.manifest_hash AND NOT EXISTS
+        (SELECT 1 FROM runtime_helper_retractions_v1 r WHERE r.manifest_id=adj.manifest_id)
     WHERE p.account_id=?1 AND p.child_id=?2 AND p.date BETWEEN ?3 AND ?10 AND machine.account_id=?1
       AND snapshot.account_id=?1 AND snapshot.child_id=?2 AND snapshot.date=p.date
       AND snapshot.machine_id=p.machine_id AND snapshot.local_user_id=p.local_user_id
@@ -361,11 +367,15 @@ export async function readNativeApplicationStatisticsSeconds(db:D1Database,accou
       complete=false;reasonCodes.add('EFFECTIVE_USAGE_INCOMPLETE');
       for(const code of projection.day.reasonCodes)reasonCodes.add(code);
     }
-    // 有效投影已经按组去重。原分类只在配额读取时逐来源归并，保留统计原值。
-    const original=manifest.applicationUsage;
+    // 在已验证摘要的原统计之外生成有效读数。缓存只保存原版，避免配额明细复读时二次扣减。
+    const adjustment=head.helper_id!=null ? adjustedHelperUsage(rows,manifest.applicationUsage,head,
+      fixedIdentity&&manifest.complete&&manifest.childId===child&&manifest.settledThroughMs!==null&&
+      !projectionError&&!projection) : null;
+    if(adjustment)hasEffective=true;
+    const original=adjustment?.usage??manifest.applicationUsage;
     applicationUsage.push(projection?.usage??(filters.quotaRead&&fixedIdentity&&original
-      ?originalQuotaUsage(original,rows,manifest.complete&&manifest.settledThroughMs!==null):original));
-    const sourceRows:ProjectedRow[]=projection?.rows??rows;
+      ?originalQuotaUsage(original,adjustment?.rows??rows,manifest.complete&&manifest.settledThroughMs!==null):original));
+    const sourceRows:ProjectedRow[]=adjustment?.rows??projection?.rows??rows;
     for(const row of sourceRows){
       const target=fixedIdentity&&row.kind==='subject'?{machineId:head.machine_id,nativeId:row.subjectKey!}:undefined;
       const subjectKey=target?nativeApplicationManagementTargetKey(target):row.subjectKey;

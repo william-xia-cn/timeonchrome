@@ -26,7 +26,7 @@ import {
   buildHourlyStatsUploadPayload,
   buildTargetStatsUploadPayload,
   buildHourlyTargetStatsUploadPayload,
-  buildUsageDateSyncSnapshot, rebuildFrozenUsageDatePayloads, isV2EvidenceWithinRetention,
+  buildUsageDateSyncSnapshot, rebuildFrozenUsageDatePayloads, isV2EvidenceWithinRetention, splitSegmentByLocalHour,
   getAllUsageSegments,
   getDailyUsageStats,
   getHourlyUsageStats,
@@ -3264,7 +3264,7 @@ function prepareDeviceAccountWithRepairGuard(pkg, uploadScope) {
 async function proveDeviceAccountEmptyDayConflict(prepared, scope) {
   const { account, manifest } = prepared;
   if (manifest.revision !== 1 || manifest.complete !== true || manifest.lossCount !== 0 ||
-      manifest.rowCount <= 0 || manifest.rawFactCount <= 0) return null;
+      manifest.rowCount < 0 || manifest.rawFactCount <= 0) return null;
   const { date } = manifest;
   const integrity = await getRemoteUsageDateIntegrity(date);
   if (integrity?.complete !== true || integrity.date !== date ||
@@ -3301,14 +3301,22 @@ async function proveDeviceAccountEmptyDayConflict(prepared, scope) {
       hourlyTargetStats: account.rows.filter(row => row.kind === 'hourly_target').length,
     };
     const seconds = sumSegmentSeconds(snapshot.segments);
-    if (seconds <= 0 || seconds !== account.totals.daily_domain || !Object.entries(rowCounts).every(([key, count]) =>
-      count > 0 && integrity[key]?.count === count && integrity[key]?.seconds === seconds)) return null;
+    const zero = manifest.rowCount === 0;
+    if (zero && (manifest.statsHash !== emptyHash || prepared.chunks.length ||
+        Object.values(account.totals).some(total => total !== 0) ||
+        snapshot.segments.some(s => s.suspect || s.durationSeconds !== 0 || !Number.isSafeInteger(s.startMs) ||
+          !Number.isSafeInteger(s.endMs) || s.endMs > manifest.generatedAt || s.startMs > s.endMs ||
+          s.endMs - s.startMs >= 1000 || s.startMs < Date.parse(date + 'T00:00:00+08:00') ||
+          s.endMs > Date.parse(date + 'T00:00:00+08:00') + 86400000))) return null;
+    if ((zero ? seconds !== 0 : seconds <= 0) || seconds !== account.totals.daily_domain ||
+        !Object.entries(rowCounts).every(([key, count]) =>
+          (zero || count > 0) && integrity[key]?.count === count && integrity[key]?.seconds === seconds)) return null;
     const repaired = await buildVerifiedDeviceAccountRepair(snapshot);
     return repaired ? buildDeviceAccountSnapshot(repaired) : buildDeviceAccountSnapshot(snapshot, rebuildFrozenUsageDatePayloads);
   });
 }
 
-async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false, scope } = {}) {
+async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false, scope, conflicts } = {}) {
   const result = { date: pkg?.date || null, uploaded: 0, skipped: !enabled, failed: 0, error: null };
   if (!enabled || !pkg?.date) return result;
   let prepared = null;
@@ -3328,6 +3336,9 @@ async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false, scope } =
     if (prepared.skipped) {
       result.skipped = true;
       return result;
+    }
+    if (conflicts?.has(prepared.manifest.manifestHash)) {
+      return { ...result, skipped: true, reason: 'revision_conflict_already_checked' };
     }
     result.skipped = false;
     let manifestResponse;
@@ -3392,6 +3403,9 @@ async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false, scope } =
   } catch (error) {
     const errorCode = normalizeUploadErrorCode(error);
     if (prepared?.manifest) {
+      if (error.status === 409 && error.code === 'DEVICE_ACCOUNT_REVISION_CONFLICT') {
+        conflicts?.add(prepared.manifest.manifestHash);
+      }
       await markDeviceAccountV2Failed(
         pkg.date, prepared.manifest.revision, prepared.manifest.manifestHash, errorCode
       ).catch(() => {});
@@ -3427,12 +3441,24 @@ async function buildUsageDateUploadPackage(date) {
     sumTargetPayloadSeconds(snapshot.hourlyTargetPayloads[index]?.targets) <= 0
   );
   if (hoursNeedingRepair.length > 0) {
-    for (const hourKey of hoursNeedingRepair) {
-      await rebuildHourlyUsageStats(hourKey, { forceWriteEmpty: true });
+    // 已完整核实的纯零秒小时没有统计行，重复重建会把已确认的日期重新标脏。
+    const zeroOnly = new Set();
+    if (snapshot.rawIndexComplete && !snapshot.evidenceLoss && snapshot.compactedFactCount === 0) {
+      const positive = new Set();
+      for (const segment of snapshot.segments) {
+        for (const slice of splitSegmentByLocalHour(segment)) {
+          (slice.durationSeconds === 0 ? zeroOnly : positive).add(slice.hourKey);
+        }
+      }
+      for (const key of positive) zeroOnly.delete(key);
     }
-    snapshot = await buildUsageDateSyncSnapshot(date);
+    const missing = hoursNeedingRepair.filter(key => !zeroOnly.has(key));
+    for (const hourKey of missing) await rebuildHourlyUsageStats(hourKey, { forceWriteEmpty: true });
+    if (missing.length) snapshot = await buildUsageDateSyncSnapshot(date);
   }
   const deviceAccountSnapshot = snapshot.evidenceLoss ? null : await buildVerifiedDeviceAccountRepair(snapshot);
+  // 同一份已核实的计数用于 V1 传输和 V2 清单，不写回原段或旧缓存。
+  if (deviceAccountSnapshot?.zeroCountsRepaired) snapshot = deviceAccountSnapshot;
 
   const {
     segments, segmentIds, pendingSegmentIds, segmentPayloads,
@@ -3491,8 +3517,10 @@ export async function buildVerifiedDeviceAccountRepair(snapshot) {
   const validation = validateDeviceAccountRows(rows, snapshot.date, { requireConservation: false });
   if (!validation.ok || !rows.length) return null;
   const rawSeconds = sumSegmentSeconds(snapshot.segments);
-  if (!Object.values(validation.totals).some(seconds => seconds < rawSeconds) ||
-      Object.values(validation.totals).some(seconds => seconds > rawSeconds)) return null;
+  const sameSeconds = Object.values(validation.totals).every(seconds => seconds === rawSeconds);
+  if (snapshot.evidenceLoss || Object.values(validation.totals).some(seconds => seconds > rawSeconds)) return null;
+  if (sameSeconds && !snapshot.segments.some(s => s.durationSeconds === 0 ||
+      Math.floor(s.startMs / 3600000) !== Math.floor((s.endMs - 1) / 3600000))) return null;
 
   const rebuilt = await rebuildFrozenUsageDatePayloads(snapshot);
   if (!rebuilt) return null;
@@ -3511,6 +3539,24 @@ export async function buildVerifiedDeviceAccountRepair(snapshot) {
   const key = row => JSON.stringify([row.kind, row.periodKey, row.domain ?? row.targetKey,
     row.channel, row.mode, row.quotaBucket ?? null]);
   const completeRows = new Map(rebuiltRows.map(row => [key(row), row]));
+  if (sameSeconds) {
+    if (rows.length !== rebuiltRows.length || !rows.some(row =>
+        completeRows.get(key(row))?.segmentsCount !== row.segmentsCount)) return null;
+    const legacy = await rebuildFrozenUsageDatePayloads(snapshot, { legacyZeroCounts: true });
+    if (!legacy) return null;
+    const prior = new Map(buildDeviceAccountRows({ ...snapshot, ...legacy }).map(row => [key(row), row]));
+    const stable = ({ segmentsCount, firstSeenAt, lastSeenAt, ...rest }) => JSON.stringify(rest);
+    const scope = snapshot.repairBindingScope;
+    if (scope && snapshot.segments.some(s => s.profileId !== scope.profileId || s.deviceId !== scope.deviceId)) return null;
+    // 混合版本中部分小时可能已重建。逐格仅接受能精确重现的旧行或新行。
+    for (const row of rows) {
+      const next = completeRows.get(key(row));
+      if (!next || stable(row) !== stable(next)) return null;
+      const exact = JSON.stringify(row);
+      if (exact !== JSON.stringify(next) && exact !== JSON.stringify(prior.get(key(row)))) return null;
+    }
+    return { ...repaired, zeroCountsRepaired: true };
+  }
   for (const row of rows) {
     const complete = completeRows.get(key(row));
     if (!complete || complete.durationSeconds < row.durationSeconds ||
@@ -3583,6 +3629,12 @@ function isCloudIntegrityCompleteForPackage(integrity, pkg) {
     pkg.summary.hourlyStats.seconds > 0 ||
     pkg.summary.hourlyTargetStats.seconds > 0;
   if (localHasData && integrity.complete === false) return false;
+  if (!localHasData && pkg.summary.usageSegments.count > 0) {
+    return integrity.complete === true && integrity.usageSegments?.count === pkg.summary.usageSegments.count &&
+      integrity.usageSegments.seconds === 0 &&
+      ['dailyStats', 'targetStats', 'hourlyStats', 'hourlyTargetStats'].every(key =>
+        integrity[key]?.count === 0 && integrity[key]?.seconds === 0);
+  }
   const segmentSeconds = pkg.summary.usageSegments.seconds;
   const segmentCount = pkg.summary.usageSegments.count;
   const expectedDailySeconds = pkg.summary.dailyStats.seconds > 0 ? pkg.summary.dailyStats.seconds : segmentSeconds;
@@ -3948,7 +4000,7 @@ async function markUsageDateMaterializationError(pkg, part, message) {
   });
 }
 
-async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRepair = false } = {}) {
+async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRepair = false, conflicts } = {}) {
   const result = makeUsageDateSyncResult({ dryRun: !enabled });
   const partErrors = new Map((pkg.errors || []).map((item) => [item.part, item.message]));
   const segmentIds = fullSegmentRepair ? pkg.segmentIds : (pkg.pendingSegmentIds || pkg.segmentIds);
@@ -3977,8 +4029,10 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
     for (const part of ['segments', 'stats', 'hourlyStats', 'targetStats', 'hourlyTargetStats']) {
       result[part].skipped = true;
     }
-    if (!fullSegmentRepair && isEmptyUsageDatePackage(pkg)) {
-      result.deviceAccountV2 = await uploadDeviceAccountV2Shadow(pkg, { enabled });
+    const acknowledgedZero = pkg.segmentPayloads?.length > 0 && pkg.pendingSegmentIds?.length === 0 &&
+      pkg.segmentPayloads.every(segment => segment.durationSeconds === 0);
+    if (!fullSegmentRepair && (isEmptyUsageDatePackage(pkg) || acknowledgedZero)) {
+      result.deviceAccountV2 = await uploadDeviceAccountV2Shadow(pkg, { enabled, conflicts });
     }
     return result;
   }
@@ -4180,11 +4234,11 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
     }
   }
 
-  result.deviceAccountV2 = await uploadDeviceAccountV2Shadow(pkg, { enabled });
+  result.deviceAccountV2 = await uploadDeviceAccountV2Shadow(pkg, { enabled, conflicts });
   return result;
 }
 
-async function retryPendingDeviceAccountsV2Shadow({ enabled = false } = {}) {
+async function retryPendingDeviceAccountsV2Shadow({ enabled = false, conflicts } = {}) {
   if (!enabled || !syncState.deviceToken || syncState.monitoringEnabled === 0) {
     return { attempted: 0, uploaded: 0, failed: 0, skipped: true, results: [] };
   }
@@ -4195,7 +4249,7 @@ async function retryPendingDeviceAccountsV2Shadow({ enabled = false } = {}) {
     try {
       const pkg = await buildUsageDateUploadPackage(date);
       if (date !== getDateKey() && isEmptyUsageDatePackage(pkg)) continue;
-      const attempt = await uploadDeviceAccountV2Shadow(pkg, { enabled: true });
+      const attempt = await uploadDeviceAccountV2Shadow(pkg, { enabled: true, conflicts });
       result.results.push(attempt);
       result.uploaded += attempt.uploaded;
       result.failed += attempt.failed;
@@ -4209,7 +4263,7 @@ async function retryPendingDeviceAccountsV2Shadow({ enabled = false } = {}) {
   return result;
 }
 
-async function uploadCurrentWeekDeviceAccountsV2({ enabled = false } = {}) {
+async function uploadCurrentWeekDeviceAccountsV2({ enabled = false, conflicts } = {}) {
   if (!enabled || !syncState.deviceToken || syncState.monitoringEnabled === 0) {
     return { attempted: 0, uploaded: 0, failed: 0, skipped: true, results: [] };
   }
@@ -4223,7 +4277,7 @@ async function uploadCurrentWeekDeviceAccountsV2({ enabled = false } = {}) {
   for (const date of dates) {
     try {
       const pkg = await buildUsageDateUploadPackage(date);
-      const attempt = await uploadDeviceAccountV2Shadow(pkg, { enabled: true });
+      const attempt = await uploadDeviceAccountV2Shadow(pkg, { enabled: true, conflicts });
       result.results.push(attempt);
       result.uploaded += attempt.uploaded;
       result.failed += attempt.failed;
@@ -4324,7 +4378,7 @@ async function syncProfileAccountV2ShadowSnapshot({ enabled = false } = {}) {
   }
 }
 
-async function uploadTodayUsageStatsSnapshotV1({ enabled = false } = {}) {
+async function uploadTodayUsageStatsSnapshotV1({ enabled = false, conflicts } = {}) {
   const effectiveEnabled = enabled !== undefined ? enabled : statsFoundationV1SyncEnabled;
   if (!syncState.deviceToken) {
     return { ...makeUsageDateSyncResult({ dryRun: true }), skipped: true, errors: ['No device token'] };
@@ -4335,7 +4389,7 @@ async function uploadTodayUsageStatsSnapshotV1({ enabled = false } = {}) {
 
   const date = getDateKey();
   const pkg = await buildUsageDateUploadPackage(date);
-  const result = await uploadUsageDatePackageParts(pkg, { enabled: effectiveEnabled });
+  const result = await uploadUsageDatePackageParts(pkg, { enabled: effectiveEnabled, conflicts });
   result.date = date;
 
   if (effectiveEnabled) {
@@ -4365,7 +4419,7 @@ function historyUploadErrorCode(error) {
   return normalizeUploadErrorCode(error);
 }
 
-async function uploadHistoricalUsageStatsByWatermarkV1({ enabled = false } = {}) {
+async function uploadHistoricalUsageStatsByWatermarkV1({ enabled = false, conflicts } = {}) {
   if (!syncState.deviceToken || syncState.monitoringEnabled === 0) {
     return { ...makeUsageDateSyncResult({ dryRun: true }), skipped: true,
       errors: syncState.deviceToken ? [] : ['No device token'] };
@@ -4377,7 +4431,7 @@ async function uploadHistoricalUsageStatsByWatermarkV1({ enabled = false } = {})
     USAGE_STATS_HISTORY_SYNCED_THROUGH_DATE: waterlineKey,
     USAGE_STATS_HISTORY_LAST_UPLOAD_AT: lastUploadKey,
     USAGE_STATS_HISTORY_LAST_ERROR: lastErrorKey } = CLOUD_CONFIG.KEYS;
-  const storage = await chrome.storage.local.get([scheduleKey, waterlineKey]);
+  const storage = await chrome.storage.local.get([scheduleKey, waterlineKey, 'device_account_v2_state']);
   const repairDates = await getHistoricalUsageRepairDates(today, { strict: true });
   const stored = storage[waterlineKey];
   const schedule = storage[scheduleKey] || {};
@@ -4391,13 +4445,23 @@ async function uploadHistoricalUsageStatsByWatermarkV1({ enabled = false } = {})
   for (const date of repairDates) confirmed.delete(date);
 
   // After a bounded round, resume after its last attempt and wrap to the oldest date.
-  // A confirmed date is only visited again if its own outbox becomes dirty.
+  // Revisit confirmed dates only for pending writes or a verified zero-count repair.
   const limit = CLOUD_CONFIG.MAX_HISTORY_USAGE_DATES_PER_SYNC;
   const start = addDaysToDateKey(waterline, 1);
   let cursor = isDateKeyString(schedule.cursor) && schedule.cursor <= yesterday ? schedule.cursor : null;
   const retryDates = new Set((Array.isArray(schedule.retryDates) ? schedule.retryDates : [])
     .filter(date => isDateKeyString(date) && date <= yesterday));
   const datesToProcess = new Set([...repairDates, ...retryDates]);
+  // 已过连续确认线的旧错账只复查本周或保留期内的明确 mismatch。
+  const recheck = new Set();
+  for (const [date, head] of Object.entries(storage.device_account_v2_state?.byDate || {})) {
+    if (head?.status !== 'published' || head.reconciliationStatus !== 'mismatch' ||
+        !isDateKeyString(date) || date > waterline || datesToProcess.has(date)) continue;
+    if (date >= getBeijingWeekPeriod(today).weekStart || isV2EvidenceWithinRetention(date)) {
+      recheck.add(date);
+      datesToProcess.add(date);
+    }
+  }
   const addUnconfirmed = (first, last) => {
     let count = 0;
     for (let date = first; date <= last && count < limit; date = addDaysToDateKey(date, 1)) {
@@ -4459,8 +4523,9 @@ async function uploadHistoricalUsageStatsByWatermarkV1({ enabled = false } = {})
     let stage = 'package';
     try {
       const pkg = await buildUsageDateUploadPackage(date);
+      if (recheck.has(date) && !pkg.deviceAccountSnapshot?.zeroCountsRepaired) continue;
       stage = 'upload';
-      const dateResult = await uploadUsageDatePackageParts(pkg, { enabled: true, fullSegmentRepair: true });
+      const dateResult = await uploadUsageDatePackageParts(pkg, { enabled: true, fullSegmentRepair: true, conflicts });
       mergeUsageDatePartResults(result, dateResult);
       if (dateResult.failed > 0 || dateResult.errors.length > 0) {
         const globalError = dateResult.globalError || [dateResult.segments.retryError, ...dateResult.errors]
@@ -4564,11 +4629,12 @@ async function syncUsageUploadsByDateWatermarkV1({ enabled = false } = {}) {
     return result;
   }
 
-  const today = await uploadTodayUsageStatsSnapshotV1({ enabled });
+  const conflicts = new Set();
+  const today = await uploadTodayUsageStatsSnapshotV1({ enabled, conflicts });
   const todayRetryable = (today.errors || []).some(isRetryableUsageErrorCode);
   const history = todayRetryable || isRetryableUsageErrorCode(today.segments.retryError)
     ? { ...makeUsageDateSyncResult({ dryRun: !enabled }), skipped: true, reason: 'previous_batch_failed' }
-    : await uploadHistoricalUsageStatsByWatermarkV1({ enabled });
+    : await uploadHistoricalUsageStatsByWatermarkV1({ enabled, conflicts });
   const result = makeUsageDateSyncResult({ dryRun: today.dryRun && history.dryRun });
   mergeUsageDatePartResults(result, today);
   mergeUsageDatePartResults(result, history);
@@ -4605,8 +4671,8 @@ async function syncUsageUploadsByDateWatermarkV1({ enabled = false } = {}) {
   await runV2Stage('deviceAccountV2DateUploads', async () => ({ attempted: dateAttempts.length,
     failed: dateAttempts.reduce((sum, row) => sum + (Number(row.failed) || 0), 0),
     skipped: dateAttempts.length === 0, results: dateAttempts }));
-  await runV2Stage('deviceAccountV2Pending', () => retryPendingDeviceAccountsV2Shadow({ enabled }));
-  await runV2Stage('deviceAccountV2CurrentWeek', () => uploadCurrentWeekDeviceAccountsV2({ enabled }));
+  await runV2Stage('deviceAccountV2Pending', () => retryPendingDeviceAccountsV2Shadow({ enabled, conflicts }));
+  await runV2Stage('deviceAccountV2CurrentWeek', () => uploadCurrentWeekDeviceAccountsV2({ enabled, conflicts }));
   await runV2Stage('deviceAccountV2Reconciliation', () => retryPendingDeviceAccountReconciliationsV2Shadow({ enabled }));
 
   if (enabled) {
