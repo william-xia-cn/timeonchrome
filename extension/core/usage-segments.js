@@ -710,7 +710,8 @@ export async function incrementHourlyUsageStats(segment) {
   await markHourlyTargetStatsSyncDirty([...dirtyHourKeys]);
 }
 
-function applySegmentToDailyStats(day, segment) {
+// 零秒保留在原段及其摘要中。旧口径只用于证明历史计数差异。
+function applySegmentToDailyStats(day, segment, legacyZeroCounts = false) {
   if (!day || !segment || !segment.domain) return;
 
   if (!day.domains) day.domains = {};
@@ -720,6 +721,8 @@ function applySegmentToDailyStats(day, segment) {
     day.domains[domainKey] = makeEmptyDomainStats();
   }
 
+  // 本地仍保留零秒域名外壳，既有诊断可继续区分未访问和零秒访问。
+  if (!legacyZeroCounts && segment.durationSeconds === 0) return;
   const ds = day.domains[domainKey];
   const seconds = segment.durationSeconds;
   const modeKey = segment.mode || 'unknown';
@@ -756,7 +759,7 @@ function applySegmentToDailyStats(day, segment) {
   day.lastSegmentId = segment.id;
 }
 
-function applySegmentToHourlyStats(hourStats, slice) {
+function applySegmentToHourlyStats(hourStats, slice, legacyZeroCounts = false) {
   if (!hourStats || !slice || !slice.domain) return;
 
   if (!hourStats.domains) hourStats.domains = {};
@@ -766,6 +769,7 @@ function applySegmentToHourlyStats(hourStats, slice) {
     hourStats.domains[domainKey] = makeEmptyDomainStats();
   }
 
+  if (!legacyZeroCounts && slice.durationSeconds === 0) return;
   const ds = hourStats.domains[domainKey];
   const seconds = Number(slice.durationSeconds || 0);
   const modeKey = slice.mode || 'unknown';
@@ -2220,7 +2224,7 @@ export async function buildUsageDateSyncSnapshot(date, { checkEmptyDay = false }
   };
 }
 
-export async function rebuildFrozenUsageDatePayloads(snapshot) {
+export async function rebuildFrozenUsageDatePayloads(snapshot, { legacyZeroCounts = false } = {}) {
   const { date, segments, segmentIds, segmentPayloads, compactedFactCount } = snapshot;
   if (!snapshot.rawIndexComplete || compactedFactCount !== 0 || !segments.length ||
       segments.length < snapshot.priorRawFactCount ||
@@ -2232,12 +2236,12 @@ export async function rebuildFrozenUsageDatePayloads(snapshot) {
   for (const segment of segments) {
     if (segment.date !== date || !payloadIds.delete(segment.id) || !segment.domain ||
         segment.suspect || !Number.isSafeInteger(segment.durationSeconds) || segment.durationSeconds < 0) return null;
-    applySegmentToDailyStats(daily, segment);
+    applySegmentToDailyStats(daily, segment, legacyZeroCounts);
     let allocated = 0;
     for (const slice of splitSegmentByLocalHour(segment)) {
       if (slice.date !== date || !slice.hourKey) return null;
       hourly[slice.hourKey] ||= makeHourlyStatsShell(slice);
-      applySegmentToHourlyStats(hourly[slice.hourKey], slice);
+      applySegmentToHourlyStats(hourly[slice.hourKey], slice, legacyZeroCounts);
       allocated += slice.durationSeconds;
     }
     if (allocated !== segment.durationSeconds) return null;

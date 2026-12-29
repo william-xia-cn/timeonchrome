@@ -368,7 +368,10 @@ export async function prepareDeviceAccountV2Upload(snapshot, rebuildFrozenPayloa
 export async function reserveDeviceAccountV2EmptyDayReplacement(prepared, scope, readCurrentAccount) {
   const { account, manifest, chunks } = prepared;
   if (!scope?.deviceToken || manifest.revision !== 1 || !account.complete || account.lossCount !== 0 ||
-      account.rowCount <= 0 || account.rawFactCount <= 0) return null;
+      account.rowCount < 0 || account.rawFactCount <= 0) return null;
+  if (account.rowCount === 0 && (account.rows.length || chunks.length ||
+      account.statsHash !== await hashDeviceAccountValue([]) ||
+      Object.values(account.totals).some(total => total !== 0))) return null;
   const nextManifest = await buildManifest(account, 2, manifest.generatedAt);
   return runStorageMutation(async (storage) => {
     const data = await storage.get([DEVICE_ACCOUNT_V2_STATE_KEY, 'device_account_v2_evidence_loss_v1',

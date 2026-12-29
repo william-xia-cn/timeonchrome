@@ -71,6 +71,9 @@ export async function createWebHistoricalRepairFixture(options={}) {
   const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
     import worker from './workers/src/index.ts';
     import {repairHistoricalDeviceAccountV2} from './workers/src/services/historicalDeviceAccountRepair.ts';
+    import {readManifestAccountV2} from './workers/src/services/profileAccountsV2.ts';
+    import {readRawSegments} from './workers/src/services/accountReconciliationV2.ts';
+    import {adaptPublishedWebPlanFacts} from './workers/src/services/usagePlanEvidenceAdapters.ts';
     ${options.pairedWindows ? "import { generateToken } from './workers/src/db/middleware';" : 'Date.now=()=>'+now+';'}
     export default {async fetch(request,env,ctx) {
       ${options.pairedWindows ? `if(new URL(request.url).pathname.startsWith('/profiles/')){
@@ -80,6 +83,16 @@ export async function createWebHistoricalRepairFixture(options={}) {
         parent.headers.set('Authorization','Bearer '+signed);
         return worker.fetch(parent,env,ctx);
       }` : ''}
+      if(new URL(request.url).pathname==='/__fixture/plan-web'){
+        const {manifestId}=await request.json();
+        const account=await readManifestAccountV2(env,manifestId,true);
+        const {profileId,deviceId,date,generatedAt,rawFactCount,revision,rawFactHash,statsHash}=account;
+        const raw=await readRawSegments(env,profileId,deviceId,date,generatedAt,rawFactCount+2);
+        const effectiveRevision='isolated';
+        const projected=await adaptPublishedWebPlanFacts({accountId:'repair-fixture-account',profileId,date,effectiveRevision,now:Date.now()},
+          {account,head:{manifestId,revision,rawFactHash,statsHash},raw,corrections:[],effectiveRevision,coverageVerified:true});
+        return Response.json(projected?.rows.map(({seconds,quotaBucket})=>({seconds,quotaBucket}))??null);
+      }
       if(new URL(request.url).pathname!=='/__fixture/repair') return worker.fetch(request,env,ctx);
       try{return Response.json(await repairHistoricalDeviceAccountV2(env,await request.json()));}
       catch(error){return Response.json({code:error.message},{status:409});}

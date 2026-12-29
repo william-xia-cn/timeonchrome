@@ -9,7 +9,7 @@ const source = await readFile(new URL('../../extension/infra/cloud-sync.js', imp
 const names = ['isEmptyUsageDatePackage', 'readEmptyUsageDay', 'prepareEmptyUsageDay',
   'prepareDeviceAccountWithRepairGuard', 'proveDeviceAccountEmptyDayConflict', 'buildVerifiedDeviceAccountRepair',
   'uploadDeviceAccountV2ForBinding', 'uploadUsageDatePackageParts', 'makeUsageDateSyncResult',
-  'makeUploadPartResult', 'sumSegmentSeconds'];
+  'makeUploadPartResult', 'sumSegmentSeconds', 'metricComplete', 'isCloudIntegrityCompleteForPackage'];
 const functions = names.map(name => source.match(new RegExp(
   '^(?:export )?((?:async )?function ' + name + '\\([\\s\\S]*?^})', 'm'))[1]).join('\n');
 const date = '2026-12-24';
@@ -82,7 +82,7 @@ function fixture(options = {}) {
     ${functions}
     const uploadDeviceAccountV2Shadow = (pkg, options) =>
       uploadDeviceAccountV2ForBinding(pkg, { ...options, scope: testScope });
-    return { uploadDeviceAccountV2Shadow, uploadUsageDatePackageParts };
+    return { uploadDeviceAccountV2Shadow, uploadUsageDatePackageParts, isCloudIntegrityCompleteForPackage };
   `);
   const api = load(...Object.values(injected), scope);
   return { state, requests, ...api };
@@ -154,6 +154,55 @@ async function conflictFixture(overrides = {}) {
   if (!overrides.rawUnconfirmed) assert.equal(await markUsageSegmentsUploadedByContentHash(captured.segmentPayloads), 2);
   const pkg = { ...captured, summary: options.remoteIntegrity };
   return { ...harness, options, pkg, manifestRequests: () => harness.requests.filter(r => r.path === '/device/accounts/v2/manifests') };
+}
+
+async function zeroConflict(overrides = {}) {
+  const empty = await account.hashDeviceAccountValue([]);
+  const options = {
+    conflict: true,
+    remoteIntegrity: { ...emptyPackage().summary, complete: true, usageSegments: { count: 1, seconds: 0 } },
+    remote: { revision: 1, manifestId: 'empty', manifestHash: 'a'.repeat(64), status: 'committed',
+      publishedRevision: 1, publishedManifestId: 'empty', publishStatus: 'published', complete: true,
+      lossCount: 0, rawFactCount: 0, rowCount: 0, rawFactHash: empty, statsHash: empty },
+    ...overrides,
+  };
+  const h = fixture(options);
+  assert.equal(await settleUsageDuration({ ...scope, domain: first.domain, timezone: first.timezone, channel: 'active',
+    mode: 'study', quotaBucketAtTime: 'study', startMs, endMs: startMs + 319 }), 1);
+  const raw = await buildUsageDateSyncSnapshot(date);
+  assert.equal(raw.segments[0].durationSeconds, 0);
+  options.remote.currentRawFactCount = 1;
+  options.remote.currentRawFactHash = (await account.buildDeviceAccountSnapshot(raw)).rawFactHash;
+  if (!overrides.pending) assert.equal(await markUsageSegmentsUploadedByContentHash(raw.segmentPayloads), 1);
+  return { ...h, options, pkg: { ...await buildUsageDateSyncSnapshot(date), summary: options.remoteIntegrity } };
+}
+const zeroCase = await zeroConflict({ failCommit: true });
+const rawBefore = structuredClone(zeroCase.state.usage_segments_v1);
+const confirmedZero = zeroCase.options.remoteIntegrity;
+assert.equal(zeroCase.isCloudIntegrityCompleteForPackage(confirmedZero,zeroCase.pkg),true);
+for(const missing of [{ complete:false }, { usageSegments:{count:0,seconds:0} },
+  { dailyStats:undefined }, { hourlyTargetStats:{count:1,seconds:0} }]) {
+  assert.equal(zeroCase.isCloudIntegrityCompleteForPackage({...confirmedZero,...missing},zeroCase.pkg),false);
+}
+const lost = await zeroCase.uploadUsageDatePackageParts(zeroCase.pkg, { enabled: true });
+assert.equal(lost.deviceAccountV2.error, 'commit_ack_lost');
+const recovered = await zeroCase.uploadDeviceAccountV2Shadow(zeroCase.pkg, { enabled: true });
+assert.deepEqual([recovered.revision, recovered.published], [2, true]);
+assert.deepEqual(zeroCase.requests.filter(r => r.path.endsWith('/manifests')).map(r =>
+  [r.body.revision, r.body.rawFactCount, r.body.rowCount]), [[1,1,0],[2,1,0],[2,1,0]]);
+assert.equal(zeroCase.requests.some(r => r.method === 'PUT'), false);
+assert.deepEqual(zeroCase.state.usage_segments_v1, rawBefore);
+for (const failure of ['pending', 'digest', 'rows', 'device', 'rawCount']) {
+  const z = await zeroConflict({ pending: failure === 'pending' });
+  if (failure === 'digest') z.options.remote.currentRawFactHash = 'b'.repeat(64);
+  if (failure === 'rows') z.options.remoteIntegrity.dailyStats.count = 1;
+  if (failure === 'device') z.options.remoteIntegrity.deviceId = 'foreign';
+  if (failure === 'rawCount') z.options.remoteIntegrity.usageSegments.count = 2;
+  const round = { enabled: true, conflicts: new Set() };
+  assert.equal((await z.uploadDeviceAccountV2Shadow(z.pkg, round)).error, 'manifest_conflict', failure);
+  assert.equal((await z.uploadDeviceAccountV2Shadow(z.pkg, round)).reason, 'revision_conflict_already_checked');
+  assert.equal(z.requests.filter(r => r.path.endsWith('/manifests')).length, 1);
+  assert.equal(z.state.device_account_v2_state.byDate[date].revision, 1);
 }
 
 const occupied = await conflictFixture({ failStatus: true });
