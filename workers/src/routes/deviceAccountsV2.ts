@@ -11,7 +11,8 @@ import {
   getDeviceAccountPublishedRevision,
   publishCommittedDeviceAccountV2,
 } from '../services/profileAccountsV2';
-import { reconcileDeviceAccountV2 } from '../services/accountReconciliationV2';
+import { readRawSegments, reconcileDeviceAccountV2 } from '../services/accountReconciliationV2';
+import { hashUsageSegmentContent } from '../../../extension/core/usage-segment-integrity.js';
 import { handleDeviceProfileAccountSnapshotV2 } from './profileAccountsV2';
 
 const HASH_RE = /^[a-f0-9]{64}$/;
@@ -370,26 +371,46 @@ async function handleStatus(request: Request, env: Env, device: any): Promise<Re
   }
   const row = revision === null
     ? await env.DB.prepare(
-        `SELECT id, revision, manifest_hash, stats_hash, raw_fact_hash, status, complete, loss_count, updated_at, committed_at
+        `SELECT id, revision, manifest_hash, stats_hash, raw_fact_hash, row_count, raw_fact_count, status, complete, loss_count, updated_at, committed_at
            FROM device_account_manifests_v2
           WHERE profile_id = ? AND device_id = ? AND date = ? ORDER BY revision DESC LIMIT 1`
       ).bind(device.profileId, device.deviceId, date).first<any>()
     : await env.DB.prepare(
-        `SELECT id, revision, manifest_hash, stats_hash, raw_fact_hash, status, complete, loss_count, updated_at, committed_at
+        `SELECT id, revision, manifest_hash, stats_hash, raw_fact_hash, row_count, raw_fact_count, status, complete, loss_count, updated_at, committed_at
            FROM device_account_manifests_v2
           WHERE profile_id = ? AND device_id = ? AND date = ? AND revision = ?`
       ).bind(device.profileId, device.deviceId, date, revision).first<any>();
   if (!row) return json({ success: true, date, found: false });
   const published = await getDeviceAccountPublishedRevision(env, device.profileId, device.deviceId, date!);
+  // 只为已发布空首版的精确冲突核对当前原段，不返回明细或改写任何确认。
+  let evidence: { currentRawFactCount: number; currentRawFactHash: string } | undefined;
+  if (revision === null && url.searchParams.get('includeRawFacts') === '1'
+      && row.revision === 1 && row.status === 'committed' && row.complete === 1 && row.loss_count === 0
+      && row.row_count === 0 && row.raw_fact_count === 0 && published?.revision === 1
+      && published.manifestId === row.id && row.stats_hash === row.raw_fact_hash
+      && row.raw_fact_hash === await hashDeviceAccountValue([])) {
+    const segments = await readRawSegments(env, device.profileId, device.deviceId, date!, Number.MAX_SAFE_INTEGER, 20001);
+    if (segments.length <= 20000) {
+      const facts = [];
+      for (const segment of segments) {
+        facts.push({ id: segment.id, contentHash: await hashUsageSegmentContent(segment) });
+      }
+      facts.sort((a, b) => a.id.localeCompare(b.id));
+      evidence = { currentRawFactCount: facts.length, currentRawFactHash: await hashDeviceAccountValue(facts) };
+    }
+  }
   return json({
     success: true,
     date,
     found: true,
+    ...evidence,
     manifestId: row.id,
     revision: row.revision,
     manifestHash: row.manifest_hash,
     statsHash: row.stats_hash,
     rawFactHash: row.raw_fact_hash,
+    rowCount: row.row_count,
+    rawFactCount: row.raw_fact_count,
     status: row.status,
     complete: row.complete === 1,
     lossCount: row.loss_count,
@@ -397,6 +418,7 @@ async function handleStatus(request: Request, env: Env, device: any): Promise<Re
     committedAt: row.committed_at,
     publishStatus: published && published.revision >= row.revision ? 'published' : 'received_not_published',
     publishedRevision: published?.revision || null,
+    publishedManifestId: published?.manifestId || null,
     publishedAt: published?.publishedAt || null,
   });
 }

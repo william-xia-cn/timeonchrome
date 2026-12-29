@@ -143,6 +143,9 @@ async function loadRouter(shared, identity) {
       deviceUnboundResponse: () => new Response('{}', { status: 403 }),
     };
     if (id === '../../../extension/core/device-account-v2.js') return shared;
+    if (id === '../../../extension/core/usage-segment-integrity.js') return {
+      hashUsageSegmentContent: () => { throw Error('ordinary status must not load raw segments'); },
+    };
     if (id === '../services/profileAccountsV2') return {
       getDeviceAccountPublishedRevision: async () => null,
       publishCommittedDeviceAccountV2: async () => ({ published: false, publishedRevision: null }),
@@ -335,6 +338,9 @@ function check(label, condition, detail = '') {
   check('committed account retry is idempotent', recommit.body.idempotent === true);
   const status = await call(router, db, 'GET', '/device/accounts/v2/status?date=2026-09-12&revision=1');
   check('status exposes committed hash without payload', status.body.status === 'committed' && status.body.statsHash === manifest.statsHash && !('rows' in status.body));
+  check('status exposes counts without requesting raw evidence', status.body.rowCount === manifest.rowCount
+    && status.body.rawFactCount === manifest.rawFactCount && status.body.publishedManifestId === null
+    && !('currentRawFactHash' in status.body));
 
   const newerRows = sortRows(shared, makeRows(61));
   const newer = await makeManifest(shared, newerRows, 2, '2026-09-13');
