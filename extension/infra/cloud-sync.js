@@ -89,6 +89,7 @@ import {
   markDeviceAccountV2Manifest,
   markDeviceAccountV2Published,
   markDeviceAccountV2Reconciliation,
+  reserveDeviceAccountV2EmptyDayReplacement,
   prepareDeviceAccountV2Upload, buildDeviceAccountRows, buildDeviceAccountSnapshot,
   validateDeviceAccountRows, hashDeviceAccountValue,
 } from '../core/device-account-v2.js';
@@ -152,6 +153,7 @@ const CLOUD_CONFIG = {
     RECOVERY_REQUEST_ID: 'cloud_device_recovery_request_id',
     RECOVERY_POLL_TOKEN: 'cloud_device_recovery_poll_token',
     RECOVERY_STATE: 'cloud_device_recovery_state_v1',
+    BOUND_RECOVERY: 'cloud_bound_device_recovery_v1',
     LAST_SYNC: 'cloud_last_sync',
     PENDING_STATS: 'cloud_pending_stats',
     PENDING_SESSIONS: 'cloud_pending_sessions',
@@ -187,6 +189,7 @@ const CLOUD_CONFIG = {
 };
 
 const DEVICE_RECOVERY_RETRY_MS = 5 * 60 * 1000;
+const BOUND_RECOVERY_ATTEMPT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_USAGE_SEGMENTS_PER_BATCH = 100;
 const MAX_MEDIA_SEGMENTS_PER_BATCH = 100;
 const MAX_MEDIA_SEGMENT_BATCHES_PER_SYNC = 4;
@@ -1484,8 +1487,9 @@ const optionalCompositeEvidenceSync = createOptionalEvidenceRunner(async (signal
   await syncCompositePageEvidence((method, path, body) => cloudRequest(method, path, body, 1, signal), { signal });
 });
 
-async function cloudAnonymousRequest(method, path, body = null) {
-  await markCloudConnectionAttempt(path);
+async function cloudAnonymousRequest(method, path, body = null, { trackConnection = true } = {}) {
+  const endpoint = path.split('?')[0];
+  if (trackConnection) await markCloudConnectionAttempt(endpoint);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), CLOUD_CONFIG.REQUEST_TIMEOUT_MS);
   try {
@@ -1507,15 +1511,15 @@ async function cloudAnonymousRequest(method, path, body = null) {
       error.status = resp.status;
       error.code = payload?.code || null;
       error.response = payload;
-      error.endpoint = path;
-      await markCloudConnectionFailure(path, error);
+      error.endpoint = endpoint;
+      if (trackConnection) await markCloudConnectionFailure(endpoint, error);
       throw error;
     }
-    await markCloudConnectionSuccess(path, resp.status);
+    if (trackConnection) await markCloudConnectionSuccess(endpoint, resp.status);
     return payload || { success: true };
   } catch (error) {
     clearTimeout(timeoutId);
-    await markCloudConnectionFailure(path, error);
+    if (trackConnection) await markCloudConnectionFailure(endpoint, error);
     throw error;
   }
 }
@@ -1563,7 +1567,7 @@ async function saveRecoveryState(patch = {}) {
   }).catch(() => {});
 }
 
-async function persistRecoveredBinding(payload, source = 'device_recovery') {
+async function persistRecoveredBinding(payload, source = 'device_recovery', expectedBinding = null) {
   const updates = {
     [CLOUD_CONFIG.KEYS.DEVICE_TOKEN]: payload.device_token || payload.deviceToken || null,
     [CLOUD_CONFIG.KEYS.DEVICE_ID]: payload.device_id || payload.deviceId || null,
@@ -1578,11 +1582,14 @@ async function persistRecoveredBinding(payload, source = 'device_recovery') {
   if (payload.account_email || payload.accountEmail) {
     updates[CLOUD_CONFIG.KEYS.ACCOUNT_EMAIL] = String(payload.account_email || payload.accountEmail).trim().toLowerCase();
   }
-  await ledgerBinding.change(updates);
+  await ledgerBinding.change(updates, expectedBinding);
   syncState.deviceToken = updates[CLOUD_CONFIG.KEYS.DEVICE_TOKEN];
   syncState.deviceId = updates[CLOUD_CONFIG.KEYS.DEVICE_ID];
   syncState.profileId = updates[CLOUD_CONFIG.KEYS.PROFILE_ID];
-  await saveRecoveryState({ status: 'recovered', source, lastRecoveredAt: Date.now(), lastError: null });
+  await saveRecoveryState({
+    status: 'recovered', source, lastRecoveredAt: Date.now(), lastError: null,
+    claimReplacementAttempted: false, claimReplacementIdentity: null,
+  });
   logClientEventBestEffort({
     level: 'warning',
     category: 'cloud',
@@ -1609,45 +1616,85 @@ function isTerminalDeviceRecoveryStatus(status) {
   ]).has(value);
 }
 
-async function clearPendingDeviceRecoveryState(status, message = null) {
-  await cloudStorageSet({
-    [CLOUD_CONFIG.KEYS.RECOVERY_REQUEST_ID]: null,
-    [CLOUD_CONFIG.KEYS.RECOVERY_POLL_TOKEN]: null,
-  }).catch(() => {});
-  await saveRecoveryState({
-    status: String(status || 'not_recovered').toLowerCase(),
-    lastAttemptAt: Date.now(),
-    lastPollAt: Date.now(),
-    lastError: message || status || 'recovery_request_closed',
-  });
+async function clearPendingDeviceRecoveryState(requestId, pollToken, status, message = null) {
+  const { DEVICE_TOKEN, RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN, RECOVERY_STATE } = CLOUD_CONFIG.KEYS;
+  await runStorageMutation(async storage => {
+    const current = await storage.get([DEVICE_TOKEN, RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN, RECOVERY_STATE]);
+    if (current[DEVICE_TOKEN] || current[RECOVERY_REQUEST_ID] !== requestId || current[RECOVERY_POLL_TOKEN] !== pollToken) return;
+    const now = Date.now();
+    await storage.set({
+      [RECOVERY_REQUEST_ID]: null,
+      [RECOVERY_POLL_TOKEN]: null,
+      [RECOVERY_STATE]: {
+        ...current[RECOVERY_STATE],
+        source: 'device_recovery',
+        status: status.toLowerCase(),
+        recoveryRequestId: null,
+        lastAttemptAt: now,
+        lastPollAt: now,
+        lastError: message || status,
+        updatedAt: now,
+      },
+    }, { allowMaintenance: false });
+  }, { priority: 'critical', source: 'device_recovery_close' });
 }
 
-async function pollPendingDeviceRecovery() {
-  const storage = await chrome.storage.local.get([
-    CLOUD_CONFIG.KEYS.RECOVERY_REQUEST_ID,
-    CLOUD_CONFIG.KEYS.RECOVERY_POLL_TOKEN,
-  ]).catch(() => ({}));
-  const requestId = storage?.[CLOUD_CONFIG.KEYS.RECOVERY_REQUEST_ID];
-  const pollToken = storage?.[CLOUD_CONFIG.KEYS.RECOVERY_POLL_TOKEN];
+async function pollPendingDeviceRecovery(recoverUnconfirmedClaim) {
+  const { DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN, RECOVERY_STATE } = CLOUD_CONFIG.KEYS;
+  const keys = [RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN];
+  if (recoverUnconfirmedClaim) keys.push(DEVICE_TOKEN, DEVICE_ID, PROFILE_ID);
+  const storage = await chrome.storage.local.get([...keys, RECOVERY_STATE]).catch(() => ({}));
+  const requestId = storage[RECOVERY_REQUEST_ID];
+  const pollToken = storage[RECOVERY_POLL_TOKEN];
+  if (recoverUnconfirmedClaim && storage[DEVICE_TOKEN]) return { ok: false, skipped: true, reason: 'device_already_bound' };
   if (!requestId || !pollToken) return { ok: false, skipped: true, reason: 'no_pending_recovery' };
+  const requestedIdentity = recoverUnconfirmedClaim ? storage[RECOVERY_STATE]?.claimReplacementIdentity : null;
+  const identityMatches = async () => {
+    if (!requestedIdentity) return true;
+    const identity = await getChromeProfileIdentity();
+    return identity.ok && await hashDeviceAccountValue(identity.id) === requestedIdentity;
+  };
+  if (!await identityMatches()) {
+    const status = 'recovery_target_mismatch';
+    await clearPendingDeviceRecoveryState(requestId, pollToken, status);
+    return { ok: false, terminal: true, status };
+  }
   let result = null;
   try {
     result = await cloudAnonymousRequest('GET', `/device/recover/status?requestId=${encodeURIComponent(requestId)}&pollToken=${encodeURIComponent(pollToken)}`);
   } catch (error) {
-    await saveRecoveryState({ status: 'pending_cloud_confirmation', lastPollAt: Date.now(), lastError: error?.message || String(error) });
-    throw error;
+    if (!recoverUnconfirmedClaim || !isTerminalDeviceRecoveryStatus(error.code)) {
+      await saveRecoveryState({ status: 'pending_cloud_confirmation', lastPollAt: Date.now(), lastError: error?.message || String(error) });
+      throw error;
+    }
+    result = { status: error.code };
   }
-  if (result?.status === 'RECOVERED') {
-    await persistRecoveredBinding(result, 'cloud_approved_recovery');
+  const receivedStatus = String(result?.status || result?.code || 'pending');
+  const resultDeviceId = result?.device_id || result?.deviceId;
+  const resultProfileId = result?.profile_id || result?.profileId;
+  const credentialReturned = recoverUnconfirmedClaim
+    ? receivedStatus.toUpperCase() === 'RECOVERED' && (result.device_token || result.deviceToken)
+    : receivedStatus === 'RECOVERED';
+  if (recoverUnconfirmedClaim && receivedStatus.toUpperCase() === 'RECOVERED'
+      && (!await identityMatches()
+        || ((credentialReturned || resultDeviceId) && storage[DEVICE_ID] && storage[DEVICE_ID] !== resultDeviceId)
+        || ((credentialReturned || resultProfileId) && storage[PROFILE_ID] && storage[PROFILE_ID] !== resultProfileId))) {
+    const status = 'recovery_target_mismatch';
+    await clearPendingDeviceRecoveryState(requestId, pollToken, status);
+    return { ok: false, terminal: true, status };
+  }
+  if (credentialReturned) {
+    const expectedBinding = recoverUnconfirmedClaim ? Object.fromEntries(keys.map(key => [key, storage[key]])) : null;
+    await persistRecoveredBinding(result, 'cloud_approved_recovery', expectedBinding);
     logDeviceRecoveryEvent('info', 'device_recovery_poll_result', 'Device recovery polling completed with recovered binding', {
       status: 'RECOVERED',
       recoveryRequestId: requestId,
     });
     return { ok: true, recovered: true };
   }
-  const status = result?.status || result?.code || 'pending';
-  if (isTerminalDeviceRecoveryStatus(status)) {
-    await clearPendingDeviceRecoveryState(status, result?.message || result?.error || null);
+  const status = recoverUnconfirmedClaim && receivedStatus.toUpperCase() === 'RECOVERED' ? 'credential_claim_unconfirmed' : receivedStatus;
+  if (isTerminalDeviceRecoveryStatus(status) || status === 'credential_claim_unconfirmed') {
+    await clearPendingDeviceRecoveryState(requestId, pollToken, status, result?.message || result?.error || null);
     logDeviceRecoveryEvent('warning', 'device_recovery_poll_result', 'Device recovery polling reached a terminal state', {
       status,
       recoveryRequestId: requestId,
@@ -1662,31 +1709,60 @@ async function pollPendingDeviceRecovery() {
   return { ok: true, recovered: false, pending: true, status };
 }
 
+let unboundRecoveryInFlight = null;
+
 async function tryRecoverCloudBindingIfMissing(reason = 'sync') {
   const activation = await requireRuntimeActivation();
+  if (!supportsBoundDeviceRecovery(activation.activation)) return recoverCloudBindingIfMissing(reason, activation, false);
+  if (!unboundRecoveryInFlight) {
+    unboundRecoveryInFlight = recoverCloudBindingIfMissing(reason, activation, true)
+      .finally(() => { unboundRecoveryInFlight = null; });
+  }
+  return unboundRecoveryInFlight;
+}
+
+async function recoverCloudBindingIfMissing(reason, activation, recoverUnconfirmedClaim) {
   if (!activation.ok) {
     await saveRecoveryState({ status: activation.reason || 'runtime_activation_required', lastError: activation.reason || 'runtime_activation_required' });
     return { ok: false, skipped: true, reason: activation.reason || 'runtime_activation_required' };
   }
   if (syncState.deviceToken) return { ok: true, skipped: true, reason: 'has_device_token' };
+  const { DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN, RECOVERY_STATE } = CLOUD_CONFIG.KEYS;
+  const bindingKeys = [DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN];
   const storage = await chrome.storage.local.get([
-    CLOUD_CONFIG.KEYS.RECOVERY_STATE,
-    CLOUD_CONFIG.KEYS.RECOVERY_REQUEST_ID,
-    CLOUD_CONFIG.KEYS.RECOVERY_POLL_TOKEN,
-  ]).catch(() => ({}));
+    RECOVERY_STATE, ...bindingKeys,
+  ]).catch(() => null);
+  if (recoverUnconfirmedClaim && (!storage || storage[DEVICE_TOKEN])) {
+    return { ok: false, skipped: true, reason: 'recovery_binding_unavailable' };
+  }
+  const expected = recoverUnconfirmedClaim ? Object.fromEntries(bindingKeys.map(key => [key, storage[key]])) : null;
   const previous = storage?.[CLOUD_CONFIG.KEYS.RECOVERY_STATE] || {};
   const lastAttemptAt = Number(previous.lastAttemptAt || 0);
   const hasPendingRecoveryRequest = !!(storage?.[CLOUD_CONFIG.KEYS.RECOVERY_REQUEST_ID] && storage?.[CLOUD_CONFIG.KEYS.RECOVERY_POLL_TOKEN]);
   if (hasPendingRecoveryRequest) {
-    const pending = await pollPendingDeviceRecovery().catch((error) => ({ ok: false, pending: true, reason: 'recovery_poll_failed', error: error?.message || String(error) }));
+    const pending = await pollPendingDeviceRecovery(recoverUnconfirmedClaim).catch((error) => ({ ok: false, pending: true, reason: 'recovery_poll_failed', error: error?.message || String(error) }));
     if (pending?.recovered || pending?.pending || pending?.terminal) return pending;
     return { ok: false, skipped: true, reason: pending?.reason || 'recovery_poll_failed' };
+  }
+  const previousOrdinaryRecovery = previous.source !== 'bound_windows_heartbeat';
+  if (recoverUnconfirmedClaim && previousOrdinaryRecovery
+      && (previous.status === 'ignored' || previous.status === 'recovery_target_mismatch' || previous.claimReplacementAttempted === true)) {
+    return { ok: false, skipped: true, terminal: true, reason: previous.status };
   }
   if (lastAttemptAt > 0 && Date.now() - lastAttemptAt < DEVICE_RECOVERY_RETRY_MS) {
     return { ok: false, skipped: true, reason: 'retry_backoff' };
   }
 
-  await saveRecoveryState({ status: 'attempting', reason, lastAttemptAt: Date.now(), platform: getClientPlatform() });
+  const replacingUnconfirmedClaim = recoverUnconfirmedClaim && previousOrdinaryRecovery
+    && previous.status === 'credential_claim_unconfirmed';
+  const target = replacingUnconfirmedClaim ? {
+    recoveryDeviceId: storage[CLOUD_CONFIG.KEYS.DEVICE_ID], recoveryProfileId: storage[CLOUD_CONFIG.KEYS.PROFILE_ID],
+  } : null;
+  if (target && (!target.recoveryDeviceId || !target.recoveryProfileId)) {
+    return { ok: false, skipped: true, terminal: true, reason: 'recovery_target_unavailable' };
+  }
+  const attemptState = { status: 'attempting', source: 'device_recovery', reason, lastAttemptAt: Date.now(), platform: getClientPlatform() };
+  if (!replacingUnconfirmedClaim) await saveRecoveryState(attemptState);
   logDeviceRecoveryEvent('info', 'device_recovery_attempt_started', 'Device binding recovery attempt started', { reason });
 
   if (activation.activation?.activationMode === 'managed_policy') {
@@ -1705,7 +1781,9 @@ async function tryRecoverCloudBindingIfMissing(reason = 'sync') {
   const identity = await getChromeProfileIdentity();
   if (!identity.ok) {
     await writeChromeIdentityStatus({ available: false, reason: identity.reason, error: identity.error || null });
-    await saveRecoveryState({ status: 'identity_unavailable', lastError: identity.reason });
+    await saveRecoveryState({
+      status: replacingUnconfirmedClaim ? 'credential_claim_unconfirmed' : 'identity_unavailable', lastError: identity.reason,
+    });
     logDeviceRecoveryEvent('warning', 'device_recovery_identity_unavailable', 'Chrome profile identity unavailable during device recovery', {
       reason: identity.reason,
       error: identity.error || null,
@@ -1715,28 +1793,66 @@ async function tryRecoverCloudBindingIfMissing(reason = 'sync') {
   await writeChromeIdentityStatus({ available: true, reason: null });
 
   try {
-    const result = await cloudAnonymousRequest('POST', '/device/recover/bootstrap', buildDeviceIdentityPayload(identity));
+    if (replacingUnconfirmedClaim) {
+      const claimReplacementIdentity = await hashDeviceAccountValue(identity.id);
+      const reserved = await runStorageMutation(async storage => {
+        const current = await storage.get([DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN, RECOVERY_STATE]);
+        const recovery = current[RECOVERY_STATE];
+        if (current[DEVICE_TOKEN] || current[RECOVERY_REQUEST_ID] || current[RECOVERY_POLL_TOKEN]
+            || current[DEVICE_ID] !== target.recoveryDeviceId || current[PROFILE_ID] !== target.recoveryProfileId
+            || recovery?.status !== 'credential_claim_unconfirmed' || recovery.claimReplacementAttempted === true) return false;
+        await storage.set({
+          [RECOVERY_STATE]: { ...recovery, ...attemptState, claimReplacementAttempted: true, claimReplacementIdentity, updatedAt: Date.now() },
+        }, { allowMaintenance: false });
+        return true;
+      }, { priority: 'critical', source: 'device_recovery_replacement' }).catch(() => false);
+      if (!reserved) return { ok: false, skipped: true, reason: 'recovery_replacement_unavailable' };
+    }
+    const result = await cloudAnonymousRequest('POST', target ? '/device/recover/targeted' : '/device/recover/bootstrap', {
+      ...buildDeviceIdentityPayload(identity), ...target,
+    }, { trackConnection: !target });
     logDeviceRecoveryEvent(result?.status === 'RECOVERED' ? 'info' : 'warning', 'device_recovery_bootstrap_result', 'Device recovery bootstrap returned a result', {
       status: result?.status || result?.code || 'unknown',
       recoveryRequestId: result?.recoveryRequestId || null,
     });
-    if (result?.status === 'RECOVERED') {
-      await persistRecoveredBinding(result, 'auto_recovery');
+    if (expected) {
+      const activeIdentity = await getChromeProfileIdentity();
+      if (!activeIdentity.ok || activeIdentity.id !== identity.id) return { ok:false, skipped:true, reason:'recovery_target_changed' };
+    }
+    if (result?.status === 'RECOVERED' && !target) {
+      if (expected && ((expected[DEVICE_ID] && expected[DEVICE_ID] !== result.device_id) ||
+          (expected[PROFILE_ID] && expected[PROFILE_ID] !== result.profile_id))) {
+        return { ok:false, skipped:true, reason:'recovery_target_mismatch' };
+      }
+      await persistRecoveredBinding(result, 'auto_recovery', expected);
       return { ok: true, recovered: true };
     }
     if (result?.status === 'PENDING_CLOUD_CONFIRMATION') {
-      await cloudStorageSet({
-        [CLOUD_CONFIG.KEYS.RECOVERY_REQUEST_ID]: result.recoveryRequestId || null,
-        [CLOUD_CONFIG.KEYS.RECOVERY_POLL_TOKEN]: result.recoveryPollToken || null,
-      }).catch(() => {});
-      await saveRecoveryState({ status: 'pending_cloud_confirmation', recoveryRequestId: result.recoveryRequestId || null, lastError: 'waiting_cloud_confirmation' });
+      const receipt = { [RECOVERY_REQUEST_ID]: result.recoveryRequestId, [RECOVERY_POLL_TOKEN]: result.recoveryPollToken };
+      const pendingState = { status: 'pending_cloud_confirmation', recoveryRequestId: result.recoveryRequestId, lastError: 'waiting_cloud_confirmation' };
+      if (expected) {
+        if (!result.recoveryRequestId || !result.recoveryPollToken) return { ok: false, reason:'invalid_recovery_receipt' };
+        const claimReplacementIdentity = await hashDeviceAccountValue(identity.id);
+        const accepted = await runStorageMutation(async local => {
+          const current = await local.get([...bindingKeys, RECOVERY_STATE]);
+          if (bindingKeys.some(key => current[key] !== expected[key])) return false;
+          await local.set({ ...receipt, [RECOVERY_STATE]: {
+            ...current[RECOVERY_STATE], ...pendingState, claimReplacementIdentity, updatedAt: Date.now(),
+          } }, { allowMaintenance:false });
+          return true;
+        }, { priority:'critical', source:'device_recovery_pending' });
+        if (!accepted) return { ok:false, skipped:true, reason:'recovery_target_changed' };
+      } else {
+        await cloudStorageSet(receipt).catch(() => {});
+        await saveRecoveryState(pendingState);
+      }
       logDeviceRecoveryEvent('warning', 'device_recovery_pending_cloud_confirmation', 'Device recovery is waiting for cloud confirmation', {
         recoveryRequestId: result.recoveryRequestId || null,
       });
       return { ok: true, recovered: false, status: 'pending_cloud_confirmation' };
     }
     if (result?.status === 'DEVICE_UNBOUND' || result?.code === 'DEVICE_UNBOUND') {
-      await clearCloudBindingState('recovery_unbound');
+      if (!expected) await clearCloudBindingState('recovery_unbound');
       return { ok: false, reason: 'device_unbound' };
     }
     await saveRecoveryState({ status: result?.status || result?.code || 'not_recovered', lastError: result?.code || null });
@@ -1748,6 +1864,194 @@ async function tryRecoverCloudBindingIfMissing(reason = 'sync') {
     });
     return { ok: false, reason: 'recovery_failed', error: error?.message || String(error) };
   }
+}
+
+function supportsBoundDeviceRecovery(activation) {
+  return activation?.activationMode === 'user_consent' && getClientPlatform() === 'windows';
+}
+
+async function captureBoundDeviceRecovery() {
+  const { deviceToken: token, deviceId, profileId } = syncState;
+  if (!token || !deviceId || !profileId) return null;
+  const apiBase = getCloudApiBase();
+  const tokenFingerprint = await hashDeviceAccountValue(token);
+  return { token, scope: { tokenFingerprint, deviceId, profileId, apiBase } };
+}
+
+async function updateBoundDeviceRecovery(binding, decide) {
+  const { DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, BOUND_RECOVERY, RECOVERY_STATE } = CLOUD_CONFIG.KEYS;
+  return runStorageMutation(async storage => {
+    const data = await storage.get([DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, BOUND_RECOVERY, RECOVERY_STATE]);
+    if (data[DEVICE_TOKEN] !== binding.token || data[DEVICE_ID] !== binding.scope.deviceId
+        || data[PROFILE_ID] !== binding.scope.profileId || getCloudApiBase() !== binding.scope.apiBase) return null;
+    const previous = data[BOUND_RECOVERY];
+    const current = sameLedgerBinding(previous?.scope, binding.scope)
+      && previous.scope.tokenFingerprint === binding.scope.tokenFingerprint ? previous : null;
+    const change = decide(current);
+    if (!change) return current;
+    const { next, status, token } = change;
+    const now = Date.now();
+    const updates = {
+      [BOUND_RECOVERY]: next,
+      [RECOVERY_STATE]: {
+        ...data[RECOVERY_STATE],
+        status,
+        source: 'bound_windows_heartbeat',
+        deviceId: binding.scope.deviceId,
+        profileId: binding.scope.profileId,
+        recoveryRequestId: next?.receipt?.id || null,
+        lastError: status === 'idle' || status === 'credential_saved' || status === 'recovered' ? null : status,
+        updatedAt: now,
+        ...(next?.lastAttemptAt ? { lastAttemptAt: next.lastAttemptAt } : {}),
+        ...(next?.lastPollAt ? { lastPollAt: next.lastPollAt } : {}),
+        ...(status === 'recovered' ? { lastRecoveredAt: now } : {}),
+      },
+    };
+    if (token) updates[DEVICE_TOKEN] = token;
+    await storage.set(updates, { allowMaintenance: false });
+    return next;
+  }, { priority: 'critical', source: 'bound_device_recovery' });
+}
+
+async function boundRecoveryStillEligible(binding) {
+  const activation = await getRuntimeActivationStateSafe();
+  return activation.activated === true && supportsBoundDeviceRecovery(activation)
+    && getCloudApiBase() === binding.scope.apiBase;
+}
+
+async function requestBoundDeviceApproval(binding, state, renewAttempts) {
+  const identity = await getChromeProfileIdentity();
+  if (!identity.ok || !await boundRecoveryStillEligible(binding)) return false;
+  const identityFingerprint = await hashDeviceAccountValue(identity.id);
+  const now = Date.now();
+  const reserved = await updateBoundDeviceRecovery(binding, current => ({
+    next: { ...current, status: 'attempting', attempts: renewAttempts ? 1 : state.attempts + 1,
+      attemptWindowStartedAt: renewAttempts ? now : state.attemptWindowStartedAt || now,
+      replacingClaim: state.replacingClaim || state.status === 'credential_claim_unconfirmed',
+      lastAttemptAt: now, identityFingerprint },
+    status: 'attempting',
+  }));
+  if (!reserved) return false;
+
+  let result;
+  try {
+    result = await cloudAnonymousRequest('POST', '/device/recover/targeted', {
+      ...buildDeviceIdentityPayload(identity),
+      recoveryDeviceId: binding.scope.deviceId,
+      recoveryProfileId: binding.scope.profileId,
+    }, { trackConnection: false });
+  } catch (error) {
+    // The request may have reached the Worker. Only one delayed replacement is allowed.
+    if (!error.status || error.status >= 500 || error.status === 429) return false;
+    result = { status: error.status === 404 ? 'targeted_recovery_unavailable' : 'recovery_failed' };
+  }
+  if (!await boundRecoveryStillEligible(binding)) return false;
+  const receipt = result?.status === 'PENDING_CLOUD_CONFIRMATION'
+    && typeof result.recoveryRequestId === 'string' && result.recoveryRequestId
+    && typeof result.recoveryPollToken === 'string' && result.recoveryPollToken
+    ? { id: result.recoveryRequestId, pollToken: result.recoveryPollToken } : null;
+  if (!result?.status || (result.status === 'PENDING_CLOUD_CONFIRMATION' && !receipt)) return false;
+  // The targeted endpoint must ask for approval. A bootstrap result never supplies credentials.
+  const status = receipt ? 'pending_cloud_confirmation' : {
+    NO_CANDIDATE: 'recovery_target_unavailable',
+    targeted_recovery_unavailable: 'targeted_recovery_unavailable',
+  }[result?.status] || 'recovery_failed';
+  await updateBoundDeviceRecovery(binding, current => ({ next: { ...current, status, receipt }, status }));
+  return false;
+}
+
+async function pollBoundDeviceApproval(binding, state) {
+  const identity = await getChromeProfileIdentity();
+  if (!identity.ok || !await boundRecoveryStillEligible(binding)) return false;
+  const identityFingerprint = await hashDeviceAccountValue(identity.id);
+  const current = await updateBoundDeviceRecovery(binding, () => null);
+  if (current?.receipt?.id !== state.receipt.id) return false;
+  let result;
+  if (identityFingerprint === state.identityFingerprint) {
+    const { id, pollToken } = state.receipt;
+    try {
+      result = await cloudAnonymousRequest('GET', `/device/recover/status?requestId=${encodeURIComponent(id)}&pollToken=${encodeURIComponent(pollToken)}`,
+        null, { trackConnection: false });
+    } catch (error) {
+      if (!isTerminalDeviceRecoveryStatus(error.code) && ![401, 403, 404, 410].includes(error.status)) return false;
+      result = { status: isTerminalDeviceRecoveryStatus(error.code) ? error.code : 'RECOVERY_REQUEST_NOT_FOUND' };
+    }
+    if (!await boundRecoveryStillEligible(binding)) return false;
+    if (String(result?.status).toLowerCase() === 'recovered') {
+      const activeIdentity = await getChromeProfileIdentity();
+      if (!activeIdentity.ok || await hashDeviceAccountValue(activeIdentity.id) !== identityFingerprint) {
+        result = { status: 'RECOVERY_TARGET_CHANGED' };
+      }
+    }
+  } else {
+    result = { status: 'RECOVERY_TARGET_CHANGED' };
+  }
+
+  let status = String(result?.status || '').toLowerCase();
+  if (status === 'recovered') {
+    const token = result.device_token || result.deviceToken;
+    const deviceId = result.device_id || result.deviceId;
+    const profileId = result.profile_id || result.profileId;
+    if ((deviceId && deviceId !== binding.scope.deviceId) || (profileId && profileId !== binding.scope.profileId)) {
+      status = 'recovery_target_mismatch';
+    } else if (!token) {
+      status = 'credential_claim_unconfirmed';
+    } else if (typeof token === 'string' && token !== binding.token
+        && deviceId === binding.scope.deviceId && profileId === binding.scope.profileId) {
+      const tokenFingerprint = await hashDeviceAccountValue(token);
+      const saved = await updateBoundDeviceRecovery(binding, current => ({
+        next: { scope: { ...binding.scope, tokenFingerprint }, status: 'credential_saved',
+          lastAttemptAt: current.lastAttemptAt, lastPollAt: Date.now() },
+        status: 'credential_saved', token,
+      })).catch(async () => {
+        const status = 'credential_save_failed';
+        await updateBoundDeviceRecovery(binding, current => ({
+          next: { ...current, status, lastPollAt: Date.now() }, status,
+        })).catch(() => {});
+        return null;
+      });
+      if (!saved) return false;
+      await hydrateCloudSyncStateFromStorage();
+      return syncState.deviceToken === token && isCurrentUploadBinding({ token, ...binding.scope });
+    } else {
+      status = 'recovery_target_mismatch';
+    }
+  } else if (!isTerminalDeviceRecoveryStatus(status) && status !== 'recovery_target_changed') {
+    await updateBoundDeviceRecovery(binding, current => ({
+      next: { ...current, lastPollAt: Date.now() }, status: current.status,
+    }));
+    return false;
+  }
+  await updateBoundDeviceRecovery(binding, current => ({
+    next: { ...current, status, receipt: null, failures: 0, lastPollAt: Date.now(),
+      retryAt: Date.now() + DEVICE_RECOVERY_RETRY_MS }, status,
+  }));
+  return false;
+}
+
+async function handleBoundDeviceHeartbeatFailure(binding, error) {
+  const state = await updateBoundDeviceRecovery(binding, current => {
+    if (current?.status === 'credential_saved' && error.status === 401) {
+      const status = 'credential_auth_rejected';
+      return { next: { ...current, status }, status };
+    }
+    const status = current?.status || 'heartbeat_unauthorized';
+    if (!['heartbeat_unauthorized', 'attempting', 'credential_claim_unconfirmed'].includes(status)) return null;
+    const failures = error.status === 401 ? Math.min(2, (current?.failures || 0) + 1) : 0;
+    if (failures === (current?.failures || 0)) return null;
+    if (!failures && status === 'heartbeat_unauthorized') return { next: null, status: 'idle' };
+    return { next: { scope: binding.scope, attempts: 0, ...current, failures, status }, status };
+  });
+  if (!state || error.status !== 401) return false;
+  if (state.status === 'pending_cloud_confirmation' || state.status === 'credential_save_failed') return pollBoundDeviceApproval(binding, state);
+  const now = Date.now();
+  const renewAttempts = state.status === 'attempting' && !state.replacingClaim && state.attemptWindowStartedAt > 0
+    && now - state.attemptWindowStartedAt >= BOUND_RECOVERY_ATTEMPT_WINDOW_MS;
+  if (!['heartbeat_unauthorized', 'attempting', 'credential_claim_unconfirmed'].includes(state.status)
+      || state.failures < 2 || (state.attempts >= 2 && !renewAttempts)
+      || (state.retryAt && now < state.retryAt)
+      || (state.lastAttemptAt && now - state.lastAttemptAt < DEVICE_RECOVERY_RETRY_MS)) return false;
+  return requestBoundDeviceApproval(binding, state, renewAttempts);
 }
 
 function summarizeDailyStatsPayload(date, payload) {
@@ -2957,6 +3261,53 @@ function prepareDeviceAccountWithRepairGuard(pkg, uploadScope) {
   return task;
 }
 
+async function proveDeviceAccountEmptyDayConflict(prepared, scope) {
+  const { account, manifest } = prepared;
+  if (manifest.revision !== 1 || manifest.complete !== true || manifest.lossCount !== 0 ||
+      manifest.rowCount <= 0 || manifest.rawFactCount <= 0) return null;
+  const { date } = manifest;
+  const integrity = await getRemoteUsageDateIntegrity(date);
+  if (integrity?.complete !== true || integrity.date !== date ||
+      integrity.profileId !== scope.profileId || integrity.deviceId !== scope.deviceId) return null;
+
+  const [remote, emptyHash] = await Promise.all([
+    cloudRequest('GET', `/device/accounts/v2/status?date=${encodeURIComponent(date)}&includeRawFacts=1`, null, 1),
+    hashDeviceAccountValue([]),
+  ]);
+  if (remote?.success !== true || remote.found !== true || remote.date !== date || remote.revision !== 1 ||
+      remote.status !== 'committed' || remote.publishStatus !== 'published' || remote.publishedRevision !== 1 ||
+      !remote.manifestId || remote.publishedManifestId !== remote.manifestId ||
+      typeof remote.manifestHash !== 'string' || !/^[0-9a-f]{64}$/.test(remote.manifestHash) ||
+      remote.manifestHash === manifest.manifestHash ||
+      remote.complete !== true || remote.lossCount !== 0 || remote.rowCount !== 0 || remote.rawFactCount !== 0 ||
+      remote.rawFactHash !== emptyHash || remote.statsHash !== emptyHash ||
+      remote.currentRawFactCount !== manifest.rawFactCount || remote.currentRawFactHash !== manifest.rawFactHash) return null;
+
+  return reserveDeviceAccountV2EmptyDayReplacement(prepared, scope, async () => {
+    const snapshot = await buildUsageDateSyncSnapshot(date);
+    if (!sameLedgerBinding(snapshot.repairBindingScope, scope) || !snapshot.rawIndexComplete ||
+        snapshot.evidenceLoss || snapshot.compactedFactCount !== 0 || snapshot.pendingSegmentIds.length ||
+        snapshot.segments.length !== manifest.rawFactCount || snapshot.segmentPayloads.length !== manifest.rawFactCount ||
+        snapshot.segments.some(segment => segment.date !== date || segment.profileId !== scope.profileId ||
+          segment.deviceId !== scope.deviceId || !Number.isSafeInteger(segment.uploadedAt) || segment.uploadedAt <= 0)) return null;
+
+    // Integrity counts persisted rows, including separate modes or quota buckets
+    // for a single domain or target in the V1 transport payload.
+    const rowCounts = {
+      usageSegments: account.rawFactCount,
+      dailyStats: account.rows.filter(row => row.kind === 'daily_domain').length,
+      targetStats: account.rows.filter(row => row.kind === 'daily_target').length,
+      hourlyStats: account.rows.filter(row => row.kind === 'hourly_domain').length,
+      hourlyTargetStats: account.rows.filter(row => row.kind === 'hourly_target').length,
+    };
+    const seconds = sumSegmentSeconds(snapshot.segments);
+    if (seconds <= 0 || seconds !== account.totals.daily_domain || !Object.entries(rowCounts).every(([key, count]) =>
+      count > 0 && integrity[key]?.count === count && integrity[key]?.seconds === seconds)) return null;
+    const repaired = await buildVerifiedDeviceAccountRepair(snapshot);
+    return repaired ? buildDeviceAccountSnapshot(repaired) : buildDeviceAccountSnapshot(snapshot, rebuildFrozenUsageDatePayloads);
+  });
+}
+
 async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false, scope } = {}) {
   const result = { date: pkg?.date || null, uploaded: 0, skipped: !enabled, failed: 0, error: null };
   if (!enabled || !pkg?.date) return result;
@@ -2979,7 +3330,17 @@ async function uploadDeviceAccountV2ForBinding(pkg, { enabled = false, scope } =
       return result;
     }
     result.skipped = false;
-    const manifestResponse = await cloudRequest('POST', '/device/accounts/v2/manifests', prepared.manifest, 1);
+    let manifestResponse;
+    try {
+      manifestResponse = await cloudRequest('POST', '/device/accounts/v2/manifests', prepared.manifest, 1);
+    } catch (error) {
+      if (!scope || error.status !== 409 || error.code !== 'DEVICE_ACCOUNT_REVISION_CONFLICT') throw error;
+      const replacement = await proveDeviceAccountEmptyDayConflict(prepared, scope).catch(() => null);
+      if (!replacement) throw error;
+      prepared = replacement;
+      result.revision = prepared.manifest.revision;
+      manifestResponse = await cloudRequest('POST', '/device/accounts/v2/manifests', prepared.manifest, 1);
+    }
     const manifestId = manifestResponse?.manifestId;
     if (!manifestId || manifestResponse?.revision !== prepared.manifest.revision) {
       throw new Error('device_account_manifest_ack_invalid');
@@ -4848,38 +5209,71 @@ async function syncStatsFoundationForBinding({ enabled = false, forceRetryExhaus
 
 // ── Heartbeat ───────────────────────────────────────────────────────────────────
 
+let boundDeviceHeartbeatInFlight = null;
+
 export async function sendHeartbeat(afterRecoveredSync = null) {
   const activation = await requireRuntimeActivation();
   if (!activation.ok) {
     console.log('[Cloud] Heartbeat skipped: runtime activation required');
     return { skipped: true, reason: activation.reason || 'runtime_activation_required' };
   }
+  if (!supportsBoundDeviceRecovery(activation.activation)) return sendCloudHeartbeat(afterRecoveredSync);
+  if (!boundDeviceHeartbeatInFlight) {
+    boundDeviceHeartbeatInFlight = sendCloudHeartbeat(afterRecoveredSync, true)
+      .finally(() => { boundDeviceHeartbeatInFlight = null; });
+  }
+  return boundDeviceHeartbeatInFlight;
+}
+
+async function syncAfterDeviceRecovery(afterRecoveredSync) {
+  if (typeof afterRecoveredSync !== 'function') return;
+  try {
+    await afterRecoveredSync();
+  } catch (e) {
+    console.warn('[Cloud] Follow-up sync after device recovery failed:', e?.message || e);
+    logClientEventBestEffort({
+      level: 'warning',
+      category: 'cloud',
+      eventCode: 'device_recovery_followup_sync_failed',
+      module: 'infra/cloud-sync',
+      message: 'Full cloud sync after device recovery failed',
+      details: { source: 'heartbeat', error: e?.message || String(e) },
+    });
+  }
+}
+
+async function sendCloudHeartbeat(afterRecoveredSync, targetedRecovery = false) {
   await hydrateCloudSyncStateFromStorage();
-  let recoveredByHeartbeat = false;
   if (!syncState.deviceToken) {
     const recoveryResult = await tryRecoverCloudBindingIfMissing('heartbeat');
-    recoveredByHeartbeat = !!(recoveryResult?.recovered && syncState.deviceToken);
-  }
-  if (recoveredByHeartbeat && typeof afterRecoveredSync === 'function') {
-    try {
-      await afterRecoveredSync();
-    } catch (e) {
-      console.warn('[Cloud] Follow-up sync after device recovery failed:', e?.message || e);
-      logClientEventBestEffort({
-        level: 'warning',
-        category: 'cloud',
-        eventCode: 'device_recovery_followup_sync_failed',
-        module: 'infra/cloud-sync',
-        message: 'Full cloud sync after device recovery failed',
-        details: { source: 'heartbeat', error: e?.message || String(e) },
-      });
-    }
+    if (recoveryResult?.recovered && syncState.deviceToken) await syncAfterDeviceRecovery(afterRecoveredSync);
   }
   if (!syncState.deviceToken) return;
   const previousRequestId = syncState.currentRequestId;
   syncState.currentRequestId = createCloudRequestId('heartbeat');
   try {
-    await cloudRequest('POST', '/device/heartbeat');
+    let binding = targetedRecovery ? await captureBoundDeviceRecovery().catch(() => null) : null;
+    let heartbeatError = await cloudRequest('POST', '/device/heartbeat').then(() => null, error => error);
+    if (binding && heartbeatError) {
+      const saved = await handleBoundDeviceHeartbeatFailure(binding, heartbeatError).catch(() => false);
+      if (saved) {
+        binding = await captureBoundDeviceRecovery();
+        heartbeatError = await cloudRequest('POST', '/device/heartbeat').then(() => null, error => error);
+        if (binding && heartbeatError) await handleBoundDeviceHeartbeatFailure(binding, heartbeatError).catch(() => {});
+      }
+    }
+    if (heartbeatError) throw heartbeatError;
+    if (binding) {
+      let verifiedRecovery = false;
+      try {
+        await updateBoundDeviceRecovery(binding, current => {
+          if (!current) return null;
+          verifiedRecovery = current.status === 'credential_saved';
+          return { next: null, status: verifiedRecovery ? 'recovered' : 'idle' };
+        });
+        if (verifiedRecovery) await syncAfterDeviceRecovery(afterRecoveredSync);
+      } catch (_) { /* Recovery diagnostics must never interrupt ordinary heartbeats. */ }
+    }
     console.log('[Cloud] Heartbeat sent');
     if (statsFoundationV1SyncEnabled && syncState.monitoringEnabled !== 0 && isCurrentUploadBinding(rawUploadConnectivity)) {
       const options = { enabled: true, recoveryOnly: true };
@@ -4939,7 +5333,24 @@ export async function cloudBind(syncNowFn, binding = null, accountSession = null
       account_token: accountSession.token, account_refresh_token: accountSession.refreshToken || null,
       cloud_account_email: accountSession.email, cloud_credentials: null,
     });
-    try { await ledgerBinding.change(updates); }
+    try {
+      if (supportsBoundDeviceRecovery(activation.activation)) {
+        const { DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, BOUND_RECOVERY, RECOVERY_REQUEST_ID, RECOVERY_POLL_TOKEN, RECOVERY_STATE } = CLOUD_CONFIG.KEYS;
+        const previous = await chrome.storage.local.get([DEVICE_TOKEN, DEVICE_ID, PROFILE_ID, RECOVERY_STATE]);
+        if ([DEVICE_TOKEN, DEVICE_ID, PROFILE_ID].some(key => previous[key] !== updates[key])) {
+          updates[BOUND_RECOVERY] = null;
+          updates[RECOVERY_REQUEST_ID] = null;
+          updates[RECOVERY_POLL_TOKEN] = null;
+          const recovery = previous[RECOVERY_STATE];
+          if (recovery?.status && recovery.status !== 'recovered') {
+            updates[RECOVERY_STATE] = { ...recovery, status: 'idle', recoveryRequestId: null,
+              deviceId: updates[DEVICE_ID], profileId: updates[PROFILE_ID], lastError: null,
+              claimReplacementAttempted: false, claimReplacementIdentity: null, updatedAt: Date.now() };
+          }
+        }
+      }
+      await ledgerBinding.change(updates);
+    }
     catch (error) { return { success: false, error: error.message }; }
   }
   const storage = await chrome.storage.local.get([

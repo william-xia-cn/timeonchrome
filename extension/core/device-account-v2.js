@@ -363,6 +363,52 @@ export async function prepareDeviceAccountV2Upload(snapshot, rebuildFrozenPayloa
   }, { priority: 'sync', source: 'device_account_v2_prepare' });
 }
 
+// The original content already has a reservation. Only advance that exact
+// pending revision, and keep its capture time and all payloads unchanged.
+export async function reserveDeviceAccountV2EmptyDayReplacement(prepared, scope, readCurrentAccount) {
+  const { account, manifest, chunks } = prepared;
+  if (!scope?.deviceToken || manifest.revision !== 1 || !account.complete || account.lossCount !== 0 ||
+      account.rowCount <= 0 || account.rawFactCount <= 0) return null;
+  const nextManifest = await buildManifest(account, 2, manifest.generatedAt);
+  return runStorageMutation(async (storage) => {
+    const data = await storage.get([DEVICE_ACCOUNT_V2_STATE_KEY, 'device_account_v2_evidence_loss_v1',
+      'ledger_binding_scope_v1', 'cloud_device_token', 'cloud_device_id', 'cloud_profile_id']);
+    if (!sameLedgerBinding(scope, data.ledger_binding_scope_v1) || data.cloud_device_token !== scope.deviceToken ||
+        data.cloud_device_id !== scope.deviceId || data.cloud_profile_id !== scope.profileId ||
+        data.device_account_v2_evidence_loss_v1?.[account.date]) return null;
+    const state = data[DEVICE_ACCOUNT_V2_STATE_KEY];
+    const previous = state?.byDate?.[account.date];
+    const fingerprint = stateFingerprint(account);
+    if (previous?.revision !== 1 || previous.manifestHash !== manifest.manifestHash ||
+        previous.status !== 'pending' || previous.manifestId !== null || previous.fingerprint !== fingerprint) return null;
+    const current = await readCurrentAccount();
+    if (!current || current.date !== account.date || current.rowCount !== account.rowCount ||
+        stateFingerprint(current) !== fingerprint) return null;
+    const entry = {
+      revision: 2,
+      generatedAt: nextManifest.generatedAt,
+      fingerprint,
+      manifestHash: nextManifest.manifestHash,
+      statsHash: account.statsHash,
+      rawFactHash: account.rawFactHash,
+      rawFactCount: account.rawFactCount,
+      rowCount: account.rowCount,
+      complete: true,
+      lossCount: 0,
+      status: 'pending',
+      manifestId: null,
+      lastAttemptAt: null,
+      committedAt: null,
+      publishedAt: null,
+      lastError: null,
+    };
+    await storage.set({ [DEVICE_ACCOUNT_V2_STATE_KEY]: {
+      ...state, byDate: { ...state.byDate, [account.date]: entry },
+    } }, { allowMaintenance: false });
+    return { account, manifest: nextManifest, chunks, state: entry, skipped: false };
+  }, { priority: 'sync', source: 'device_account_v2_empty_day_replacement' });
+}
+
 async function updateDeviceAccountState(date, revision, manifestHash, patch, source) {
   return runStorageMutation(async (storage) => {
     const data = await storage.get(DEVICE_ACCOUNT_V2_STATE_KEY);

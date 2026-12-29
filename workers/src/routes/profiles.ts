@@ -15,12 +15,83 @@ import { clock } from '../services/usagePlanCalendar.mjs';
 import { materialize } from '../services/usagePlan.mjs';
 import { newProfileTimeDefaults } from '../services/newProfileTimeDefaults.mjs';
 import { defaultDowntimeConfig, validateDowntimeConfig, normalizeDowntimeConfig } from '../../../pages/downtime-config.js';
+import { isOpenWindowsRecovery, readWindowsRecovery, readWindowsRecoveryTarget, recoveryTargetStamp, signWindowsRecovery, WINDOWS_RECOVERY_PREFIX, WINDOWS_RECOVERY_TTL_MS } from './deviceRecoveryPolicy';
 
 type DeviceRecoveryActionBody = {
   action?: string;
   deviceId?: string;
+  confirmedDeviceId?: string;
   message?: string;
 };
+
+type DeviceRecoveryRequest = {
+  id: string;
+  status: string;
+  candidate_device_id: string | null;
+  platform: string;
+  chrome_identity_hash: string | null;
+  message: string | null;
+  created_at: number;
+};
+
+async function decideWindowsRecovery(env: Env, profileId: string, row: DeviceRecoveryRequest, action: string, body: DeviceRecoveryActionBody, now: number): Promise<Response> {
+  const cutoff = now - WINDOWS_RECOVERY_TTL_MS;
+  const recovery = await readWindowsRecovery(env, row.id, row.message);
+  if (!recovery || row.created_at <= cutoff) {
+    return json({ error: 'Recovery request expired', code: 'RECOVERY_REQUEST_EXPIRED' }, 409);
+  }
+  const note = typeof body.message === 'string' ? body.message.slice(0, 500) || null : null;
+  const notPending = () => json({ error: 'Recovery request is not pending', code: 'RECOVERY_REQUEST_NOT_PENDING' }, 409);
+  if (action === 'approve') {
+    const deviceId = typeof body.deviceId === 'string' && body.deviceId.trim() ? body.deviceId : null;
+    if (!deviceId || (!recovery.targetLocked && body.confirmedDeviceId !== deviceId)) {
+      return json({ error: 'Explicit device confirmation required', code: 'RECOVERY_DEVICE_SELECTION_REQUIRED' }, 400);
+    }
+    if (recovery.targetLocked && deviceId !== row.candidate_device_id) {
+      return json({ error: 'Recovery target is locked', code: 'RECOVERY_TARGET_LOCKED' }, 409);
+    }
+    const targetChanged = () => json({ error: 'Recovery target changed or already has an active approval', code: 'RECOVERY_TARGET_CHANGED' }, 409);
+    const device = row.chrome_identity_hash ? await readWindowsRecoveryTarget(env, deviceId, profileId, row.chrome_identity_hash) : null;
+    if (!device) return targetChanged();
+    const targetStamp = await recoveryTargetStamp(env, deviceId, device.device_token);
+    if (recovery.targetLocked && recovery.targetStamp !== targetStamp) return targetChanged();
+    const message = await signWindowsRecovery(env, row.id, { ...recovery, targetStamp, note });
+    const result = await env.DB.prepare(
+      `UPDATE device_recovery_requests_v1 AS r
+       SET status = 'approved', result_device_id = ?, result_profile_id = ?, message = ?, updated_at = ?, decided_at = ?
+       WHERE r.id = ? AND r.profile_id = ? AND r.status = 'pending' AND r.message = ? AND r.created_at > ?
+         AND EXISTS (
+           SELECT 1 FROM devices d
+           WHERE d.id = ? AND d.device_token = ? AND d.profile_id = r.profile_id
+             AND d.chrome_identity_hash = r.chrome_identity_hash AND d.platform = r.platform
+             AND COALESCE(d.status, 'bound') = 'bound'
+             AND (? = 1 OR d.last_recovered_at IS NULL OR d.last_recovered_at < r.created_at)
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM device_recovery_requests_v1 other
+           WHERE other.status = 'approved' AND other.result_device_id = ? AND other.created_at > ?
+             AND other.message LIKE ? AND instr(other.message, ?) > 0
+         )`
+    ).bind(deviceId, profileId, message, now, now, row.id, profileId, row.message, cutoff,
+      deviceId, device.device_token, recovery.targetLocked ? 1 : 0, deviceId, cutoff, `${WINDOWS_RECOVERY_PREFIX}%`, targetStamp).run();
+    return result.meta.changes === 1 ? json({ success: true, status: 'approved' }) : targetChanged();
+  }
+
+  if (action === 'create_new' && recovery.targetLocked) {
+    return json({ error: 'Recovery target is locked', code: 'RECOVERY_TARGET_LOCKED' }, 409);
+  }
+  if (action !== 'create_new' && action !== 'ignore' && action !== 'reject') {
+    return json({ error: 'Unsupported recovery action', code: 'UNSUPPORTED_RECOVERY_ACTION' }, 400);
+  }
+  const status = action === 'create_new' ? 'approved_new' : 'ignored';
+  const message = await signWindowsRecovery(env, row.id, { ...recovery, note });
+  const result = await env.DB.prepare(
+    `UPDATE device_recovery_requests_v1
+     SET status = ?, result_profile_id = ?, message = ?, updated_at = ?, decided_at = ?
+     WHERE id = ? AND profile_id = ? AND status = 'pending' AND message = ? AND created_at > ?`
+  ).bind(status, action === 'create_new' ? profileId : null, message, now, now, row.id, profileId, row.message, cutoff).run();
+  return result.meta.changes === 1 ? json({ success: true, status }) : notPending();
+}
 
 type ManagedDeviceMappingBody = {
   tenantId?: string;
@@ -837,33 +908,55 @@ export const profilesRouter = {
     }
     // GET /profiles/:id/device-recovery-requests/v1
     if (request.method === 'GET' && recoveryRequestsMatch) {
+      const now = Date.now();
       const rows = await env.DB.prepare(
         `SELECT r.id, r.profile_id, r.platform, r.browser, r.extension_version, r.device_name_hint,
                 r.candidate_device_id, r.candidate_count, r.status, r.message, r.created_at,
                 r.updated_at, r.decided_at, r.result_device_id, d.device_name AS candidate_device_name,
-                d.last_seen AS candidate_last_seen, rd.device_name AS result_device_name
+                d.last_seen AS candidate_last_seen, rd.device_name AS result_device_name,
+                CASE WHEN r.platform = 'windows' AND r.status = 'pending' AND r.created_at > ? THEN (
+                  SELECT json_group_array(json_object('id', eligible.id, 'device_name', eligible.device_name))
+                  FROM devices eligible
+                  WHERE eligible.profile_id = r.profile_id AND eligible.platform = r.platform
+                    AND eligible.chrome_identity_hash = r.chrome_identity_hash
+                    AND COALESCE(eligible.status, 'bound') = 'bound'
+                ) END AS candidate_json
          FROM device_recovery_requests_v1 r
-         LEFT JOIN devices d ON d.id = r.candidate_device_id
-         LEFT JOIN devices rd ON rd.id = r.result_device_id
+         LEFT JOIN devices d ON d.id = r.candidate_device_id AND d.profile_id = r.profile_id
+         LEFT JOIN devices rd ON rd.id = r.result_device_id AND rd.profile_id = r.profile_id
          WHERE r.profile_id = ?
          ORDER BY r.created_at DESC
          LIMIT 50`
-      ).bind(profileId).all();
-      return json({ recoveryRequests: rows.results || [] });
+      ).bind(now - WINDOWS_RECOVERY_TTL_MS, profileId)
+        .all<Omit<DeviceRecoveryRequest, 'chrome_identity_hash'> & { candidate_json: string | null }>();
+      const recoveryRequests = await Promise.all((rows.results || []).map(async ({ candidate_json, ...row }) => {
+        if (row.platform !== 'windows') return { ...row, targetLocked: false, candidates: [] };
+        const recovery = await readWindowsRecovery(env, row.id, row.message);
+        const expiresAt = row.created_at + WINDOWS_RECOVERY_TTL_MS;
+        const status = isOpenWindowsRecovery(row.status) && (!recovery || expiresAt <= now) ? 'expired' : row.status;
+        const targetLocked = recovery?.targetLocked ?? false;
+        const eligible: Array<{ id: string; device_name: string }> = status === 'pending' && candidate_json ? JSON.parse(candidate_json) : [];
+        const candidates = targetLocked ? eligible.filter(device => device.id === row.candidate_device_id) : eligible;
+        const historicalNote = row.message?.startsWith(WINDOWS_RECOVERY_PREFIX) ? null : row.message;
+        return { ...row, status, message: recovery ? recovery.note : historicalNote, targetLocked, candidates, expiresAt };
+      }));
+      return json({ recoveryRequests });
     }
 
     // PATCH /profiles/:id/device-recovery-requests/v1/:requestId
     if (request.method === 'PATCH' && recoveryRequestIdMatch) {
       const requestId = recoveryRequestIdMatch[2];
-      const body = await request.json<DeviceRecoveryActionBody>().catch(() => ({} as DeviceRecoveryActionBody));
+      const body = await request.json<DeviceRecoveryActionBody>().catch(() => null) || {};
       const action = String(body.action || '').trim();
       const now = Date.now();
 
       const recovery = await env.DB.prepare(
-        `SELECT id, status, candidate_device_id FROM device_recovery_requests_v1 WHERE id = ? AND profile_id = ?`
-      ).bind(requestId, profileId).first<{ id: string; status: string; candidate_device_id?: string }>();
+        `SELECT id, status, candidate_device_id, platform, chrome_identity_hash, message, created_at
+         FROM device_recovery_requests_v1 WHERE id = ? AND profile_id = ?`
+      ).bind(requestId, profileId).first<DeviceRecoveryRequest>();
       if (!recovery) return json({ error: 'Recovery request not found' }, 404);
       if (recovery.status !== 'pending') return json({ error: 'Recovery request is not pending', code: 'RECOVERY_REQUEST_NOT_PENDING' }, 409);
+      if (recovery.platform === 'windows') return decideWindowsRecovery(env, profileId, recovery, action, body, now);
 
       if (action === 'approve') {
         const deviceId = body.deviceId || recovery.candidate_device_id;

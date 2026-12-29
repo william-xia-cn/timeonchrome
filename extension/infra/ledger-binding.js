@@ -97,7 +97,7 @@ export function createLedgerBindingIsolation({ read, mutate, boundary, apiBase }
       readers.add(work);
       try { return await work; } finally { readers.delete(work); }
     },
-    change(updates) {
+    change(updates, expected = null) {
       const next = ledgerBindingScope(updates, apiBase());
       if (!next || typeof updates.cloud_device_token !== 'string' || !updates.cloud_device_token) {
         return Promise.reject(Error('ledger_binding_invalid'));
@@ -105,11 +105,17 @@ export function createLedgerBindingIsolation({ read, mutate, boundary, apiBase }
       changesPending++;
       const work = changeTail.then(async () => {
         await Promise.allSettled([...readers]);
-        const prior = await read([...bindingKeys, LEDGER_BINDING_KEY]);
+        const expectedKeys = Object.keys(expected || {});
+        const verifyExpected = storage => {
+          if (expectedKeys.some(key => storage[key] !== expected[key])) throw Error('ledger_binding_changed');
+        };
+        const prior = await read([...bindingKeys, LEDGER_BINDING_KEY, ...expectedKeys]);
+        verifyExpected(prior);
         const old = prior[LEDGER_BINDING_KEY] || ledgerBindingScope(prior, apiBase());
         const switchBook = !sameLedgerBinding(old, next);
         const commit = () => mutate(async storage => {
-          const current = await storage.get([...bindingKeys, LEDGER_BINDING_KEY, LEDGER_ARCHIVES_KEY, ...LEDGER_BINDING_KEYS]);
+          const current = await storage.get([...bindingKeys, LEDGER_BINDING_KEY, LEDGER_ARCHIVES_KEY, ...LEDGER_BINDING_KEYS, ...expectedKeys]);
+          verifyExpected(current);
           if (bindingKeys.some(key => current[key] !== prior[key])) throw Error('ledger_binding_changed');
           const writes = { ...updates, [LEDGER_BINDING_KEY]: next };
           if (!switchBook && (!factsMatch(current, next) || (!prior[LEDGER_BINDING_KEY] && hasBook(current)
