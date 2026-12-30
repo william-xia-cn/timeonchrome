@@ -93,6 +93,16 @@ function emptyPackage(day = date) {
     hourKeys: [], summary: Object.fromEntries(keys.map(key => [key, { count: 0, seconds: 0 }])) };
 }
 
+// 旧日统计仍在待传队列时，校验失败不能走普通 V1 聚合或 V2 上传。
+const guarded = fixture({});
+const unverified = { ...emptyPackage(), legacyCountConflict:true, deviceAccountRepairBlocked:true };
+unverified.summary.dailyStats = { count:1, seconds:3 };
+const held = await guarded.uploadUsageDatePackageParts(unverified, { enabled:true, fullSegmentRepair:true });
+assert.equal(held.failed, 1);
+assert.match(held.errors[0], /FROZEN_REPAIR_UNVERIFIED/);
+assert.equal((await guarded.uploadDeviceAccountV2Shadow(unverified, { enabled:true })).failed, 1);
+assert.equal(guarded.requests.length, 0);
+
 const live = fixture({ failCommit: true });
 const early = await live.uploadUsageDatePackageParts(emptyPackage(), { enabled: true });
 assert.equal(early.deviceAccountV2.error, 'commit_ack_lost');

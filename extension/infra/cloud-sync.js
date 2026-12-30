@@ -91,7 +91,7 @@ import {
   markDeviceAccountV2Reconciliation,
   reserveDeviceAccountV2EmptyDayReplacement,
   prepareDeviceAccountV2Upload, buildDeviceAccountRows, buildDeviceAccountSnapshot,
-  validateDeviceAccountRows, hashDeviceAccountValue,
+  validateDeviceAccountRows, hashDeviceAccountValue, verifyLegacyCountBounds,
 } from '../core/device-account-v2.js';
 import { getBeijingWeekPeriod } from '../core/profile-account-v2.js';
 import {
@@ -3456,7 +3456,8 @@ async function buildUsageDateUploadPackage(date) {
     for (const hourKey of missing) await rebuildHourlyUsageStats(hourKey, { forceWriteEmpty: true });
     if (missing.length) snapshot = await buildUsageDateSyncSnapshot(date);
   }
-  const deviceAccountSnapshot = snapshot.evidenceLoss ? null : await buildVerifiedDeviceAccountRepair(snapshot);
+  const verification = {};
+  const deviceAccountSnapshot = snapshot.evidenceLoss ? null : await buildVerifiedDeviceAccountRepair(snapshot, verification);
   // 同一份已核实的计数用于 V1 传输和 V2 清单，不写回原段或旧缓存。
   if (deviceAccountSnapshot?.zeroCountsRepaired) snapshot = deviceAccountSnapshot;
 
@@ -3471,6 +3472,7 @@ async function buildUsageDateUploadPackage(date) {
   const targetSeconds = sumTargetPayloadSeconds(targetPayload?.targets);
   const hourlySeconds = hourlyPayloads.reduce((sum, payload) => sum + sumStatsDomainsSeconds(payload?.domains), 0);
   const hourlyTargetSeconds = hourlyTargetPayloads.reduce((sum, payload) => sum + sumTargetPayloadSeconds(payload?.targets), 0);
+  const legacyCountConflict = !deviceAccountSnapshot && verification.legacyCountConflict;
   const deviceAccountRepairBlocked = !deviceAccountSnapshot && snapshot.compactedFactCount === 0 &&
     [dailySeconds, targetSeconds, hourlySeconds, hourlyTargetSeconds].some(seconds => seconds < segmentSeconds);
   const errors = [];
@@ -3500,6 +3502,7 @@ async function buildUsageDateUploadPackage(date) {
     priorRawFactHash: snapshot.priorRawFactHash,
     evidenceLoss: snapshot.evidenceLoss,
     ...(deviceAccountSnapshot ? { deviceAccountSnapshot } : {}),
+    ...(legacyCountConflict ? { legacyCountConflict: true, deviceAccountRepairBlocked: true } : {}),
     ...(deviceAccountRepairBlocked ? { deviceAccountRepairBlocked } : {}),
     errors,
     summary: {
@@ -3512,8 +3515,9 @@ async function buildUsageDateUploadPackage(date) {
   };
 }
 
-export async function buildVerifiedDeviceAccountRepair(snapshot) {
-  const rows = buildDeviceAccountRows(snapshot);
+export async function buildVerifiedDeviceAccountRepair(snapshot, verification = {}) {
+  const missing = new Map();
+  const rows = buildDeviceAccountRows(snapshot, missing);
   const validation = validateDeviceAccountRows(rows, snapshot.date, { requireConservation: false });
   if (!validation.ok || !rows.length) return null;
   const rawSeconds = sumSegmentSeconds(snapshot.segments);
@@ -3521,6 +3525,10 @@ export async function buildVerifiedDeviceAccountRepair(snapshot) {
   if (snapshot.evidenceLoss || Object.values(validation.totals).some(seconds => seconds > rawSeconds)) return null;
   if (sameSeconds && !snapshot.segments.some(s => s.durationSeconds === 0 ||
       Math.floor(s.startMs / 3600000) !== Math.floor((s.endMs - 1) / 3600000))) return null;
+
+  // 旧日同一批事实不能在修复校验失败后按对象的首末时间另发一版。
+  const legacyHead = sameSeconds && missing.size > 0 && snapshot.priorRawFactCount === snapshot.segments.length;
+  if (legacyHead) verification.legacyCountConflict = true;
 
   const rebuilt = await rebuildFrozenUsageDatePayloads(snapshot);
   if (!rebuilt) return null;
@@ -3540,14 +3548,16 @@ export async function buildVerifiedDeviceAccountRepair(snapshot) {
     row.channel, row.mode, row.quotaBucket ?? null]);
   const completeRows = new Map(rebuiltRows.map(row => [key(row), row]));
   if (sameSeconds) {
-    if (rows.length !== rebuiltRows.length || !rows.some(row =>
-        completeRows.get(key(row))?.segmentsCount !== row.segmentsCount)) return null;
-    const legacy = await rebuildFrozenUsageDatePayloads(snapshot, { legacyZeroCounts: true });
+    if (rows.length !== rebuiltRows.length) return null;
+    const countsDiffer = rows.some(row => completeRows.get(key(row))?.segmentsCount !== row.segmentsCount);
+    if (!countsDiffer && !legacyHead) return null;
+    const legacy = countsDiffer ? await rebuildFrozenUsageDatePayloads(snapshot, { legacyZeroCounts: true }) : rebuilt;
     if (!legacy) return null;
     const prior = new Map(buildDeviceAccountRows({ ...snapshot, ...legacy }).map(row => [key(row), row]));
     const stable = ({ segmentsCount, firstSeenAt, lastSeenAt, ...rest }) => JSON.stringify(rest);
     const scope = snapshot.repairBindingScope;
     if (scope && snapshot.segments.some(s => s.profileId !== scope.profileId || s.deviceId !== scope.deviceId)) return null;
+    if (legacyHead && !await verifyLegacyCountBounds(snapshot, rows, missing, legacy, rebuiltRows)) return null;
     // 混合版本中部分小时可能已重建。逐格仅接受能精确重现的旧行或新行。
     for (const row of rows) {
       const next = completeRows.get(key(row));
@@ -3555,7 +3565,8 @@ export async function buildVerifiedDeviceAccountRepair(snapshot) {
       const exact = JSON.stringify(row);
       if (exact !== JSON.stringify(next) && exact !== JSON.stringify(prior.get(key(row)))) return null;
     }
-    return { ...repaired, zeroCountsRepaired: true };
+    verification.legacyCountConflict = false;
+    return countsDiffer ? { ...repaired, zeroCountsRepaired: true } : null;
   }
   for (const row of rows) {
     const complete = completeRows.get(key(row));
@@ -4098,6 +4109,12 @@ async function uploadUsageDatePackageParts(pkg, { enabled = false, fullSegmentRe
     result.segments.skipped = true;
   }
   if (result.segments.failed > 0) return result;
+  if (pkg.legacyCountConflict) {
+    // 原段仍按内容确认。保留本日统计待传，避免旧对象时间覆盖已经发布的逐行时间。
+    result.failed++;
+    result.errors.push('stats ' + pkg.date + ': DEVICE_ACCOUNT_FROZEN_REPAIR_UNVERIFIED');
+    return result;
+  }
   if (partErrors.has('stats')) {
     const message = partErrors.get('stats');
     await markUsageDateMaterializationError(pkg, 'stats', message);

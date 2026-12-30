@@ -83,7 +83,8 @@ function addBounds(values, row, entry, missingBounds) {
     lastSeenAt: lastMissing ? finiteOrNull(entry.lastSeenAt) : row.lastSeenAt,
   };
   if (missingBounds && (firstMissing || lastMissing)) {
-    missingBounds.set(result, { firstMissing, lastMissing });
+    missingBounds.set(result, { firstMissing, lastMissing,
+      invalid: (firstMissing && row.firstSeenAt !== undefined) || (lastMissing && row.lastSeenAt !== undefined) });
   }
   return result;
 }
@@ -235,6 +236,7 @@ async function restoreLegacyRowBounds(snapshot, rows, missingBounds, rebuildFroz
     if (missing.lastMissing) row.lastSeenAt = rebuiltRow.lastSeenAt;
   }
   sortDeviceAccountRows(rows);
+  return true;
 }
 
 export async function buildDeviceAccountSnapshot(snapshot, rebuildFrozenPayloads = null) {
@@ -306,6 +308,26 @@ async function buildManifest(account, revision, generatedAt) {
     lossCount: account.lossCount,
   };
   return { ...base, manifestHash: await hashDeviceAccountValue(base) };
+}
+
+// 仅供旧缓存的零秒计数复核。普通发布不使用此兼容分支。
+export async function verifyLegacyCountBounds(snapshot, rows, missing, legacy, correctedRows) {
+  const head = snapshot.priorAccount;
+  const scope = snapshot.repairBindingScope;
+  if (!scope?.apiBase || !scope.profileId || !scope.deviceId ||
+      !head || !Number.isSafeInteger(head.revision) || head.revision < 1 ||
+      !Number.isSafeInteger(head.generatedAt) || head.generatedAt <= 0 ||
+      head.revision !== snapshot.priorAccountRevision || head.manifestHash !== snapshot.priorAccountManifestHash ||
+      head.rawFactCount !== snapshot.segments.length || head.rawFactCount !== snapshot.priorRawFactCount ||
+      head.rawFactHash !== snapshot.priorRawFactHash || head.rowCount !== rows.length ||
+      head.complete !== true || head.lossCount !== 0 || [...missing.values()].some(b => b.invalid)) return false;
+
+  // 旧版发布时按当时的计数规则补行边界。只改本次生成的行，缓存和原段保持原样。
+  if (!await restoreLegacyRowBounds(snapshot, rows, missing, () => legacy)) return false;
+  const oldHash = await hashDeviceAccountValue(rows);
+  if (head.statsHash !== oldHash && head.statsHash !== await hashDeviceAccountValue(correctedRows)) return false;
+  const manifest = await buildManifest({ ...head, date: snapshot.date }, head.revision, head.generatedAt);
+  return manifest.manifestHash === head.manifestHash;
 }
 
 export async function prepareDeviceAccountV2Upload(snapshot, rebuildFrozenPayloads = null) {
