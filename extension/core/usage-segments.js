@@ -2181,6 +2181,7 @@ export async function buildUsageDateSyncSnapshot(date, { checkEmptyDay = false }
     priorRawFactHash: data.device_account_v2_state?.byDate?.[date]?.rawFactHash ?? null,
     priorAccountManifestHash: data.device_account_v2_state?.byDate?.[date]?.manifestHash ?? null,
     priorAccountRevision: data.device_account_v2_state?.byDate?.[date]?.revision ?? null,
+    priorAccount: data.device_account_v2_state?.byDate?.[date] ?? null,
     repairBindingScope: data.ledger_binding_scope_v1 ?? null,
     evidenceLoss: data[V2_EVIDENCE_LOSS_KEY]?.[date] ?? null,
     hasMaterializedStats: Object.hasOwn(dailyStats, date) || Object.keys(hourlyStats).some(hourKey => hourKeys.has(hourKey)),
@@ -2197,7 +2198,6 @@ export async function buildUsageDateSyncSnapshot(date, { checkEmptyDay = false }
         Object.keys(data.mode_boundary_intents_v1 || {}).length > 0 ||
         !!data.cloud_pending_stats?.[date] ||
         Object.keys(data.cloud_pending_sessions || {}).length > 0,
-      priorAccount: data.device_account_v2_state?.byDate?.[date] ?? null,
     } : {}),
     rawIndexComplete: segmentIds.length === (index[date]?.length ?? 0) &&
       !Object.entries(allSegments).some(([id, segment]) => segment?.date === date && !segmentIdSet.has(id)),

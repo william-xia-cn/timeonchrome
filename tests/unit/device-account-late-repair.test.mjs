@@ -10,9 +10,9 @@ const account = await import(pathToFileURL(resolve(root, 'extension/core/device-
 const cloud = await read('extension/infra/cloud-sync.js');
 const extract = name => cloud.match(new RegExp('^(?:export )?(?:async )?function ' + name + '\\([\\s\\S]*?^}', 'm'))[0]
   .replace(/^export /, '');
-const repair = new Function('buildDeviceAccountRows', 'validateDeviceAccountRows', 'rebuildFrozenUsageDatePayloads', 'hashDeviceAccountValue',
+const repair = new Function('buildDeviceAccountRows', 'validateDeviceAccountRows', 'rebuildFrozenUsageDatePayloads', 'hashDeviceAccountValue', 'verifyLegacyCountBounds',
   extract('sumSegmentSeconds') + '\n' + extract('buildVerifiedDeviceAccountRepair') + '\nreturn buildVerifiedDeviceAccountRepair;')(
-  account.buildDeviceAccountRows, account.validateDeviceAccountRows, core.rebuildFrozenUsageDatePayloads, account.hashDeviceAccountValue);
+  account.buildDeviceAccountRows, account.validateDeviceAccountRows, core.rebuildFrozenUsageDatePayloads, account.hashDeviceAccountValue, account.verifyLegacyCountBounds);
 
 const date = '2026-12-15';
 const dayStartMs = Date.parse(date + 'T00:00:00+08:00');
@@ -99,6 +99,77 @@ globalThis.chrome = { storage: { local: {
 } } };
 const binding = { apiBase: 'https://fixture.invalid', profileId: 'p', deviceId: 'a' };
 memory.ledger_binding_scope_v1 = binding;
+// 旧缓存只有对象级时间。正秒、零秒同域，另一个对象有两种模式和不同的首末时间。
+{
+  const facts = [
+    short, segment('s', 10, 1, 3, 'study'),
+    { ...segment('m1', 16, 10, 90, 'study'), domain:'multi.invalid', managedTargetId:'multi',
+      targetClassificationAtTime:'other', quotaBucketAtTime:'other' },
+    { ...segment('m2', 16, 200, 1091, 'composite'), domain:'multi.invalid', managedTargetId:'multi',
+      targetClassificationAtTime:'other', quotaBucketAtTime:'other' },
+  ].map(s => ({ ...s, profileId:binding.profileId, deviceId:binding.deviceId }));
+  const frozen = { ...await fakeSnapshot(facts), priorRawFactCount:0, repairBindingScope:binding };
+  const cache = { ...frozen, ...await core.rebuildFrozenUsageDatePayloads(frozen, { legacyZeroCounts:true }) };
+  for (const entry of [...cache.dailyPayload.domains, ...cache.targetPayload.targets,
+    ...cache.hourlyPayloads.flatMap(h => h.domains), ...cache.hourlyTargetPayloads.flatMap(h => h.targets)]) {
+    for (const row of entry.rows) {
+      delete row.firstSeenAt;
+      delete row.lastSeenAt;
+    }
+  }
+  const prior = await account.prepareDeviceAccountV2Upload(cache,
+    s => core.rebuildFrozenUsageDatePayloads(s, { legacyZeroCounts:true }));
+  const withHead = head => ({ ...cache, priorAccount:head, priorRawFactCount:head.rawFactCount,
+    priorRawFactHash:head.rawFactHash, priorAccountRevision:head.revision, priorAccountManifestHash:head.manifestHash });
+  const candidate = withHead({ ...prior.state, status:'published', reconciliationStatus:'mismatch' });
+  const untouched = structuredClone(candidate);
+  const fixed = await repair(candidate);
+  assert.equal(fixed?.zeroCountsRepaired, true);
+  assert.deepEqual(candidate, untouched);
+  const after = await account.prepareDeviceAccountV2Upload(fixed);
+  assert.equal(after.manifest.revision, prior.manifest.revision + 1);
+  assert.equal(after.account.rawFactHash, prior.account.rawFactHash);
+  assert.deepEqual(Object.values(after.account.totals), [1184,1184,1184,1184]);
+  const changes = prior.account.rows.filter((r,i) => r.segmentsCount !== after.account.rows[i].segmentsCount);
+  assert.deepEqual(changes.map(r => r.kind).sort(), ['daily_domain','daily_target']);
+  const withoutCount = ({segmentsCount, ...row}) => row;
+  assert.deepEqual(after.account.rows.map(withoutCount), prior.account.rows.map(withoutCount));
+  assert.equal((await account.prepareDeviceAccountV2Upload(await repair(withHead(after.state)))).manifest.manifestHash,
+    after.manifest.manifestHash);
+  const target = c => c.targetPayload.targets.find(t => t.managedTargetId === 'multi');
+  const sameCounts = structuredClone(candidate);
+  for (const entry of [...sameCounts.dailyPayload.domains, ...sameCounts.targetPayload.targets]) {
+    for (const row of entry.rows) if (row.durationSeconds === 3) row.segmentsCount = 1;
+  }
+  const blocked = {};
+  assert.equal(await repair(sameCounts, blocked), null);
+  assert.equal(blocked.legacyCountConflict, true);
+  const unchanged = {};
+  assert.equal(await repair({ ...withHead(after.state), dailyPayload:sameCounts.dailyPayload,
+    targetPayload:sameCounts.targetPayload }, unchanged), null);
+  assert.equal(unchanged.legacyCountConflict, false);
+  for (const change of [
+    c => { c.priorAccount = null; },
+    c => { c.repairBindingScope = null; }, c => { c.segments[0].profileId = 'foreign'; },
+    c => { c.segments[0].deviceId = 'foreign'; }, c => { c.priorAccount.statsHash = 'bad'; },
+    c => { c.priorAccount.generatedAt++; }, c => { c.priorAccountRevision++; },
+    c => { c.priorAccountManifestHash = c.priorAccount.manifestHash = 'bad'; },
+    c => { c.segmentPayloads[0].contentHash = '0'.repeat(64); },
+    c => { target(c).rows[0].firstSeenAt = dayStartMs; },
+    c => { target(c).rows[0].lastSeenAt = 'invalid'; },
+    c => { target(c).rows[0].quotaBucket = 'rest'; }, c => { target(c).rows[0].mode = 'rest'; },
+    c => { target(c).targetClassificationAtTime = 'restricted'; },
+    c => { target(c).managedTargetId = 'wrong'; }, c => { target(c).rows[0].segmentsCount++; },
+    c => { target(c).rows[0].durationSeconds++; target(c).rows[1].durationSeconds--; },
+    c => { c.rawIndexComplete = false; }, c => { c.compactedFactCount = 1; },
+  ]) {
+    const bad = structuredClone(candidate), guard = {};
+    change(bad);
+    assert.equal(await repair(bad, guard), null, String(change));
+    assert.equal(guard.legacyCountConflict, true, String(change));
+  }
+  delete memory.device_account_v2_state;
+}
 const guardedPrepare = new Function('chrome', 'prepareDeviceAccountV2Upload', 'buildDeviceAccountSnapshot',
   'let deviceAccountPreparationTail = Promise.resolve();\n' + extract('prepareDeviceAccountWithRepairGuard')
     + '\nreturn prepareDeviceAccountWithRepairGuard;')(
