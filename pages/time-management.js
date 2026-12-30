@@ -921,8 +921,18 @@
     });
   }
   function budgetInputs(band) {
-    const controls = Object.entries(budgetFields).map(([key, label]) => field(label + '（分钟）', amount(key, band[key])));
-    return group(...controls, field('允许孩子调整', input('adjustable', 'checkbox', band.adjustable)));
+    const fields = Object.fromEntries(Object.keys(budgetFields).map(key => [key, amount(key, band[key])]));
+    const manual = new Set();
+    for (const key of ['min', 'max']) fields[key].addEventListener('input', () => manual.add(key));
+    fields.standard.addEventListener('input', () => {
+      if (!fields.standard.validity.valid) return;
+      const value = fields.standard.value === '' ? null : fields.standard.valueAsNumber;
+      const range = ParentBudgetLinkage.rangeForStandard(band, value);
+      for (const key of ['min', 'max']) if (!manual.has(key)) fields[key].value = range[key] ?? '';
+    });
+    const controls = Object.entries(budgetFields).map(([key, label]) => field(label + '（分钟）', fields[key]));
+    return group(...controls, field('允许孩子调整', input('adjustable', 'checkbox', band.adjustable)),
+      node('small', '修改标准预算时，上下限按原比例调整。手动填写的边界会保留。'));
   }
   function readBand(data) {
     return { ...Object.fromEntries(Object.keys(budgetFields).map(key => [key, readAmount(data, key)])),
@@ -988,7 +998,7 @@
     details.append(title, list);
     let rows = initial, cap = original.weekRest, weekBase, reason = '';
     const cells = days.map((_, i) => budgetCell(i));
-    const grid = budgetTable('rest', item, cells.map(cell => cell.element));
+    const grid = budgetTable('rest', item, cells);
     root.append(metrics, toolbar, grid, details);
 
     // 同一次输入始终从修改前的快照缩放，避免键入中间值反复碰到上下限。
@@ -1034,6 +1044,7 @@
       proposed.forEach((row, i) => {
         if (!row.editable) return;
         const next = i === editIndex ? { ...editBand, standard: row.value } : { standard: row.value };
+        for (const key of ['min', 'max']) if (row[key] !== bands[i][key]) next[key] = row[key];
         if (!Object.keys(next).some(k => next[k] !== bands[i][k])) return;
         changed = true;
         if (template) Object.assign(template.days[i].rest, next);
@@ -1043,7 +1054,7 @@
     }
     function editDay(i) {
       if (!control.reportValidity()) return;
-      const body = budgetInputs({ ...bands[i], standard: rows[i].value });
+      const body = budgetInputs({ ...bands[i], standard: rows[i].value, min: rows[i].min, max: rows[i].max });
       const note = node('small');
       const linked = link.checked && !rows[i].pinned && i < 6;
       const hint = (linked ? '联动后续未固定日期' : '只调整当天') +
@@ -1073,7 +1084,7 @@
     function adjust(i, value, base) {
       if (!canEditBudget(root) || !control.reportValidity()) { cells[i].show(rows[i]); return; }
       weekBase = null;
-      const result = ParentBudgetLinkage.adjust(base, i, value, link.checked);
+      const result = ParentBudgetLinkage.adjustStandard(base, i, value, link.checked);
       rows = result.rows;
       paint(i, result.participants, result.reason);
     }
@@ -1081,9 +1092,10 @@
       const element = node('div', undefined, 'tm-budget-cell');
       element.dataset.day = i;
       const row = initial[i];
+      const range = node('span', budgetLimit(row.min) + ' – ' + budgetLimit(row.max));
       if (!row.editable) {
         element.append(node('strong', minutes(row.value)), node('small', '历史只读'));
-        return { element, show() {} };
+        return { element, range, show() {} };
       }
       const bounds = node('div', undefined, 'tm-bounds');
       const pin = button('', () => {
@@ -1092,7 +1104,8 @@
         paint(-1, [], dayLabel(i) + (rows[i].pinned ? '已固定，跳过自动联动' : '已取消固定'));
       }, 'tm-pin');
       pin.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h10l-2 3v5l4 4H5l4-4V6zM12 15v7"/></svg>';
-      bounds.append(pin, node('span', '上限 ' + budgetLimit(row.max)));
+      const upper = node('span');
+      bounds.append(pin, upper);
       const bar = node('div', undefined, 'tm-meter');
       const number = node('strong');
       const slider = input('standard', 'range', row.value, { min: 0, max: row.max ?? 1440, step: 'any' });
@@ -1100,7 +1113,10 @@
       let base;
       slider.addEventListener('pointerdown', () => { base = rows; });
       slider.addEventListener('input', () => adjust(i, Math.round(slider.valueAsNumber), base || rows));
-      for (const event of ['change', 'pointercancel', 'pointerup', 'blur']) slider.addEventListener(event, () => { base = null; });
+      for (const event of ['change', 'pointercancel', 'pointerup', 'blur']) slider.addEventListener(event, () => {
+        base = null;
+        show(rows[i]);
+      });
       slider.addEventListener('keydown', event => {
         if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
         event.preventDefault();
@@ -1124,23 +1140,27 @@
         pin.setAttribute('aria-label', pin.title);
         const value = next.value;
         const finite = value !== null;
-        slider.disabled = !finite || next.max === 0;
+        range.textContent = budgetLimit(next.min) + ' – ' + budgetLimit(next.max);
+        upper.textContent = '上限 ' + budgetLimit(next.max);
+        slider.disabled = !finite;
+        if (!base) slider.max = next.max || 1440;
         if (finite) slider.value = value;
         slider.setAttribute('aria-valuetext', minutes(value));
-        minus.disabled = !finite || value <= Math.max(next.min, next.used ?? 0);
-        plus.disabled = !finite || value >= (next.max ?? 1440);
+        minus.disabled = !finite || value <= (next.used ?? 0);
+        plus.disabled = !finite || value >= 1440;
         number.textContent = Number.isInteger(value) ? value : minutes(value);
         const diff = Math.round((value - row.value) * 60);
         delta.textContent = !diff ? '±0' : (diff > 0 ? '+' : '−') +
           (diff % 60 ? seconds(Math.abs(diff)) : Math.abs(diff) / 60);
-        bar.style.setProperty('--level', (finite ? 100 * value / Math.max(1, row.max ?? 1440) : 0) + '%');
+        bar.style.setProperty('--level', (finite ? 100 * value / Number(slider.max) : 0) + '%');
       }
-      return { element, show };
+      return { element, range, show };
     }
 
     function paint(active = -1, participants = [], warning = '') {
       reason = warning;
-      const changed = rows.flatMap((r, i) => r.value !== initial[i].value ? [i] : []);
+      const changed = rows.flatMap((r, i) => r.value !== initial[i].value ||
+        r.min !== initial[i].min || r.max !== initial[i].max ? [i] : []);
       const dirty = changed.length > 0 || cap !== original.weekRest;
       root.dataset.dirty = String(dirty);
       submit.hidden = cancel.hidden = details.hidden = !dirty;
@@ -1162,7 +1182,9 @@
       list.replaceChildren();
       const compare = (label, old, value) => list.append(node('li', label + ' · ' + minutes(old) + ' → ' + minutes(value)));
       if (cap !== original.weekRest) compare('整周', original.weekRest, cap);
-      for (const i of changed) compare(dayLabel(i), initial[i].value, rows[i].value);
+      for (const i of changed) list.append(node('li', budgetDifference(dayLabel(i), bands[i], {
+        ...bands[i], min: rows[i].min, standard: rows[i].value, max: rows[i].max,
+      })));
       title.textContent = ['查看调整明细', cap !== original.weekRest && '周预算',
         changed.length && '日预算 ' + changed.length + ' 天', item ? '仅保存模板' : '余额在预览后更新']
         .filter(Boolean).join(' · ');
@@ -1191,8 +1213,8 @@
     })];
     const bands = planDays.map(day => actual ? day.budgets[category] : day[category]);
     const rows = cells ? [
-      ['标准预算（分钟）', ...cells],
-      ['预算调整范围', ...bands.map(band => budgetLimit(band.min) + ' – ' + budgetLimit(band.max))],
+      ['标准预算（分钟）', ...cells.map(cell => cell.element)],
+      ['预算调整范围', ...cells.map(cell => cell.range)],
     ] : Object.entries(budgetFields).map(([key, label]) => [label, ...bands.map(band => minutes(band[key]))]);
     rows.push(['孩子自主调整', ...bands.map(band => band.adjustable ? '允许' : '不允许')]);
     if (actual) {

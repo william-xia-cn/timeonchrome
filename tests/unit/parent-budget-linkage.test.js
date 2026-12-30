@@ -1,11 +1,56 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { scale, adjust } = require('../../pages/budget-linkage.js');
+const { scale, adjust, rangeForStandard, adjustStandard } = require('../../pages/budget-linkage.js');
 
 const row = (value, overrides = {}) => ({
   value, min: 0, max: null, used: 0, pinned: false, editable: true, ...overrides,
 });
 const values = result => result.rows.map(day => day.value);
+
+test('直接修改日标准跨越旧边界，回调恢复，按秒舍入一次', () => {
+  const base = { min: 120, standard: 120, max: 240 };
+  const lower = rangeForStandard(base, 60);
+  assert.deepEqual(lower, { min: 60, max: 120 });
+  assert.deepEqual(rangeForStandard({ ...lower, standard: 60 }, 120), { min: 120, max: 240 });
+  assert.deepEqual(rangeForStandard(base, 300), { min: 300, max: 600 });
+  assert.deepEqual(rangeForStandard(base, 900), { min: 900, max: 1440 });
+  assert.deepEqual(rangeForStandard({ min: 1, standard: 8, max: 9 }, 1), { min: 8/60, max: 68/60 });
+  assert.deepEqual(rangeForStandard({ min: 1/60, standard: 2/60, max: null }, 1/60),
+    { min: 1/60, max: null });
+});
+
+test('原标准零或不限只按需扩边，新标准零和不限不混用', () => {
+  const zero = { min: 0, standard: 0, max: 20 };
+  assert.deepEqual(rangeForStandard(zero, 15), { min: 0, max: 20 });
+  assert.deepEqual(rangeForStandard(zero, 30), { min: 0, max: 30 });
+  assert.deepEqual(rangeForStandard({ min: 120, standard: null, max: null }, 60), { min: 60, max: null });
+  const band = { min: 60, standard: 90, max: 120 };
+  assert.deepEqual(rangeForStandard(band, 0), { min: 0, max: 0 });
+  assert.deepEqual(rangeForStandard(band, null), { min: 60, max: null });
+});
+
+test('快捷调整只缩放直接编辑日，已用时间、固定、跨日联动和只读保护独立', () => {
+  const original = [row(120, { min: 120, max: 240, used: 40.5 }),
+    row(100, { min: 80, max: 200 }), row(60, { pinned: true }), row(100, { editable: false })];
+  const reduced = adjustStandard(original, 0, 10);
+  assert.deepEqual(values(reduced), [40.5, 179, 60, 100]);
+  assert.deepEqual(reduced.rows.map(r => [r.min,r.max]), [[40.5,81],[80,200],[0,null],[0,null]]);
+  assert.deepEqual(values(adjustStandard(original, 0, 300, false)), [300, 100, 60, 100]);
+  const limited = adjustStandard(original, 0, 300);
+  assert.equal(limited.rows[0].value, 140);
+  assert.equal(limited.rows[0].max, 280);
+  assert.deepEqual(adjustStandard(original, 3, 0).rows, original);
+  assert.deepEqual(original.map(r => r.value), [120,100,60,100]);
+});
+
+test('快捷调整可从零返回，不因连续取整或上限截断丢失草稿原比例', () => {
+  let rows = [row(120, { min: 43, max: 240 })];
+  for (const value of [1, 0, 60, 1200, 120]) rows = adjustStandard(rows, 0, value).rows;
+  assert.deepEqual([rows[0].min, rows[0].value, rows[0].max], [43,120,240]);
+  const scaled = scale(rows, 200, 300).rows;
+  assert.equal(scaled[0].value, 180);
+  assert.equal(adjustStandard(scaled, 0, 90).rows[0].max, 120);
+});
 
 test('周预算按日独立缩放，跳过图钉、历史和不限日', () => {
   const original = [row(180), row(180, { editable: false }), row(240, { pinned: true }), row(240), row(null)];

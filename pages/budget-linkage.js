@@ -19,6 +19,18 @@ const ParentBudgetLinkage = (() => {
     return row.used === null && next !== null && (row.value === null || next < row.value);
   }
 
+  // 只给家长直接重设标准使用。按整数秒计算，避免输入中间值和多次拖动累积误差。
+  function rangeForStandard({ min, standard, max }, next) {
+    if (next === standard) return { min, max };
+    if (next === null) return { min, max: null };
+    if (standard === null || standard === 0) {
+      return { min: Math.min(min ?? next, next), max: max === null ? null : Math.max(max, next) };
+    }
+    const scaleEdge = edge => edge === null ? null :
+      Math.min(1440, Math.round(seconds(edge) * seconds(next) / seconds(standard)) / 60);
+    return { min: scaleEdge(min), max: scaleEdge(max) };
+  }
+
   function scale(rows, oldWeek, newWeek, linked = true) {
     const result = copy(rows);
     if (!linked || oldWeek === newWeek) return result;
@@ -36,7 +48,10 @@ const ParentBudgetLinkage = (() => {
       bounded ||= value !== target;
       checkUsage ||= needsUsageCheck(row, value);
       result.rows[index].value = value;
-      if (value !== row.value) result.participants.push(index);
+      if (value !== row.value) {
+        delete result.rows[index].basis;
+        result.participants.push(index);
+      }
     });
     result.reason = [
       bounded && '部分日期已达到调整上下限或已用时间',
@@ -110,6 +125,7 @@ const ParentBudgetLinkage = (() => {
         const day = rows[entry.index];
         const next = (seconds(day.value) + (increasing ? -60 : 60) * entry.minutes) / 60;
         result.rows[entry.index].value = next;
+        delete result.rows[entry.index].basis;
         result.participants.push(entry.index);
         checkUsage ||= needsUsageCheck(day, next);
       }
@@ -124,7 +140,21 @@ const ParentBudgetLinkage = (() => {
     return result;
   }
 
-  return { scale, adjust };
+  function adjustStandard(rows, index, requested, linked = true) {
+    const row = rows[index];
+    if (!row || row.editable === false || !Number.isFinite(row.value) || !Number.isFinite(requested))
+      return copy(rows);
+    // 先让原有联动和消费保护确定此日最终可调的数值，再按实际数值缩放。
+    const source = rows.slice();
+    source[index] = { ...row, min: 0, max: 1440 };
+    const result = adjust(source, index, requested, linked);
+    const target = result.rows[index];
+    const basis = row.basis || { min: row.min, standard: row.value, max: row.max };
+    Object.assign(target, rangeForStandard(basis, target.value), { basis });
+    return result;
+  }
+
+  return { scale, adjust, rangeForStandard, adjustStandard };
 })();
 
 if (typeof module !== 'undefined') module.exports = ParentBudgetLinkage;
