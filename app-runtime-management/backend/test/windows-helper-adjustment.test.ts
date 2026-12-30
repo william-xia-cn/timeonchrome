@@ -22,7 +22,7 @@ async function seed(i:number){
   const add=(hour:number|null,h:number,t:number,o:number)=>{
     const row=(kind:UsageAccountRowV2['kind'],duration:number,category:string|null=null,subjectKey:string|null=null)=>{
       if(kind!=='total'&&!duration)return;
-      rows.push({kind,hour,category,duration,subjectKey,displayName:subjectKey==='helper'?'PowerToys.MouseWithoutBordersHelper.exe':subjectKey,
+      rows.push({kind,hour,category,duration,subjectKey,displayName:subjectKey==='helper'?'PowerToys.MouseWithoutBordersHelper.exe（动态识别）':subjectKey,
         ...(subjectKey?{classifications:[subjectKey==='misc'?'other':'unclassified']}:{})});
     };
     row('total',t);row('category',o,'other');row('category',t-o,'unclassified');
@@ -102,6 +102,12 @@ it('双机完整清单，保留升级后一秒，展示、计划、来源复读�
   expect((await plan()).snapshot.applicationUsage).toEqual(old.snapshot.applicationUsage);
   expect(await original()).toBe(before);
   const proof={helper_id:'helper',helper_seconds:1168,keep_hour:5};
+  const renamed=(displayName:string)=>a.rows.map(row=>row.subjectKey==='helper'?{...row,displayName}:row);
+  const bare='PowerToys.MouseWithoutBordersHelper.exe';
+  expect(adjustedHelperUsage(renamed(bare),a.manifest.applicationUsage,proof,true).usage.nonSpecialTotal).toBe(5939);
+  for(const name of [bare+'(动态识别)',bare+'（动态识别）.exe','fake-'+bare,bare+'（其他）',bare+' ']){
+    expect(()=>adjustedHelperUsage(renamed(name),a.manifest.applicationUsage,proof,true)).toThrow('辅助程序更正依据已变化');
+  }
   for(const change of [{helper_id:'foreign'},{helper_seconds:1167},{keep_hour:7}]){
     expect(()=>adjustedHelperUsage(a.rows,a.manifest.applicationUsage,{...proof,...change},true)).toThrow();
   }
