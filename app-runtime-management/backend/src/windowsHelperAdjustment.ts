@@ -19,7 +19,9 @@ export function adjustedHelperUsage(rows: UsageAccountRowV2[], usage: Applicatio
   const byHour = new Map<number | null, number>();
   for (const r of rows) {
     if (r.kind !== 'subject' || r.subjectKey !== id || !r.duration) continue;
-    if (r.displayName?.toLowerCase() !== 'powertoys.mousewithoutbordershelper.exe' ||
+    const label = r.displayName?.toLowerCase();
+    if ((label !== 'powertoys.mousewithoutbordershelper.exe' &&
+         label !== 'powertoys.mousewithoutbordershelper.exe（动态识别）') ||
         r.classifications?.length !== 1 || r.classifications[0] !== 'unclassified') return fail();
     byHour.set(r.hour, r.duration);
   }
