@@ -182,6 +182,21 @@ try {
     restSeconds++;
     assert.equal((await submit(routine)).weeks[1].days[0].routines[0].name, '修改实际例程');
     const dayEdit = { type: 'actual-budget', date: first.today, category: 'rest', patch: { standard: 185 } };
+    const { rangeForStandard } = require('../../pages/budget-linkage.js');
+    const starting = await read();
+    const bandOf = saved => saved.week.days.find(day => day.date === first.today).budgets.rest;
+    const baseline = { min: 120, standard: 120, max: 240, adjustable: true };
+    let band = baseline;
+    for (const standard of [120, 60, 120, 300]) {
+      band = { ...band, ...rangeForStandard(band, standard), standard };
+      const saved = await submit(await previewEdit({ ...dayEdit, patch: band }));
+      assert.deepEqual(bandOf(saved), { min: standard, standard, max: standard * 2, adjustable: true });
+      assert.equal(saved.week.weekRest, starting.week.weekRest);
+      assert.deepEqual(saved.week.days.filter(day => day.date !== first.today),
+        starting.week.days.filter(day => day.date !== first.today));
+      assert.deepEqual(saved.templates, starting.templates);
+    }
+    await submit(await previewEdit({ ...dayEdit, patch: bandOf(starting) }));
     const today = await submit(await previewEdit(dayEdit));
     assert.equal(today.week.days.find(day => day.date === first.today).budgets.rest.standard, 185);
     const weekEdit = { type: 'actual-week', weekStart: first.weekStart, weekRest: 1301 };
